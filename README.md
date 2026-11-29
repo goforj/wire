@@ -222,7 +222,7 @@ Ensure `$GOPATH/bin` is in your `$PATH`.
 To pin Wire's version in your `go.mod`, add it as a Go tool:
 
 ```sh
-go get -tool github.com/goforj/wire/cmd/wire@v1.3.0
+go get -tool github.com/goforj/wire/cmd/wire
 go tool wire gen -generate_command="go tool wire" ./...
 ```
 
