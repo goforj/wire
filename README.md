@@ -24,6 +24,15 @@
   No runtime container, no reflection, no hidden magic - just fast, explicit initialization.
 </p>
 
+<!-- goforj:navigation:start -->
+<p align="center">
+  <a href="#installing">Installation</a> ·
+  <a href="#moving-from-google-wire">Migration</a> ·
+  <a href="#running-generation-manually">Generation</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+<!-- goforj:navigation:end -->
+
 **GoForj Wire is a maintained fork of [Google Wire](https://github.com/google/wire).**
 Google Wire is archived. This fork adds caching for faster repeat runs, watch
 mode, and support for `go tool wire`. You can use it in any Go project.
