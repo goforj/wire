@@ -155,6 +155,21 @@ probably enough. Wire earns its place when keeping those calls up to date across
 a growing application becomes repetitive. Start with the
 [working tutorial](_tutorial/README.md) to try it.
 
+## Quick start
+
+From a checkout of this repository, generate the tutorial injector and run it:
+
+```sh
+go generate ./_tutorial
+go run ./_tutorial
+# Output: hi there!
+```
+
+The [injector declaration](_tutorial/wire.go) lists the providers. Wire generates
+the calls that connect them in [wire_gen.go](_tutorial/wire_gen.go). The
+[tutorial](_tutorial/README.md) walks through the same provider chain and shows
+how to propagate provider errors.
+
 ## Why GoForj Wire?
 
 **Fast reruns, even with hundreds of dependencies.** In our test apps, unchanged
