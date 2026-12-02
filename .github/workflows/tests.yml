@@ -54,6 +54,12 @@ jobs:
         shell: bash
         run: 'internal/runtests.sh'
 
+      - name: Verify the tutorial
+        run: |
+          go generate ./_tutorial
+          git diff --exit-code -- _tutorial/wire_gen.go
+          go test ./_tutorial
+
   codecov:
     runs-on: ubuntu-latest
 

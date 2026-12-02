@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"time"
 )
 
 // Message is what greeters will use to greet guests.
@@ -30,14 +29,9 @@ func NewMessage(phrase string) Message {
 	return Message(phrase)
 }
 
-// NewGreeter initializes a Greeter. If the current epoch time is an even
-// number, NewGreeter will create a grumpy Greeter.
+// NewGreeter initializes a greeter. An empty message selects the error path.
 func NewGreeter(m Message) Greeter {
-	var grumpy bool
-	if time.Now().Unix()%2 == 0 {
-		grumpy = true
-	}
-	return Greeter{Message: m, Grumpy: grumpy}
+	return Greeter{Message: m, Grumpy: m == ""}
 }
 
 // Greeter is the type charged with greeting guests.
@@ -73,11 +67,14 @@ func (e Event) Start() {
 	fmt.Println(msg)
 }
 
+// main greets a guest through the generated injector.
 func main() {
+	// Wire connects the providers in InitializeEvent.
 	e, err := InitializeEvent("hi there!")
 	if err != nil {
 		fmt.Printf("failed to create event: %s\n", err)
 		os.Exit(2)
 	}
 	e.Start()
+	// Output: hi there!
 }

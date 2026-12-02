@@ -26,6 +26,7 @@
 
 <!-- goforj:navigation:start -->
 <p align="center">
+  <a href="#quick-start">Quick start</a> ·
   <a href="#installing">Installation</a> ·
   <a href="#moving-from-google-wire">Migration</a> ·
   <a href="#running-generation-manually">Generation</a> ·
@@ -45,6 +46,36 @@ The result is code you can read, debug, or write by hand.
 Already using Google Wire? This fork generated code **84-109x faster on unchanged
 runs** in our larger test apps with warm caches. See
 [what the fork adds](#why-goforj-wire) and the [measured tradeoffs](#generation-performance).
+
+## Quick start
+
+The tutorial builds a greeting event from a single input, the greeting text.
+In [`wire.go`](_tutorial/wire.go), declare what the injector should build and
+list the constructors it can use.
+
+```go
+func InitializeEvent(phrase string) (Event, error) {
+	wire.Build(NewEvent, NewGreeter, NewMessage)
+	return Event{}, nil
+}
+```
+
+Wire reads the constructor parameter types and generates the calls in
+dependency order. This is the call sequence in [`wire_gen.go`](_tutorial/wire_gen.go).
+
+```go
+message := NewMessage(phrase)
+greeter := NewGreeter(message)
+event, err := NewEvent(greeter)
+```
+
+From a checkout of this repository, regenerate the injector and run the tutorial.
+
+```sh
+go generate ./_tutorial
+go run ./_tutorial
+# Output: hi there!
+```
 
 ## Why would I use Wire?
 

@@ -1,5 +1,9 @@
 # Wire Tutorial
 
+Run the checked-in example with `go run ./_tutorial` from the repository root.
+It prints `hi there!`. The checked-in greeter rejects an empty message. The
+time-dependent greeter below is an exercise for trying the same error path.
+
 Let's learn to use Wire by example. The [Wire guide][guide] provides thorough
 documentation of the tool's usage. For readers eager to see Wire applied to a
 larger server, the [guestbook sample in Go Cloud][guestbook] uses Wire to
