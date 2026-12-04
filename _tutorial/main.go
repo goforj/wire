@@ -76,5 +76,5 @@ func main() {
 		os.Exit(2)
 	}
 	e.Start()
-	// Output: hi there!
+	// hi there!
 }
