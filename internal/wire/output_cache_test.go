@@ -1,9 +1,11 @@
 package wire
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/goforj/wire/internal/cachepolicy"
@@ -96,7 +98,7 @@ func TestOutputCacheKeyDefaultModTimeIgnoresContentOnlyChangeWithSameMetadata(t 
 		GoFiles: []string{goFile},
 	}
 
-	first, err := outputCacheKey(wd, &GenerateOptions{}, root)
+	first, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
 	if err != nil {
 		t.Fatalf("outputCacheKey(first) error = %v", err)
 	}
@@ -108,7 +110,7 @@ func TestOutputCacheKeyDefaultModTimeIgnoresContentOnlyChangeWithSameMetadata(t 
 		t.Fatal(err)
 	}
 
-	second, err := outputCacheKey(wd, &GenerateOptions{}, root)
+	second, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
 	if err != nil {
 		t.Fatalf("outputCacheKey(second) error = %v", err)
 	}
@@ -138,7 +140,7 @@ func TestOutputCacheKeyContentModeDetectsContentOnlyChangeWithSameMetadata(t *te
 	restore := cachepolicy.SetForTest(cachepolicy.ModeContent)
 	defer restore()
 
-	first, err := outputCacheKey(wd, &GenerateOptions{}, root)
+	first, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
 	if err != nil {
 		t.Fatalf("outputCacheKey(first) error = %v", err)
 	}
@@ -150,12 +152,104 @@ func TestOutputCacheKeyContentModeDetectsContentOnlyChangeWithSameMetadata(t *te
 		t.Fatal(err)
 	}
 
-	second, err := outputCacheKey(wd, &GenerateOptions{}, root)
+	second, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
 	if err != nil {
 		t.Fatalf("outputCacheKey(second) error = %v", err)
 	}
 
 	if first == second {
 		t.Fatalf("content-based output cache key did not change")
+	}
+}
+
+// TestGenerateDependencyBodyEdit compares a warm hit with regeneration and
+// protects helpers copied from the injector file into the generated source.
+func TestGenerateDependencyBodyEdit(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const module = "github.com/goforj/wire"
+	wd := createImportBenchFixture(t, 1, module, repo)
+	// Let Go align the benchmark fixture's minimum version with the local module.
+	env := append(os.Environ(), "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
+	patterns := []string{"."}
+	generate := func(env []string) []byte {
+		t.Helper()
+		results, errs := Generate(context.Background(), wd, env, patterns, nil)
+		if len(errs) != 0 || len(results) != 1 || len(results[0].Errs) != 0 {
+			t.Fatalf("Generate: %v, %v", errs, results)
+		}
+		return results[0].Content
+	}
+	check := func(wantHit bool) {
+		t.Helper()
+		_, _, _, hit := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+		if hit != wantHit {
+			t.Fatalf("cache hit = %t, want %t", hit, wantHit)
+		}
+		got := generate(env)
+		want := generate(append(env, "WIRE_OUTPUT_CACHE=0"))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("cached output differs from regeneration:\n%s\nwant:\n%s", got, want)
+		}
+	}
+	generate(env)
+	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "body")
+	check(true)
+	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "shape")
+	check(false)
+	helper := strings.Replace(importBenchWireFile(1, module), "return &App{}", "return new(App)", 1)
+	if err := os.WriteFile(filepath.Join(wd, "wire.go"), []byte(helper), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	check(true)
+}
+
+// TestDependencyFingerprint checks that only named function and method bodies are elided.
+func TestDependencyFingerprint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.go")
+	files := []string{path}
+	const src = `package p
+type T int
+// M provides a method body that Wire never copies.
+func (t T) M() int { return 1 }
+var Set = NewSet(A)
+var F = func() int { return 2 }
+`
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := fingerprintDependencies(files, nil); !os.IsNotExist(err) {
+		t.Fatalf("missing dependency: %v", err)
+	}
+	write(src)
+	prev, hit, err := fingerprintDependencies(files, nil)
+	if err != nil || hit {
+		t.Fatalf("initial fingerprint: hit %t, err %v", hit, err)
+	}
+	for _, tc := range []struct {
+		from, to string
+		hit      bool
+	}{
+		{"return 1", "return 1", true},
+		{"return 1", "f := func() int { return 3 }; return f()", true},
+		{"M()", "M(x int)", false},
+		{"NewSet(A)", "NewSet(B)", false},
+		{"return 2", "return 3", false},
+		{"type T int", "type T int64", false},
+	} {
+		write(strings.Replace(src, tc.from, tc.to, 1))
+		if _, hit, err := fingerprintDependencies(files, prev); err != nil || hit != tc.hit {
+			t.Errorf("%s: hit %t, err %v", tc.to, hit, err)
+		}
+	}
+	write(src + "func broken(")
+	if _, _, err := fingerprintDependencies(files, prev); err == nil {
+		t.Error("accepted malformed dependency")
 	}
 }
