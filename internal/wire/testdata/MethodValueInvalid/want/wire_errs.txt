@@ -1,0 +1,1 @@
+example.com/foo/wire.go:x:y: method value provider requires a package-level variable as receiver
