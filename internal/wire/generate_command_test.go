@@ -67,7 +67,7 @@ func TestOutputCacheKeySeparatesGenerateCommands(t *testing.T) {
 	keys := make(map[string]string)
 	wd := t.TempDir()
 	for _, command := range []string{"", "go tool wire", "$WIRE_GO tool wire"} {
-		key, err := outputCacheKey(wd, &GenerateOptions{GenerateCommand: command}, root)
+		key, _, err := outputCacheKey(wd, &GenerateOptions{GenerateCommand: command}, root)
 		if err != nil {
 			t.Fatal(err)
 		}

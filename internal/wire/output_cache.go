@@ -5,10 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,18 +25,20 @@ import (
 )
 
 const (
+	outputCacheVersion    = 2
 	outputCacheDirEnv     = cachepaths.OutputCacheDirEnv
 	outputCacheEnabledEnv = "WIRE_OUTPUT_CACHE"
 )
 
 type outputCacheEntry struct {
-	Version int
-	Content []byte
+	Version      int
+	Content      []byte
+	Dependencies []dependencyFingerprint
 }
 
 type outputCacheCandidate struct {
-	path       string
-	outputPath string
+	path         string
+	dependencies []dependencyFingerprint
 }
 
 func prepareGenerateOutputCache(ctx context.Context, wd string, env []string, patterns []string, opts *GenerateOptions) (map[string]outputCacheCandidate, []GenerateResult, *loader.DiscoverySnapshot, bool) {
@@ -64,7 +70,7 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env []string, pa
 			debugf(ctx, "generate.output_cache=bad_output_dir")
 			return candidates, nil, rootResult.Discovery, false
 		}
-		key, err := outputCacheKey(wd, opts, pkg)
+		key, files, err := outputCacheKey(wd, opts, pkg)
 		if err != nil {
 			debugf(ctx, "generate.output_cache=key_error")
 			return candidates, nil, rootResult.Discovery, false
@@ -74,14 +80,21 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env []string, pa
 			debugf(ctx, "generate.output_cache=path_error")
 			return candidates, nil, rootResult.Discovery, false
 		}
-		candidates[pkg.PkgPath] = outputCacheCandidate{
-			path:       path,
-			outputPath: filepath.Join(outDir, opts.PrefixOutputFile+"wire_gen.go"),
-		}
 		entry, ok := readOutputCache(path)
-		if !ok {
+		deps, match, err := fingerprintDependencies(files, entry.Dependencies)
+		if err != nil {
+			debugf(ctx, "generate.output_cache=dependency_error")
+			return candidates, nil, rootResult.Discovery, false
+		}
+		candidates[pkg.PkgPath] = outputCacheCandidate{path: path, dependencies: deps}
+		if !ok || !match {
 			debugf(ctx, "generate.output_cache=miss")
 			return candidates, nil, rootResult.Discovery, false
+		}
+		// Keep a long editing session from reparsing every file touched since generation.
+		if !slices.Equal(entry.Dependencies, deps) {
+			entry.Dependencies = deps
+			_ = writeOutputCache(path, &entry)
 		}
 		results = append(results, GenerateResult{
 			PkgPath:    pkg.PkgPath,
@@ -100,8 +113,9 @@ func writeGenerateOutputCache(candidates map[string]outputCacheCandidate, genera
 			continue
 		}
 		_ = writeOutputCache(candidate.path, &outputCacheEntry{
-			Version: 1,
-			Content: append([]byte(nil), gen.Content...),
+			Version:      outputCacheVersion,
+			Dependencies: candidate.dependencies,
+			Content:      append([]byte(nil), gen.Content...),
 		})
 	}
 }
@@ -128,37 +142,49 @@ func outputCacheDir(env []string) (string, error) {
 	return cachepaths.Dir(env, outputCacheDirEnv, "output-cache")
 }
 
-func readOutputCache(path string) (*outputCacheEntry, bool) {
+// readOutputCache treats missing and obsolete entries as ordinary cache misses.
+func readOutputCache(path string) (outputCacheEntry, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return outputCacheEntry{}, false
 	}
 	defer f.Close()
 	var entry outputCacheEntry
 	if err := gob.NewDecoder(f).Decode(&entry); err != nil {
-		return nil, false
+		return outputCacheEntry{}, false
 	}
-	if entry.Version != 1 {
-		return nil, false
+	if entry.Version != outputCacheVersion {
+		return outputCacheEntry{}, false
 	}
-	return &entry, true
+	return entry, true
 }
 
+// writeOutputCache publishes dependency hashes and generated source together because
+// concurrent builds may have observed different revisions of the same files.
 func writeOutputCache(path string, entry *outputCacheEntry) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(filepath.Dir(path), ".wire-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return gob.NewEncoder(f).Encode(entry)
+	defer os.Remove(f.Name())
+	if err := gob.NewEncoder(f).Encode(entry); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
-func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (string, error) {
+// outputCacheKey fixes the dependency file order so cache entries can compare hashes by index.
+func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (string, []string, error) {
+	var dependencies []string
 	sum := sha256.New()
-	sum.Write([]byte("wire-output-cache-v1\n"))
+	sum.Write([]byte("wire-output-cache-v" + strconv.Itoa(outputCacheVersion) + "\n"))
 	sum.Write([]byte(runtime.Version()))
 	sum.Write([]byte{'\n'})
 	sum.Write([]byte(cachepolicy.ModeLabel()))
@@ -188,13 +214,15 @@ func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (s
 			for _, name := range files {
 				sum.Write([]byte(name))
 				sum.Write([]byte{'\n'})
-				if useFileContent {
+				if pkg != root {
+					dependencies = append(dependencies, name)
+				} else if useFileContent {
 					if err := writeOutputCacheContentIdentity(sum, name); err != nil {
-						return "", err
+						return "", nil, err
 					}
 				} else {
 					if err := writeOutputCacheModTimeIdentity(sum, name); err != nil {
-						return "", err
+						return "", nil, err
 					}
 				}
 			}
@@ -203,7 +231,61 @@ func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (s
 		sum.Write([]byte(pkg.ExportFile))
 		sum.Write([]byte{'\n'})
 	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
+	return hex.EncodeToString(sum.Sum(nil)), dependencies, nil
+}
+
+type dependencyFingerprint struct {
+	Content      [sha256.Size]byte
+	Declarations [sha256.Size]byte
+}
+
+// fingerprintDependencies reuses the previous parse only for byte-identical files.
+func fingerprintDependencies(files []string, previous []dependencyFingerprint) ([]dependencyFingerprint, bool, error) {
+	match := len(files) == len(previous)
+	current := make([]dependencyFingerprint, len(files))
+	for i, path := range files {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return nil, false, err
+		}
+		content := sha256.Sum256(src)
+		if i < len(previous) && previous[i].Content == content {
+			current[i] = previous[i]
+			continue
+		}
+		declarations, err := dependencyDeclarations(path, src)
+		if err != nil {
+			return nil, false, err
+		}
+		current[i] = dependencyFingerprint{Content: content, Declarations: declarations}
+		if i >= len(previous) || previous[i].Declarations != declarations {
+			match = false
+		}
+	}
+	return current, match, nil
+}
+
+// dependencyDeclarations retains provider set expressions and all package-level declarations.
+// Only the injector package can contribute function bodies to generated source.
+func dependencyDeclarations(path string, src []byte) ([sha256.Size]byte, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	positions := fset.File(file.Pos())
+	h := sha256.New()
+	start := 0
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		h.Write(src[start : positions.Offset(fn.Body.Lbrace)+1])
+		start = positions.Offset(fn.Body.Rbrace)
+	}
+	h.Write(src[start:])
+	return [sha256.Size]byte(h.Sum(nil)), nil
 }
 
 func writeOutputCacheModTimeIdentity(sum io.Writer, path string) error {
