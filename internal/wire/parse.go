@@ -153,7 +153,7 @@ type Provider struct {
 	// Pkg is the package that the Go object resides in.
 	Pkg *types.Package
 
-	// Name is the name of the Go object.
+	// Name identifies the provider relative to Pkg, including the receiver for a bound method.
 	Name string
 
 	// MethodExprRecv is the receiver type for a method expression provider.
@@ -723,8 +723,8 @@ func (oc *objectCache) processExpr(info *types.Info, pkgPath string, expr ast.Ex
 	exprPos := oc.fset.Position(expr.Pos())
 	expr = astutil.Unparen(expr)
 	if sel, ok := expr.(*ast.SelectorExpr); ok {
-		if selInfo := info.Selections[sel]; selInfo != nil && selInfo.Kind() == types.MethodExpr {
-			p, errs := processMethodExprProvider(oc.fset, info, sel, selInfo)
+		if selInfo := info.Selections[sel]; selInfo != nil && (selInfo.Kind() == types.MethodExpr || selInfo.Kind() == types.MethodVal) {
+			p, errs := processMethodProvider(oc.fset, info, sel, selInfo)
 			return p, notePositionAll(exprPos, errs)
 		}
 	}
@@ -890,7 +890,8 @@ func processFuncProvider(fset *token.FileSet, fn *types.Func) (*Provider, []erro
 	return processProviderSignature(fset, fn.Pkg(), fn.Name(), nil, fpos, sig)
 }
 
-func processMethodExprProvider(fset *token.FileSet, info *types.Info, expr *ast.SelectorExpr, sel *types.Selection) (*Provider, []error) {
+// processMethodProvider distinguishes an injected receiver from a package variable already bound to a method.
+func processMethodProvider(fset *token.FileSet, info *types.Info, expr *ast.SelectorExpr, sel *types.Selection) (*Provider, []error) {
 	obj, ok := sel.Obj().(*types.Func)
 	if !ok {
 		return nil, []error{fmt.Errorf("%s is not a function", expr.Sel.Name)}
@@ -898,6 +899,13 @@ func processMethodExprProvider(fset *token.FileSet, info *types.Info, expr *ast.
 	sig, ok := info.TypeOf(expr).(*types.Signature)
 	if !ok {
 		return nil, []error{fmt.Errorf("method expression %s does not have a function signature", expr.Sel.Name)}
+	}
+	if sel.Kind() == types.MethodVal {
+		receiver, ok := qualifiedIdentObject(info, astutil.Unparen(expr.X)).(*types.Var)
+		if !ok || receiver.Pkg() == nil || receiver.Parent() != receiver.Pkg().Scope() {
+			return nil, []error{errors.New("method value provider requires a package-level variable as receiver")}
+		}
+		return processProviderSignature(fset, receiver.Pkg(), receiver.Name()+"."+obj.Name(), nil, expr.Pos(), sig)
 	}
 	return processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
 }

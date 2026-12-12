@@ -99,6 +99,22 @@ import (
 var MegaSet = wire.NewSet(SuperSet, pkg.OtherSet)
 ```
 
+### Providing a method on a package variable
+
+If a package variable already holds a configured factory, pass its method to
+`wire.NewSet` or `wire.Build`. For example, given a package variable
+`config.Default` with a method `Open(Options) (*Client, error)`, add the method to the provider set.
+
+```go
+var clientSet = wire.NewSet(provideOptions, config.Default.Open)
+```
+
+Wire generates a call to `config.Default.Open(options)` in the injector.
+It resolves the method arguments and reads the receiver when the injector runs.
+The receiver must be a package variable visible to the generated code.
+For a receiver supplied by another provider, use a method expression such as
+`(*config.Factory).Open` instead.
+
 ### Injectors
 
 An application wires up these providers with an **injector**: a function that
