@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -196,6 +197,21 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	}
 	generate(env)
 	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "body")
+	check(true)
+	candidates, _, _, hit := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+	if !hit || len(candidates) != 1 {
+		t.Fatal("expected one cached injector after the body edit")
+	}
+	for _, candidate := range candidates {
+		entry, ok := readOutputCache(candidate.path)
+		if !ok || len(entry.Dependencies) == 0 || !slices.Equal(entry.Dependencies, candidate.dependencies) {
+			t.Fatal("a subsequent build would reparse the edited dependency")
+		}
+		if err := os.Truncate(candidate.path, 8); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false)
 	check(true)
 	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "shape")
 	check(false)

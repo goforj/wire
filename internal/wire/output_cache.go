@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +90,11 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env []string, pa
 		if !ok || !match {
 			debugf(ctx, "generate.output_cache=miss")
 			return candidates, nil, rootResult.Discovery, false
+		}
+		// Keep a long editing session from reparsing every file touched since generation.
+		if !slices.Equal(entry.Dependencies, deps) {
+			entry.Dependencies = deps
+			_ = writeOutputCache(path, &entry)
 		}
 		results = append(results, GenerateResult{
 			PkgPath:    pkg.PkgPath,
