@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	outputCacheVersion    = 2
+	outputCacheVersion    = 3
 	outputCacheDirEnv     = cachepaths.OutputCacheDirEnv
 	outputCacheEnabledEnv = "WIRE_OUTPUT_CACHE"
 )
