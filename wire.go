@@ -38,11 +38,12 @@ type ProviderSet struct{}
 // to the function will come from the providers for their types. As such, all
 // the function's parameters must be of non-identical types. The function may
 // optionally return an error as its last return value and a cleanup function
-// as the second return value. A cleanup function must be of type func() and is
-// guaranteed to be called before the cleanup function of any of the
-// provider's inputs. If any provider returns an error, the injector function
-// will call all the appropriate cleanup functions and return the error from
-// the injector function.
+// as the second return value. A cleanup function must be of type func(); a nil
+// cleanup function is treated as a no-op. Non-nil cleanup functions are
+// guaranteed to be called before the cleanup function of any of the provider's
+// inputs. If any provider returns an error, the injector function will call all
+// appropriate non-nil cleanup functions and return the error from the injector
+// function.
 //
 // Passing a ProviderSet to NewSet is the same as if the set's contents
 // were passed as arguments to NewSet directly.
