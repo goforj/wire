@@ -77,6 +77,14 @@ go run ./_tutorial
 # Output: hi there!
 ```
 
+## Find the constructor that needs a missing dependency
+
+Run `wire check ./...` to trace a wiring error from the injector to the constructor that needs the missing type. In [this example](cmd/wire/testdata/diagnostics/wire.go#L14), `initialize` supplies a `service` value, but four calls down the tree, `newController` expects a `*service`.
+
+![Wire traces initialize through newApp, newServer and newRouter to newController at wire.go:14:6 and suggests supplying a pointer or accepting a value.](docs/assets/provider-type-mismatch.png)
+
+If the controller needs to share the same service instance, change the injector parameter to `s *service`. If a copy is fine, change `newController` to accept `service`. Run `wire check ./...` again to verify the fix.
+
 ## Why would I use Wire?
 
 **Keep writing constructors. Stop maintaining the code that connects them.**
@@ -199,6 +207,7 @@ cleanup functions work the same way as in Google Wire. Here's what this fork add
 | Feature | How it helps |
 | --- | --- |
 | **Faster repeat runs** | Wire caches package information and generated code so it can skip work on later runs. See the [benchmark results](#generation-performance). |
+| **[Dependency diagnostics](#find-the-constructor-that-needs-a-missing-dependency)** | Follow a missing dependency to the constructor that needs it, see where a cycle closes, or compare conflicting bindings side by side. Use [JSON diagnostics](#diagnose-missing-providers) in tools. |
 | **Watch mode** | Run `wire watch ./...` to regenerate when Go files change. It uses filesystem notifications, with polling as a fallback. |
 | **Pin Wire in your project** | Use `-generate_command="go tool wire"` so `go generate` uses the Wire version in your `go.mod`. This also works in Go workspaces, where the default command's `-mod=mod` flag causes problems. |
 | **Workspace fixes** | Change a constructor in another module, rerun Wire, and its generated calls update too. This works with `go.work` and local `replace` directives, even if you keep Wire in a separate tools module. Fixed in [v1.3.0](https://github.com/goforj/wire/releases/tag/v1.3.0). |
