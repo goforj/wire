@@ -145,18 +145,20 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		frameStart := time.Now()
 		goSrc := g.frame(opts.Tags, opts.GenerateCommand)
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".frame", frameStart)
-		if len(opts.Header) > 0 {
-			goSrc = append(opts.Header, goSrc...)
+		if len(goSrc) > 0 {
+			if len(opts.Header) > 0 {
+				goSrc = append(opts.Header, goSrc...)
+			}
+			formatStart := time.Now()
+			fmtSrc, err := format.Source(goSrc)
+			logTiming(ctx, "generate.package."+pkg.PkgPath+".format", formatStart)
+			if err != nil {
+				generated[i].Errs = append(generated[i].Errs, err)
+			} else {
+				goSrc = fmtSrc
+			}
+			generated[i].Content = goSrc
 		}
-		formatStart := time.Now()
-		fmtSrc, err := format.Source(goSrc)
-		logTiming(ctx, "generate.package."+pkg.PkgPath+".format", formatStart)
-		if err != nil {
-			generated[i].Errs = append(generated[i].Errs, err)
-		} else {
-			goSrc = fmtSrc
-		}
-		generated[i].Content = goSrc
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".total", pkgStart)
 	}
 	writeGenerateOutputCache(cacheCandidates, generated)
