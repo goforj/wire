@@ -15,7 +15,9 @@
 package wire
 
 import (
+	"bytes"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"testing"
@@ -157,6 +159,47 @@ type (
 	}
 	if copy := copyAST(gen); copy == nil {
 		t.Fatal("expected copy")
+	}
+}
+
+func TestCopyASTGenerics(t *testing.T) {
+	t.Parallel()
+
+	const src = `package p
+
+type Box[T any] struct{ Value T }
+
+type Pair[A, B any] struct {
+	First  A
+	Second B
+}
+
+func Identity[T any](v T) T { return v }
+
+var DefaultPair = Pair[int, string]{First: 1, Second: "two"}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "generics.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+
+	for _, decl := range file.Decls {
+		var want bytes.Buffer
+		if err := format.Node(&want, fset, decl); err != nil {
+			t.Fatalf("format original %T: %v", decl, err)
+		}
+		copied := copyAST(decl)
+		if copied == nil {
+			t.Fatalf("copyAST(%T) returned nil", decl)
+		}
+		var got bytes.Buffer
+		if err := format.Node(&got, fset, copied); err != nil {
+			t.Fatalf("format copied %T: %v", copied, err)
+		}
+		if got.String() != want.String() {
+			t.Fatalf("copied %T differs from original:\n--- got ---\n%s\n--- want ---\n%s", decl, got.String(), want.String())
+		}
 	}
 }
 
