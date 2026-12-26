@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/packages"
 
@@ -25,7 +27,7 @@ import (
 )
 
 const (
-	outputCacheVersion    = 3
+	outputCacheVersion    = 4
 	outputCacheDirEnv     = cachepaths.OutputCacheDirEnv
 	outputCacheEnabledEnv = "WIRE_OUTPUT_CACHE"
 )
@@ -180,11 +182,62 @@ func writeOutputCache(path string, entry *outputCacheEntry) error {
 	return os.Rename(f.Name(), path)
 }
 
-// outputCacheKey fixes the dependency file order so cache entries can compare hashes by index.
+// generatorIdentity avoids reading a development binary once per package.
+var generatorIdentity = sync.OnceValues(func() (string, error) {
+	info, _ := debug.ReadBuildInfo()
+	if version := generatorVersion(info); version != "" {
+		return version, nil
+	}
+	// Local rebuilds can share a module version even when generated code changes.
+	path, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return executableIdentity(path)
+})
+
+// generatorVersion returns an empty string when module metadata cannot distinguish local builds.
+func generatorVersion(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	version := info.Main.Version
+	if version == "" || version == "(devel)" || strings.HasSuffix(version, "+dirty") {
+		return ""
+	}
+	return info.Main.Path + "@" + version
+}
+
+// executableIdentity separates unversioned builds without depending on the installation path.
+func executableIdentity(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// outputCacheKey bypasses cached output when the running generator cannot be identified.
 func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (string, []string, error) {
+	identity, err := generatorIdentity()
+	if err != nil {
+		return "", nil, err
+	}
+	return outputCacheKeyForGenerator(wd, opts, root, identity)
+}
+
+// outputCacheKeyForGenerator fixes dependency order so entries can compare hashes by index.
+func outputCacheKeyForGenerator(wd string, opts *GenerateOptions, root *packages.Package, identity string) (string, []string, error) {
 	var dependencies []string
 	sum := sha256.New()
 	sum.Write([]byte("wire-output-cache-v" + strconv.Itoa(outputCacheVersion) + "\n"))
+	sum.Write([]byte(identity))
+	sum.Write([]byte{0})
 	sum.Write([]byte(runtime.Version()))
 	sum.Write([]byte{'\n'})
 	sum.Write([]byte(cachepolicy.ModeLabel()))
