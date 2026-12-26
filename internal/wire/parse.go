@@ -840,7 +840,7 @@ func (oc *objectCache) finalizeProviderSet(pset *ProviderSet) []error {
 	if len(errs) > 0 {
 		return errs
 	}
-	if errs := verifyAcyclic(pset.providerMap, oc.hasher); len(errs) > 0 {
+	if errs := verifyAcyclic(oc.fset, pset.providerMap, oc.hasher); len(errs) > 0 {
 		return errs
 	}
 	return nil

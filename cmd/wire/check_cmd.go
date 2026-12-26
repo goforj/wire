@@ -78,8 +78,9 @@ func (cmd *checkCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...inter
 	_, errs := wire.Load(ctx, wd, os.Environ(), cmd.tags, packages(f))
 	logTiming(cmd.profile.timings, "wire.Load", loadStart)
 	if len(errs) > 0 {
-		cmd.diagnostics.report(errs)
-		log.Println("error loading packages")
+		if !cmd.diagnostics.report(errs) {
+			log.Println("error loading packages")
+		}
 		return subcommands.ExitFailure
 	}
 	logTiming(cmd.profile.timings, "total", totalStart)

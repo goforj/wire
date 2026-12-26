@@ -35,7 +35,7 @@ func TestProviderHint(t *testing.T) {
 			for _, typ := range test.available {
 				set.providerMap.Set(typ, &ProvidedType{t: typ, p: &Provider{}})
 			}
-			if got := providerHint(set, test.missing); !strings.Contains(got, test.want) {
+			if got, _ := providerHint(set, test.missing); !strings.Contains(got, test.want) {
 				t.Fatalf("hint = %q, want %q", got, test.want)
 			}
 		})

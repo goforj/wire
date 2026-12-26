@@ -29,11 +29,10 @@ func (d diagnosticOutput) failure(err error) {
 	log.Println(err)
 }
 
-// report preserves the normal exit status and keeps progress messages on stderr.
-func (d diagnosticOutput) report(errs []error) {
+// report returns true when the terminal already shows a complete explanation.
+func (d diagnosticOutput) report(errs []error) bool {
 	if !d.json {
-		logErrors(errs)
-		return
+		return logErrors(errs)
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	for _, err := range errs {
@@ -47,7 +46,8 @@ func (d diagnosticOutput) report(errs []error) {
 		}
 		if err := encoder.Encode(record); err != nil {
 			log.Printf("write diagnostic: %v", err)
-			return
+			return false
 		}
 	}
+	return false
 }

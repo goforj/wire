@@ -35,9 +35,22 @@ func terminalDiagnostic(err error) string {
 	return msg + "\nhint: " + missing.Hint
 }
 
-// logErrors prints terminal diagnostics on stderr.
-func logErrors(errs []error) {
+// logErrors reports whether every error received a self-contained terminal diagnostic.
+func logErrors(errs []error) bool {
+	interactive := stderrIsTTY() && os.Getenv("TERM") != "dumb"
+	formatted := interactive
+	var view diagnosticView
+	if interactive {
+		view = newDiagnosticView()
+	}
 	for _, err := range errs {
+		if interactive {
+			if rendered := view.render(err); rendered != "" {
+				fmt.Fprint(os.Stderr, rendered)
+				continue
+			}
+		}
+		formatted = false
 		msg := terminalDiagnostic(err)
 		if strings.Contains(msg, "\n") {
 			logMultilineError("\n    " + strings.ReplaceAll(msg, "\n", "\n    "))
@@ -45,6 +58,7 @@ func logErrors(errs []error) {
 		}
 		logMultilineError(msg)
 	}
+	return formatted
 }
 
 func formatLoggedError(err error) string {

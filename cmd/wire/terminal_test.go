@@ -1,0 +1,92 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/goforj/wire/internal/wire"
+)
+
+// TestDiagnosticView verifies that the terminal keeps the direct consumer and repair visible.
+func TestDiagnosticView(t *testing.T) {
+	dir := t.TempDir()
+	view := diagnosticView{dir: dir, width: 44}
+	missing := &wire.MissingProviderError{
+		Expected: "*app.Service", Available: "app.Service",
+		Injector: "Initialize", Position: filepath.Join(dir, "wire.go") + ":8:1",
+		Chain: []wire.Dependency{
+			{Display: "app.NewController", ProviderSet: "handlers", Position: filepath.Join(dir, "controller.go") + ":12:6"},
+			{Display: "app.NewRouter"},
+		},
+	}
+	got := view.render(fmt.Errorf("wrapped: %w", missing))
+	for _, want := range []string{"WIRE   Provider type mismatch", "Expected      *app.Service", "Available     app.Service", "Provider set  handlers", "Initialize  wire.go:8:1", "└─ app.NewRouter\n     └─ app.NewController", "controller.go:12:6", "Suggested fix"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+	if strings.Contains(got, dir) || strings.Contains(got, "\033") {
+		t.Fatal(got)
+	}
+	for _, line := range strings.Split(got, "\n") {
+		if utf8.RuneCountInString(line) > view.width {
+			t.Fatalf("too wide: %q", line)
+		}
+	}
+	view.color = true
+	if !strings.Contains(view.render(missing), "\033[1;36mWIRE\033[0m") {
+		t.Fatal("missing color reset")
+	}
+	view.color = false
+	missing.Available = ""
+	missing.Chain = nil
+	missing.Hint = "Register a provider."
+	got = view.render(missing)
+	if !strings.Contains(got, "Missing provider") || !strings.Contains(got, "Register a provider.") || strings.Contains(got, "Dependency path") {
+		t.Fatal(got)
+	}
+	if view.render(errors.New("ordinary error")) != "" {
+		t.Fatal("expected standard logging")
+	}
+}
+
+// TestGraphDiagnostic distinguishes independent bindings from cyclic dependencies.
+func TestGraphDiagnostic(t *testing.T) {
+	view := diagnosticView{width: 76}
+	graph := &wire.GraphError{Title: "Multiple bindings", Subject: "*app.Store", Steps: []wire.GraphStep{
+		{Name: "app.NewStore", Position: "store.go:9:1"},
+		{Name: "app.NewTestStore", Position: "test.go:15:1", Via: []string{"SuperSet", "Set"}},
+	}}
+	got := view.render(graph)
+	if !strings.Contains(got, "via SuperSet → Set") || !strings.Contains(got, "1   app.NewStore  store.go:9:1") || !strings.Contains(got, "2   app.NewTestStore  test.go:15:1") {
+		t.Fatal(got)
+	}
+	graph.Cycle = true
+	graph.Title = "Dependency cycle"
+	got = view.render(graph)
+	if strings.Count(got, "app.NewStore") != 2 || !strings.Contains(got, "└─ app.NewTestStore") {
+		t.Fatal(got)
+	}
+}
+
+// TestMissingFieldParent keeps the field declaration visible when no constructor consumes the missing type.
+func TestMissingFieldParent(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, errs := wire.Load(t.Context(), dir, os.Environ(), "", []string{"./testdata/fields"})
+	if len(errs) != 1 {
+		t.Fatalf("expected one missing parent, got %v", errs)
+	}
+	view := diagnosticView{width: 80, dir: dir}
+	got := view.render(errs[0])
+	if !strings.Contains(got, "wire.FieldsOf · fields.config.Port") || !strings.Contains(got, "wire.go:8:") {
+		t.Fatal(got)
+	}
+}
