@@ -320,6 +320,14 @@ wire
 wire gen ./...
 ```
 
+## Diagnose missing providers
+
+Run `wire check ./...` to check your injectors without writing files. When a provider is missing, start with the first `needed by` line. If that line names a provider set, Wire also shows the constructor and its source location. Check the hint for a pointer mismatch or a missing interface binding.
+
+Use `wire check -json ./...` or `wire gen -json ./...` to read diagnostics in a tool. Each error produces one JSON object on stdout. A successful run leaves stdout empty. Progress and summaries go to stderr. Check the exit status to detect failure.
+
+Each object includes `code` and `message`. For `missing-provider`, Wire also reports `injector`, `position`, `missing_type` and `hint`. The optional `chain` starts with the direct consumer and continues to the injector output, even when the terminal would shorten it. A missing injector output has no chain. Other errors use the code `error`.
+
 ## Development
 
 Use `make test` for the test suite and `make vet` for static checks.

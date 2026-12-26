@@ -114,9 +114,8 @@ func solve(fset *token.FileSet, out types.Type, given *types.Tuple, set *Provide
 	var used []*providerSetSrc
 	var calls []call
 	type frame struct {
-		t    types.Type
-		from types.Type
-		up   *frame
+		t  types.Type
+		up *frame
 	}
 	stk := []frame{{t: out}}
 dfs:
@@ -129,17 +128,25 @@ dfs:
 
 		pv := set.For(curr.t)
 		if pv.IsNil() {
-			if curr.from == nil {
-				ec.add(fmt.Errorf("no provider found for %s, output of injector", types.TypeString(curr.t, nil)))
-				index.Set(curr.t, errAbort)
-				continue
+			missing := &MissingProviderError{
+				Injector:    set.InjectorArgs.Name,
+				Position:    fset.Position(set.InjectorArgs.Pos).String(),
+				MissingType: types.TypeString(curr.t, nil),
+				Hint:        providerHint(set, curr.t),
 			}
-			sb := new(strings.Builder)
-			fmt.Fprintf(sb, "no provider found for %s", types.TypeString(curr.t, nil))
 			for f := curr.up; f != nil; f = f.up {
-				fmt.Fprintf(sb, "\nneeded by %s in %s", types.TypeString(f.t, nil), set.srcMap.At(f.t).(*providerSetSrc).description(fset, f.t))
+				source := set.srcMap.At(f.t).(*providerSetSrc)
+				step := Dependency{Type: types.TypeString(f.t, nil), Source: source.description(fset, f.t)}
+				if source.Import != nil {
+					step.ProviderSet = source.Import.VarName
+				}
+				if pv := set.For(f.t); pv.IsProvider() {
+					step.Provider = pv.Provider().Name
+					step.Position = fset.Position(pv.Provider().Pos).String()
+				}
+				missing.Chain = append(missing.Chain, step)
 			}
-			ec.add(errors.New(sb.String()))
+			ec.add(missing)
 			index.Set(curr.t, errAbort)
 			continue
 		}
@@ -149,7 +156,7 @@ dfs:
 			// Interface binding does not create a call.
 			i := index.At(concrete)
 			if i == nil {
-				stk = append(stk, curr, frame{t: concrete, from: curr.t, up: &curr})
+				stk = append(stk, curr, frame{t: concrete, up: &curr})
 				continue
 			}
 			index.Set(curr.t, i)
@@ -173,7 +180,7 @@ dfs:
 						stk = append(stk, curr)
 						visitedArgs = false
 					}
-					stk = append(stk, frame{t: a.Type, from: curr.t, up: &curr})
+					stk = append(stk, frame{t: a.Type, up: &curr})
 				}
 			}
 			if !visitedArgs {
@@ -226,7 +233,7 @@ dfs:
 			if index.At(f.Parent) == nil {
 				// Fields have one dependency which is the parent struct. Make
 				// sure to visit it first if it is not already visited.
-				stk = append(stk, curr, frame{t: f.Parent, from: curr.t, up: &curr})
+				stk = append(stk, curr, frame{t: f.Parent, up: &curr})
 				continue
 			}
 			index.Set(curr.t, given.Len()+len(calls))

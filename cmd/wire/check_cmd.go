@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -26,8 +27,9 @@ import (
 )
 
 type checkCmd struct {
-	tags    string
-	profile profileFlags
+	diagnostics diagnosticOutput
+	tags        string
+	profile     profileFlags
 }
 
 // Name returns the subcommand name.
@@ -40,7 +42,7 @@ func (*checkCmd) Synopsis() string {
 
 // Usage returns the help text for the subcommand.
 func (*checkCmd) Usage() string {
-	return `check [-tags tag,list] [packages]
+	return `check [-tags tag,list] [-json] [packages]
 
   Given one or more packages, check prints any type-checking or Wire errors
   found with top-level variable provider sets or injector functions.
@@ -52,6 +54,7 @@ func (*checkCmd) Usage() string {
 // SetFlags registers flags for the subcommand.
 func (cmd *checkCmd) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&cmd.tags, "tags", "", "append build tags to the default wirebuild")
+	cmd.diagnostics.addFlags(f)
 	cmd.profile.addFlags(f)
 }
 
@@ -59,7 +62,7 @@ func (cmd *checkCmd) SetFlags(f *flag.FlagSet) {
 func (cmd *checkCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...interface{}) subcommands.ExitStatus {
 	stop, err := cmd.profile.start()
 	if err != nil {
-		log.Println(err)
+		cmd.diagnostics.failure(err)
 		return subcommands.ExitFailure
 	}
 	defer stop()
@@ -68,14 +71,14 @@ func (cmd *checkCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...inter
 
 	wd, err := os.Getwd()
 	if err != nil {
-		log.Println("failed to get working directory: ", err)
+		cmd.diagnostics.failure(fmt.Errorf("failed to get working directory: %w", err))
 		return subcommands.ExitFailure
 	}
 	loadStart := time.Now()
 	_, errs := wire.Load(ctx, wd, os.Environ(), cmd.tags, packages(f))
 	logTiming(cmd.profile.timings, "wire.Load", loadStart)
 	if len(errs) > 0 {
-		logErrors(errs)
+		cmd.diagnostics.report(errs)
 		log.Println("error loading packages")
 		return subcommands.ExitFailure
 	}
