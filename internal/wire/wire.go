@@ -188,7 +188,7 @@ func generateInjectors(oc *objectCache, g *gen, pkg *packages.Package) (injector
 			}
 			buildCall, err := findInjectorBuild(pkg.TypesInfo, fn)
 			if err != nil {
-				ec.add(err)
+				ec.add(notePosition(g.pkg.Fset.Position(fn.Pos()), fmt.Errorf("inject %s: %v", fn.Name.Name, err)))
 				continue
 			}
 			if buildCall == nil {
