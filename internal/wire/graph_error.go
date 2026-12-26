@@ -16,7 +16,9 @@ type GraphError struct {
 // GraphStep identifies one declaration along a cycle or one conflicting binding.
 type GraphStep struct {
 	Name, Position string
-	Via            []string
+	// Field is the selector read by a wire.FieldsOf step.
+	Field string
+	Via   []string
 }
 
 // Error preserves the solver text used by existing tools.

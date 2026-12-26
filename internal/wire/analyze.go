@@ -134,7 +134,11 @@ dfs:
 				MissingType: types.TypeString(curr.t, nil),
 				Expected:    shortType(curr.t),
 			}
-			missing.Hint, missing.Available = providerHint(set, curr.t)
+			var consumer ProvidedType
+			if curr.up != nil {
+				consumer = set.For(curr.up.t)
+			}
+			missing.Hint, missing.Available = providerHint(set, curr.t, consumer)
 			for f := curr.up; f != nil; f = f.up {
 				source := set.srcMap.At(f.t).(*providerSetSrc)
 				step := Dependency{Display: shortType(f.t), Type: types.TypeString(f.t, nil), Source: source.description(fset, f.t)}
@@ -149,7 +153,8 @@ dfs:
 					step.Position = fset.Position(pv.Provider().Pos).String()
 				} else if pv.IsField() {
 					field := pv.Field()
-					step.Display = "wire.FieldsOf · " + shortType(field.Parent) + "." + field.Name
+					step.Display = "wire.FieldsOf"
+					step.Field = shortType(field.Parent) + "." + field.Name
 					step.Position = fset.Position(field.Pos).String()
 				}
 				missing.Chain = append(missing.Chain, step)

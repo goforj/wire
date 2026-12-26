@@ -116,6 +116,10 @@ func (v diagnosticView) path(b *strings.Builder, steps []wire.GraphStep) {
 	fmt.Fprintln(b, "\n  "+v.style("1", "Dependency path"))
 	for i, step := range steps {
 		prefix := ""
+		if step.Field != "" && 2+uniseg.StringWidth(step.Name+" · "+step.Field) <= v.width {
+			step.Name += " · " + step.Field
+			step.Field = ""
+		}
 		if i > 0 {
 			room := v.width - 2 - uniseg.StringWidth(step.Name)
 			switch {
@@ -127,6 +131,11 @@ func (v diagnosticView) path(b *strings.Builder, steps []wire.GraphStep) {
 			case room == 1:
 				prefix = "└"
 			}
+		}
+		if step.Field != "" {
+			v.row(b, prefix, step.Name, "")
+			prefix = strings.Repeat(" ", min(uniseg.StringWidth(prefix), max(0, v.width-2-uniseg.StringWidth(step.Field))))
+			step.Name = step.Field
 		}
 		v.row(b, prefix, step.Name, step.Position)
 	}
@@ -209,7 +218,7 @@ func (v diagnosticView) render(err error) string {
 			}
 			steps := []wire.GraphStep{{Name: missing.Injector, Position: missing.Position}}
 			for i := len(missing.Chain) - 1; i >= 0; i-- {
-				steps = append(steps, wire.GraphStep{Name: missing.Chain[i].Display})
+				steps = append(steps, wire.GraphStep{Name: missing.Chain[i].Display, Field: missing.Chain[i].Field})
 			}
 			steps[len(steps)-1].Position = first.Position
 			v.path(&b, steps)

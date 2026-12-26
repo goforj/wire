@@ -35,7 +35,7 @@ func TestProviderHint(t *testing.T) {
 			for _, typ := range test.available {
 				set.providerMap.Set(typ, &ProvidedType{t: typ, p: &Provider{}})
 			}
-			if got, _ := providerHint(set, test.missing); !strings.Contains(got, test.want) {
+			if got, _ := providerHint(set, test.missing, ProvidedType{}); !strings.Contains(got, test.want) {
 				t.Fatalf("hint = %q, want %q", got, test.want)
 			}
 		})
@@ -122,7 +122,7 @@ func TestProviderHintDependencies(t *testing.T) {
 			for typ, provided := range test.graph {
 				set.providerMap.Set(typ, provided)
 			}
-			hint, available := providerHint(set, test.missing)
+			hint, available := providerHint(set, test.missing, ProvidedType{})
 			if !strings.Contains(hint, test.want) || available != test.available {
 				t.Fatalf("providerHint = (%q, %q), want (%q, %q)", hint, available, test.want, test.available)
 			}
@@ -140,4 +140,23 @@ func hintProviderType(typ types.Type, dependencies ...types.Type) *ProvidedType 
 		provider.Args = append(provider.Args, ProviderInput{Type: dependency})
 	}
 	return &ProvidedType{t: typ, p: provider}
+}
+
+// TestProviderHintDuplicateInput covers both directions of a pointer mismatch.
+func TestProviderHintDuplicateInput(t *testing.T) {
+	value := types.Typ[types.String]
+	ptr := types.NewPointer(value)
+	consumer := hintProviderType(types.Typ[types.Int], value, ptr)
+	for _, missing := range []types.Type{value, ptr} {
+		set := &ProviderSet{providerMap: new(typeutil.Map)}
+		for _, arg := range consumer.Provider().Args {
+			if !types.Identical(arg.Type, missing) {
+				set.providerMap.Set(arg.Type, hintProviderType(arg.Type))
+			}
+		}
+		hint, available := providerHint(set, missing, *consumer)
+		if hint != "Provide "+shortType(missing)+"." || available != "" {
+			t.Fatalf("unsafe substitution for %s: %q (%q)", missing, hint, available)
+		}
+	}
 }

@@ -112,6 +112,12 @@ func TestMissingFieldParent(t *testing.T) {
 	if !strings.Contains(got, "wire.FieldsOf · fields.config.Port") || !strings.Contains(got, "wire.go:8:") {
 		t.Fatal(got)
 	}
+	view.width = 26
+	view.dir = filepath.Join(dir, "testdata", "fields")
+	got = view.render(errs[0])
+	if !strings.Contains(got, "└─ wire.FieldsOf\n     fields.config.Port\n     wire.go:8:") {
+		t.Fatal(got)
+	}
 }
 
 // TestBindingDisplayWidth covers wide glyphs and combining marks in the same column.
@@ -175,5 +181,29 @@ func TestCompactBranches(t *testing.T) {
 		if !strings.HasSuffix(b.String(), "\n  "+prefix+"diagnostics.newController\n") {
 			t.Fatal(b.String())
 		}
+	}
+}
+
+// TestUnsafePointerSubstitutions checks that the solver passes the direct consumer to hint selection.
+func TestUnsafePointerSubstitutions(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, errs := wire.Load(t.Context(), dir, os.Environ(), "", []string{"./testdata/mismatch"})
+	want := map[string]bool{"port": true, "portPointer": true}
+	view := diagnosticView{dir: dir, width: 80}
+	for _, err := range errs {
+		var missing *wire.MissingProviderError
+		if !errors.As(err, &missing) || !want[missing.Injector] {
+			t.Fatalf("unexpected diagnostic: %v", err)
+		}
+		delete(want, missing.Injector)
+		if got := view.render(err); missing.Hint != "Provide *mismatch.config." || !strings.Contains(got, "\n  Provide *mismatch.config.\n") {
+			t.Errorf("%s: unsafe repair in %s", missing.Injector, got)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing diagnostics: %v", want)
 	}
 }
