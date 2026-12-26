@@ -337,9 +337,9 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 				if len(errs) > 0 {
 					ec.add(mapErrors(errs, func(e error) error {
 						if w, ok := e.(*wireErr); ok {
-							return notePosition(w.position, fmt.Errorf("inject %s: %v", fn.Name.Name, w.error))
+							return notePosition(w.position, fmt.Errorf("inject %s: %w", fn.Name.Name, w.error))
 						}
-						return notePosition(fset.Position(fn.Pos()), fmt.Errorf("inject %s: %v", fn.Name.Name, e))
+						return notePosition(fset.Position(fn.Pos()), fmt.Errorf("inject %s: %w", fn.Name.Name, e))
 					})...)
 					continue
 				}
@@ -840,7 +840,7 @@ func (oc *objectCache) finalizeProviderSet(pset *ProviderSet) []error {
 	if len(errs) > 0 {
 		return errs
 	}
-	if errs := verifyAcyclic(pset.providerMap, oc.hasher); len(errs) > 0 {
+	if errs := verifyAcyclic(oc.fset, pset.providerMap, oc.hasher); len(errs) > 0 {
 		return errs
 	}
 	return nil

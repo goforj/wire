@@ -82,3 +82,6 @@ func (w *wireErr) Error() string {
 	}
 	return w.position.String() + ": " + w.error.Error()
 }
+
+// Unwrap preserves solver diagnostics under the source location.
+func (w *wireErr) Unwrap() error { return w.error }

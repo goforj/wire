@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+
+	"github.com/goforj/wire/internal/wire"
 )
 
 const (
@@ -16,15 +19,46 @@ const (
 	maxLoggedErrorLines = 5
 )
 
-func logErrors(errs []error) {
+// terminalDiagnostic keeps the repair visible even when the dependency path is truncated.
+func terminalDiagnostic(err error) string {
+	msg := truncateLoggedError(formatLoggedError(err))
+	var missing *wire.MissingProviderError
+	if !errors.As(err, &missing) {
+		return msg
+	}
+	if len(missing.Chain) > 0 {
+		first := missing.Chain[0]
+		if first.Provider != "" && first.ProviderSet != "" {
+			msg += fmt.Sprintf("\nrequired by %s (%s)", first.Provider, first.Position)
+		}
+	}
+	return msg + "\nhint: " + missing.Hint
+}
+
+// logErrors reports whether every error received a self-contained terminal diagnostic.
+func logErrors(errs []error) bool {
+	interactive := stderrIsTTY() && os.Getenv("TERM") != "dumb"
+	formatted := interactive
+	var view diagnosticView
+	if interactive {
+		view = newDiagnosticView()
+	}
 	for _, err := range errs {
-		msg := truncateLoggedError(formatLoggedError(err))
+		if interactive {
+			if rendered := view.render(err); rendered != "" {
+				fmt.Fprint(os.Stderr, rendered)
+				continue
+			}
+		}
+		formatted = false
+		msg := terminalDiagnostic(err)
 		if strings.Contains(msg, "\n") {
 			logMultilineError("\n    " + strings.ReplaceAll(msg, "\n", "\n    "))
 			continue
 		}
 		logMultilineError(msg)
 	}
+	return formatted
 }
 
 func formatLoggedError(err error) string {

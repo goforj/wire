@@ -104,7 +104,7 @@ func (cmd *watchCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...inter
 
 	env := os.Environ()
 	runGenerate := func() {
-		_ = runGenerateCommand(ctx, wd, env, packages(f), opts, cmd.profile.timings)
+		_ = runGenerateCommand(ctx, wd, env, packages(f), opts, cmd.profile.timings, diagnosticOutput{})
 	}
 
 	root, err := moduleRoot(wd, env)

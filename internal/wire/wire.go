@@ -370,9 +370,9 @@ func (g *gen) inject(pos token.Pos, name string, sig *types.Signature, set *Prov
 	if len(errs) > 0 {
 		return mapErrors(errs, func(e error) error {
 			if w, ok := e.(*wireErr); ok {
-				return notePosition(w.position, fmt.Errorf("inject %s: %v", name, w.error))
+				return notePosition(w.position, fmt.Errorf("inject %s: %w", name, w.error))
 			}
-			return notePosition(g.pkg.Fset.Position(pos), fmt.Errorf("inject %s: %v", name, e))
+			return notePosition(g.pkg.Fset.Position(pos), fmt.Errorf("inject %s: %w", name, e))
 		})
 	}
 	type pendingVar struct {
