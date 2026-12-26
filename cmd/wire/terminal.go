@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/goforj/wire/internal/wire"
+	"github.com/rivo/uniseg"
 )
 
 // diagnosticView keeps layout independent of whether color is enabled.
@@ -29,12 +29,12 @@ func newDiagnosticView() diagnosticView {
 		width = 80
 	}
 	dir, _ := os.Getwd()
-	return diagnosticView{width: min(88, max(28, width-2)), color: shouldColorStderr(), dir: dir}
+	return diagnosticView{width: min(88, max(2, width-2)), color: shouldColorStderr(), dir: dir}
 }
 
 // style confines color to labels, leaving paths readable on light and dark backgrounds.
 func (v diagnosticView) style(code, s string) string {
-	if !v.color {
+	if !v.color || s == "" {
 		return s
 	}
 	return "\033[" + code + "m" + s + ansiReset
@@ -56,13 +56,32 @@ func (v diagnosticView) location(pos string) string {
 	return pos
 }
 
-// row moves a source location below its declaration when the two cannot fit together.
+// row prints an unstyled value alongside its label or tree branch.
 func (v diagnosticView) row(b *strings.Builder, prefix, name, pos string) {
+	v.valueRow(b, prefix, name, pos, "")
+}
+
+// valueRow measures terminal cells before adding color. Move the value or
+// location to the next line when the remaining space would split an identifier.
+func (v diagnosticView) valueRow(b *strings.Builder, prefix, name, pos, color string) {
+	indent := uniseg.StringWidth(prefix)
+	width := uniseg.StringWidth(name)
+	if 2+indent+width > v.width && prefix != "" {
+		if label := strings.TrimSpace(prefix); label != "" {
+			fmt.Fprintln(b, "  "+v.style("2", label))
+		}
+		prefix = ""
+		indent = 0
+	}
+	if color != "" {
+		name = v.style(color, name)
+	}
 	fmt.Fprint(b, "  ", v.style("2", prefix), name)
 	if path := v.location(pos); path != "" {
 		sep := "  "
-		if utf8.RuneCountInString(prefix+name+path)+4 > v.width {
-			sep = "\n  " + strings.Repeat(" ", min(utf8.RuneCountInString(prefix), max(0, v.width-2-utf8.RuneCountInString(path))))
+		pathWidth := uniseg.StringWidth(path)
+		if indent+width+pathWidth+4 > v.width {
+			sep = "\n  " + strings.Repeat(" ", min(indent, max(0, v.width-2-pathWidth)))
 		}
 		fmt.Fprint(b, sep, v.style("36", path))
 	}
@@ -74,7 +93,7 @@ func (v diagnosticView) suggestion(b *strings.Builder, hint string) {
 	fmt.Fprintln(b, "\n  "+v.style("1;32", "Suggested fix"))
 	col := 0
 	for _, word := range strings.Fields(hint) {
-		n := utf8.RuneCountInString(word)
+		n := uniseg.StringWidth(word)
 		if col > 0 && col+1+n > v.width {
 			b.WriteByte('\n')
 			col = 0
@@ -98,8 +117,16 @@ func (v diagnosticView) path(b *strings.Builder, steps []wire.GraphStep) {
 	for i, step := range steps {
 		prefix := ""
 		if i > 0 {
-			depth := min(i-1, max(0, (v.width-5-utf8.RuneCountInString(step.Name))/3))
-			prefix = strings.Repeat("   ", depth) + "└─ "
+			room := v.width - 2 - uniseg.StringWidth(step.Name)
+			switch {
+			case room >= 3:
+				depth := min(i-1, (room-3)/3)
+				prefix = strings.Repeat("   ", depth) + "└─ "
+			case room == 2:
+				prefix = "└ "
+			case room == 1:
+				prefix = "└"
+			}
 		}
 		v.row(b, prefix, step.Name, step.Position)
 	}
@@ -108,20 +135,28 @@ func (v diagnosticView) path(b *strings.Builder, steps []wire.GraphStep) {
 // bindings aligns the type and both declarations as a group. If any location
 // cannot fit, all locations move below their declarations.
 func (v diagnosticView) bindings(b *strings.Builder, graph *wire.GraphError) {
-	nameWidth := utf8.RuneCountInString(graph.Subject)
-	pathWidth := utf8.RuneCountInString(v.location(graph.Position))
+	nameWidth := uniseg.StringWidth(graph.Subject)
+	pathWidth := uniseg.StringWidth(v.location(graph.Position))
 	for _, step := range graph.Steps {
-		nameWidth = max(nameWidth, utf8.RuneCountInString(step.Name))
-		pathWidth = max(pathWidth, utf8.RuneCountInString(v.location(step.Position)))
+		nameWidth = max(nameWidth, uniseg.StringWidth(step.Name))
+		pathWidth = max(pathWidth, uniseg.StringWidth(v.location(step.Position)))
 	}
 	// Preserve the normal label column when possible, with two spaces after "Binding 1".
 	indent := max(11, min(14, v.width-2-nameWidth))
+	stack := 2+indent+nameWidth > v.width
+	if stack {
+		indent = 0
+	}
 	pathIndent := min(indent, max(0, v.width-2-pathWidth))
-	inline := 2+indent+nameWidth+2+pathWidth <= v.width
+	inline := !stack && 2+indent+nameWidth+2+pathWidth <= v.width
 	write := func(label, name, pos string) {
 		prefix := fmt.Sprintf("%-*s", indent, label)
+		if stack {
+			fmt.Fprintln(b, "  "+v.style("2", label))
+			prefix = ""
+		}
 		if inline && pos != "" {
-			name = fmt.Sprintf("%-*s", nameWidth, name)
+			name += strings.Repeat(" ", nameWidth-uniseg.StringWidth(name))
 		}
 		if inline || pos == "" {
 			v.row(b, prefix, name, pos)
@@ -129,7 +164,7 @@ func (v diagnosticView) bindings(b *strings.Builder, graph *wire.GraphError) {
 		}
 		v.row(b, prefix, name, "")
 		path := v.location(pos)
-		v.row(b, strings.Repeat(" ", pathIndent), v.style("36", path), "")
+		v.valueRow(b, strings.Repeat(" ", pathIndent), path, "", "36")
 	}
 	write("Type", graph.Subject, graph.Position)
 	for i, step := range graph.Steps {
@@ -146,7 +181,11 @@ func (v diagnosticView) render(err error) string {
 	var graph *wire.GraphError
 	var b strings.Builder
 	heading := func(title string) {
-		fmt.Fprintln(&b, "\n  "+v.style("1;36", "WIRE")+"   "+v.style("1", title))
+		sep := "   "
+		if 9+uniseg.StringWidth(title) > v.width {
+			sep = "\n  "
+		}
+		fmt.Fprintln(&b, "\n  "+v.style("1;36", "WIRE")+sep+v.style("1", title))
 		fmt.Fprintln(&b, "  "+v.style("2;90", strings.Repeat("─", v.width-2)))
 	}
 	switch {
@@ -154,12 +193,12 @@ func (v diagnosticView) render(err error) string {
 		hint := missing.Hint
 		if missing.Available != "" {
 			heading("Provider type mismatch")
-			v.row(&b, "Expected      ", v.style("1;33", missing.Expected), "")
+			v.valueRow(&b, "Expected      ", missing.Expected, "", "1;33")
 			v.row(&b, "Available     ", missing.Available, "")
 			hint = fmt.Sprintf("Provide %s or request %s instead.", missing.Expected, missing.Available)
 		} else {
 			heading("Missing provider")
-			v.row(&b, "Required      ", v.style("1;33", missing.Expected), "")
+			v.valueRow(&b, "Required      ", missing.Expected, "", "1;33")
 		}
 		if len(missing.Chain) == 0 {
 			v.row(&b, "Injector      ", missing.Injector, missing.Position)

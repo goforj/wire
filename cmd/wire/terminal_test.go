@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/goforj/wire/internal/wire"
+	"github.com/rivo/uniseg"
 )
 
 // TestDiagnosticView verifies that the terminal keeps the direct consumer and repair visible.
@@ -34,7 +34,7 @@ func TestDiagnosticView(t *testing.T) {
 		t.Fatal(got)
 	}
 	for _, line := range strings.Split(got, "\n") {
-		if utf8.RuneCountInString(line) > view.width {
+		if uniseg.StringWidth(line) > view.width {
 			t.Fatalf("too wide: %q", line)
 		}
 	}
@@ -83,9 +83,9 @@ func TestGraphDiagnostic(t *testing.T) {
 	}
 	view.width = 29
 	graph.Steps[1].Via = nil
-	graph.Steps[0].Position = "internal/store/store.go:9:1"
+	graph.Steps[0].Position = filepath.Join("internal", "store", "store.go") + ":9:1"
 	got = view.render(graph)
-	if !strings.Contains(got, "Binding 1  app.NewStore\n  internal/store/store.go:9:1") || !strings.Contains(got, "\n  test.go:15:1") {
+	if !strings.Contains(got, "Binding 1  app.NewStore\n  "+graph.Steps[0].Position) || !strings.Contains(got, "\n  test.go:15:1") {
 		t.Fatal(got)
 	}
 	view.width = 76
@@ -111,5 +111,69 @@ func TestMissingFieldParent(t *testing.T) {
 	got := view.render(errs[0])
 	if !strings.Contains(got, "wire.FieldsOf · fields.config.Port") || !strings.Contains(got, "wire.go:8:") {
 		t.Fatal(got)
+	}
+}
+
+// TestBindingDisplayWidth covers wide glyphs and combining marks in the same column.
+func TestBindingDisplayWidth(t *testing.T) {
+	view := diagnosticView{width: 42}
+	graph := &wire.GraphError{Title: "Multiple bindings", Subject: "cafe\u0301", Position: "路径.go:9:1", Steps: []wire.GraphStep{
+		{Name: "database.Open", Position: "a.go:1:1"},
+		{Name: "database.打开", Position: "b.go:1:1"},
+	}}
+	got := view.render(graph)
+	want := "  Type          cafe\u0301           路径.go:9:1\n  Binding 1     database.Open  a.go:1:1\n  Binding 2     database.打开  b.go:1:1"
+	if !strings.Contains(got, want) {
+		t.Fatal(got)
+	}
+	view.width--
+	got = view.render(graph)
+	for _, path := range []string{"路径.go:9:1", "a.go:1:1", "b.go:1:1"} {
+		if !strings.Contains(got, "\n                "+path+"\n") {
+			t.Fatal(got)
+		}
+	}
+}
+
+// TestNarrowDiagnostics keeps identifiers intact when labels would force a wrap.
+func TestNarrowDiagnostics(t *testing.T) {
+	view := diagnosticView{width: 28}
+	missing := &wire.MissingProviderError{
+		Expected: "*diagnostics.service", Available: "diagnostics.service",
+		Injector: "Initialize", Chain: []wire.Dependency{{Display: "diagnostics.newController"}},
+	}
+	got := view.render(missing)
+	for _, want := range []string{"  WIRE\n  Provider type mismatch", "  Expected\n  *diagnostics.service\n  Available\n  diagnostics.service", "\n  └diagnostics.newController\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got)
+		}
+	}
+	graph := &wire.GraphError{Title: "Multiple bindings", Subject: "*app.Store", Steps: []wire.GraphStep{
+		{Name: "database.NewTestPool", Position: "pool.go:3:1"},
+	}}
+	bindings := view.render(graph)
+	if !strings.Contains(bindings, "  Type\n  *app.Store\n  Binding 1\n  database.NewTestPool\n  pool.go:3:1") {
+		t.Fatal(bindings)
+	}
+	for _, line := range strings.Split(got+bindings, "\n") {
+		if uniseg.StringWidth(line) > view.width {
+			t.Fatalf("too wide: %q", line)
+		}
+	}
+	view.color = true
+	if colored := view.render(missing); !strings.Contains(colored, "Expected\033[0m\n  \033[1;33m*diagnostics.service\033[0m") {
+		t.Fatal(colored)
+	}
+}
+
+// TestCompactBranches checks the last few columns before a connector would split the name.
+func TestCompactBranches(t *testing.T) {
+	for room, prefix := range []string{"", "└", "└ ", "└─ "} {
+		view := diagnosticView{width: 27 + room}
+		var b strings.Builder
+		view.path(&b, []wire.GraphStep{{Name: "Initialize"}, {Name: "diagnostics.newController"}})
+		if !strings.HasSuffix(b.String(), "\n  "+prefix+"diagnostics.newController\n") {
+			t.Fatal(b.String())
+		}
 	}
 }

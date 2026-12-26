@@ -41,3 +41,103 @@ func TestProviderHint(t *testing.T) {
 		})
 	}
 }
+
+// TestProviderHintDependencies prevents suggestions that depend on the missing type themselves.
+func TestProviderHintDependencies(t *testing.T) {
+	errType := types.Universe.Lookup("error").Type()
+	text := types.Typ[types.String]
+	failure := types.NewNamed(types.NewTypeName(0, nil, "Failure", nil), text, nil)
+	result := types.NewTuple(types.NewVar(0, nil, "", text))
+	sig := types.NewSignatureType(types.NewVar(0, nil, "", failure), nil, nil, nil, result, false)
+	failure.AddMethod(types.NewFunc(0, nil, "Error", sig))
+	ptr := types.NewPointer(failure)
+	bridge := types.NewInterfaceType(nil, nil).Complete()
+	parent := types.NewStruct([]*types.Var{types.NewVar(0, nil, "Failure", failure)}, nil)
+	for _, test := range []struct {
+		name      string
+		missing   types.Type
+		graph     map[types.Type]*ProvidedType
+		want      string
+		available string
+	}{
+		{
+			name: "direct interface dependency", missing: errType,
+			graph: map[types.Type]*ProvidedType{failure: hintProviderType(failure, errType)},
+			want:  "Provide error directly.",
+		},
+		{
+			name: "transitive interface dependency", missing: errType,
+			graph: map[types.Type]*ProvidedType{failure: hintProviderType(failure, text), text: hintProviderType(text, errType)},
+			want:  "Provide error directly.",
+		},
+		{
+			name: "dependency through binding", missing: errType,
+			graph: map[types.Type]*ProvidedType{
+				failure: hintProviderType(failure, bridge), bridge: hintProviderType(text, errType), text: hintProviderType(text, errType),
+			},
+			want: "Provide error directly.",
+		},
+		{
+			name: "dependency through field", missing: errType,
+			graph: map[types.Type]*ProvidedType{
+				failure: {t: failure, f: &Field{Parent: parent}}, parent: hintProviderType(parent, errType),
+			},
+			want: "Provide error directly.",
+		},
+		{
+			name: "safe implementation remains", missing: errType,
+			graph: map[types.Type]*ProvidedType{failure: hintProviderType(failure, errType), ptr: hintProviderType(ptr)},
+			want:  "*Failure implements error.",
+		},
+		{
+			name: "pointer requires value", missing: failure,
+			graph: map[types.Type]*ProvidedType{ptr: hintProviderType(ptr, failure)},
+			want:  "Add a provider returning Failure",
+		},
+		{
+			name: "value requires pointer transitively", missing: ptr,
+			graph: map[types.Type]*ProvidedType{failure: hintProviderType(failure, text), text: hintProviderType(text, ptr)},
+			want:  "Add a provider returning *Failure",
+		},
+		{
+			name: "safe field", missing: errType,
+			graph: map[types.Type]*ProvidedType{
+				failure: {t: failure, f: &Field{Parent: parent}}, parent: {t: parent, v: &Value{Out: parent}},
+			},
+			want: "Failure implements error.",
+		},
+		{
+			name: "safe argument", missing: ptr,
+			graph: map[types.Type]*ProvidedType{failure: {t: failure, a: &InjectorArg{}}},
+			want:  "Wire has Failure, but needs *Failure", available: "Failure",
+		},
+		{
+			name: "unprovided unrelated dependency", missing: errType,
+			graph: map[types.Type]*ProvidedType{failure: hintProviderType(failure, text)},
+			want:  "Failure implements error.",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			set := &ProviderSet{providerMap: new(typeutil.Map)}
+			for typ, provided := range test.graph {
+				set.providerMap.Set(typ, provided)
+			}
+			hint, available := providerHint(set, test.missing)
+			if !strings.Contains(hint, test.want) || available != test.available {
+				t.Fatalf("providerHint = (%q, %q), want (%q, %q)", hint, available, test.want, test.available)
+			}
+			if strings.HasPrefix(test.want, "Provide ") && strings.Contains(hint, "wire.Bind") {
+				t.Fatalf("hint recommends binding an unsafe implementation: %q", hint)
+			}
+		})
+	}
+}
+
+// hintProviderType builds a provider graph node with the dependencies relevant to hint selection.
+func hintProviderType(typ types.Type, dependencies ...types.Type) *ProvidedType {
+	provider := &Provider{}
+	for _, dependency := range dependencies {
+		provider.Args = append(provider.Args, ProviderInput{Type: dependency})
+	}
+	return &ProvidedType{t: typ, p: provider}
+}

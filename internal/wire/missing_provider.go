@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"go/types"
 	"strings"
+
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // MissingProviderError retains the dependency path for callers that need more than the original error text.
@@ -53,7 +55,7 @@ func providerHint(set *ProviderSet, missing types.Type) (hint, available string)
 		if iface.NumMethods() > 0 {
 			var candidate types.Type
 			for _, t := range set.Outputs() {
-				if types.IsInterface(t) || !types.Implements(t, iface) {
+				if types.IsInterface(t) || !types.Implements(t, iface) || providerRequires(set, t, missing) {
 					continue
 				}
 				if candidate != nil {
@@ -65,14 +67,48 @@ func providerHint(set *ProviderSet, missing types.Type) (hint, available string)
 				return fmt.Sprintf("%s implements %s. Use wire.Bind if this is the intended implementation.", shortType(candidate), shortType(missing)), ""
 			}
 		}
-		return fmt.Sprintf("Provide %s directly or bind an implementation with wire.Bind.", shortType(missing)), ""
+		return fmt.Sprintf("Provide %s directly.", shortType(missing)), ""
 	}
 	var other types.Type = types.NewPointer(missing)
 	if ptr, ok := types.Unalias(missing).(*types.Pointer); ok {
 		other = ptr.Elem()
 	}
-	if !set.For(other).IsNil() {
+	if !set.For(other).IsNil() && !providerRequires(set, other, missing) {
 		return fmt.Sprintf("Wire has %s, but needs %s. Check the pointer type on the provider and consumer.", shortType(other), shortType(missing)), shortType(other)
 	}
 	return fmt.Sprintf("Add a provider returning %s to wire.Build or one of its provider sets.", shortType(missing)), ""
+}
+
+// providerRequires rejects suggestions that would introduce a dependency cycle if selected.
+func providerRequires(set *ProviderSet, candidate, missing types.Type) bool {
+	var visited typeutil.Map
+	pending := []types.Type{candidate}
+	for len(pending) > 0 {
+		typ := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if types.Identical(typ, missing) {
+			return true
+		}
+		if visited.At(typ) != nil {
+			continue
+		}
+		visited.Set(typ, true)
+		provided := set.For(typ)
+		if provided.IsNil() {
+			continue
+		}
+		if !types.Identical(typ, provided.Type()) {
+			pending = append(pending, provided.Type())
+			continue
+		}
+		switch {
+		case provided.IsProvider():
+			for _, arg := range provided.Provider().Args {
+				pending = append(pending, arg.Type)
+			}
+		case provided.IsField():
+			pending = append(pending, provided.Field().Parent)
+		}
+	}
+	return false
 }
