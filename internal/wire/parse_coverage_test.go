@@ -67,6 +67,18 @@ func TestFindInjectorBuildVariants(t *testing.T) {
 		t.Fatalf("expected panic-wrapped build call, got call=%v err=%v", call, err)
 	}
 
+	fn = &ast.FuncDecl{
+		Recv: &ast.FieldList{},
+		Name: ast.NewIdent("Init"),
+		Type: &ast.FuncType{},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: buildCall}}},
+	}
+	if call, err := findInjectorBuild(info, fn); err == nil || call != nil {
+		t.Fatalf("expected method injector error, got call=%v err=%v", call, err)
+	} else if err.Error() != "a call to wire.Build indicates that this function is an injector, but injectors must be functions, not methods" {
+		t.Fatalf("unexpected method injector error: %v", err)
+	}
+
 	otherCall := &ast.CallExpr{Fun: ast.NewIdent("Other")}
 	fn = &ast.FuncDecl{
 		Name: ast.NewIdent("Init"),
