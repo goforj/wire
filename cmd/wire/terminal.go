@@ -112,7 +112,7 @@ func (v diagnosticView) render(err error) string {
 	var b strings.Builder
 	heading := func(title string) {
 		fmt.Fprintln(&b, "\n  "+v.style("1;36", "WIRE")+"   "+v.style("1", title))
-		fmt.Fprintln(&b, "  "+v.style("2", strings.Repeat("─", v.width-2)))
+		fmt.Fprintln(&b, "  "+v.style("2;90", strings.Repeat("─", v.width-2)))
 	}
 	switch {
 	case errors.As(err, &missing):

@@ -39,7 +39,11 @@ func TestDiagnosticView(t *testing.T) {
 		}
 	}
 	view.color = true
-	if !strings.Contains(view.render(missing), "\033[1;36mWIRE\033[0m") {
+	colored := view.render(missing)
+	if !strings.Contains(colored, "\033[2;90m"+strings.Repeat("─", view.width-2)+"\033[0m") {
+		t.Fatal("expected a muted divider with its own color reset")
+	}
+	if !strings.Contains(colored, "\033[1;36mWIRE\033[0m") {
 		t.Fatal("missing color reset")
 	}
 	view.color = false
