@@ -105,6 +105,41 @@ func (v diagnosticView) path(b *strings.Builder, steps []wire.GraphStep) {
 	}
 }
 
+// bindings aligns the type and both declarations as a group. If any location
+// cannot fit, all locations move below their declarations.
+func (v diagnosticView) bindings(b *strings.Builder, graph *wire.GraphError) {
+	nameWidth := utf8.RuneCountInString(graph.Subject)
+	pathWidth := utf8.RuneCountInString(v.location(graph.Position))
+	for _, step := range graph.Steps {
+		nameWidth = max(nameWidth, utf8.RuneCountInString(step.Name))
+		pathWidth = max(pathWidth, utf8.RuneCountInString(v.location(step.Position)))
+	}
+	// Preserve the normal label column when possible, with two spaces after "Binding 1".
+	indent := max(11, min(14, v.width-2-nameWidth))
+	pathIndent := min(indent, max(0, v.width-2-pathWidth))
+	inline := 2+indent+nameWidth+2+pathWidth <= v.width
+	write := func(label, name, pos string) {
+		prefix := fmt.Sprintf("%-*s", indent, label)
+		if inline && pos != "" {
+			name = fmt.Sprintf("%-*s", nameWidth, name)
+		}
+		if inline || pos == "" {
+			v.row(b, prefix, name, pos)
+			return
+		}
+		v.row(b, prefix, name, "")
+		path := v.location(pos)
+		v.row(b, strings.Repeat(" ", pathIndent), v.style("36", path), "")
+	}
+	write("Type", graph.Subject, graph.Position)
+	for i, step := range graph.Steps {
+		write(fmt.Sprintf("Binding %d", i+1), step.Name, step.Position)
+		if len(step.Via) > 0 {
+			v.row(b, strings.Repeat(" ", indent)+"via ", strings.Join(step.Via, " → "), "")
+		}
+	}
+}
+
 // render uses typed solver data rather than interpreting error strings.
 func (v diagnosticView) render(err error) string {
 	var missing *wire.MissingProviderError
@@ -143,18 +178,12 @@ func (v diagnosticView) render(err error) string {
 		v.suggestion(&b, hint)
 	case errors.As(err, &graph):
 		heading(graph.Title)
-		v.row(&b, "Type          ", graph.Subject, graph.Position)
 		if graph.Cycle {
+			v.row(&b, "Type          ", graph.Subject, graph.Position)
 			steps := append([]wire.GraphStep(nil), graph.Steps...)
 			v.path(&b, append(steps, wire.GraphStep{Name: steps[0].Name}))
 		} else {
-			b.WriteByte('\n')
-			for i, step := range graph.Steps {
-				v.row(&b, fmt.Sprintf("%d   ", i+1), step.Name, step.Position)
-				if len(step.Via) > 0 {
-					v.row(&b, "    via ", strings.Join(step.Via, " → "), "")
-				}
-			}
+			v.bindings(&b, graph)
 		}
 		v.suggestion(&b, graph.Hint)
 	default:

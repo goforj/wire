@@ -62,14 +62,33 @@ func TestDiagnosticView(t *testing.T) {
 // TestGraphDiagnostic distinguishes independent bindings from cyclic dependencies.
 func TestGraphDiagnostic(t *testing.T) {
 	view := diagnosticView{width: 76}
-	graph := &wire.GraphError{Title: "Multiple bindings", Subject: "*app.Store", Steps: []wire.GraphStep{
+	graph := &wire.GraphError{Title: "Multiple bindings", Subject: "*app.Store", Position: "wire.go:18:2", Steps: []wire.GraphStep{
 		{Name: "app.NewStore", Position: "store.go:9:1"},
 		{Name: "app.NewTestStore", Position: "test.go:15:1", Via: []string{"SuperSet", "Set"}},
 	}}
 	got := view.render(graph)
-	if !strings.Contains(got, "via SuperSet → Set") || !strings.Contains(got, "1   app.NewStore  store.go:9:1") || !strings.Contains(got, "2   app.NewTestStore  test.go:15:1") {
+	want := `  Type          *app.Store        wire.go:18:2
+  Binding 1     app.NewStore      store.go:9:1
+  Binding 2     app.NewTestStore  test.go:15:1
+                via SuperSet → Set`
+	if !strings.Contains(got, want) {
 		t.Fatal(got)
 	}
+	view.width = 43
+	got = view.render(graph)
+	for _, path := range []string{"wire.go:18:2", "store.go:9:1", "test.go:15:1"} {
+		if !strings.Contains(got, "\n                "+path+"\n") {
+			t.Fatal(got)
+		}
+	}
+	view.width = 29
+	graph.Steps[1].Via = nil
+	graph.Steps[0].Position = "internal/store/store.go:9:1"
+	got = view.render(graph)
+	if !strings.Contains(got, "Binding 1  app.NewStore\n  internal/store/store.go:9:1") || !strings.Contains(got, "\n  test.go:15:1") {
+		t.Fatal(got)
+	}
+	view.width = 76
 	graph.Cycle = true
 	graph.Title = "Dependency cycle"
 	got = view.render(graph)
