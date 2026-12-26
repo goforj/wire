@@ -613,6 +613,110 @@ func TestLoadTypedPackageGraphCustomKeepsExternalPackagesLight(t *testing.T) {
 	}
 }
 
+func TestLoadPackagesCustomKeepsExternalProviderSetSource(t *testing.T) {
+	root := t.TempDir()
+	proxyDir := t.TempDir()
+	homeDir := t.TempDir()
+	goCacheDir := tempCacheDirForTest(t, "wire-gocache-")
+	goModCacheDir := tempCacheDirForTest(t, "wire-gomodcache-")
+
+	writeModuleProxyVersion(t, proxyDir, "example.com/extdep", "v1.0.0", map[string]string{
+		"extdep.go": strings.Join([]string{
+			"package extdep",
+			"",
+			`import "github.com/goforj/wire"`,
+			"",
+			"// Thing is provided by the external package.",
+			"type Thing struct{}",
+			"",
+			"// NewThing creates Thing.",
+			"func NewThing() *Thing { return &Thing{} }",
+			"",
+			"// Set is a provider set.",
+			"var Set = wire.NewSet(NewThing)",
+			"",
+		}, "\n"),
+		"bundle/bundle.go": strings.Join([]string{
+			"package bundle",
+			"",
+			`import "example.com/extdep"`,
+			"",
+			"// Set re-exports a provider set without importing Wire directly.",
+			"var Set = extdep.Set",
+			"",
+		}, "\n"),
+	})
+
+	writeTestFile(t, filepath.Join(root, "wirestub", "go.mod"), "module github.com/goforj/wire\n\ngo 1.19\n")
+	writeTestFile(t, filepath.Join(root, "wirestub", "wire.go"), strings.Join([]string{
+		"package wire",
+		"",
+		"// ProviderSet is a marker type.",
+		"type ProviderSet struct{}",
+		"",
+		"// NewSet creates a provider set.",
+		"func NewSet(...interface{}) ProviderSet { return ProviderSet{} }",
+		"",
+	}, "\n"))
+	writeTestFile(t, filepath.Join(root, "go.mod"), strings.Join([]string{
+		"module example.com/app",
+		"",
+		"go 1.19",
+		"",
+		"require (",
+		"\texample.com/extdep v1.0.0",
+		"\tgithub.com/goforj/wire v0.0.0",
+		")",
+		"",
+		"replace github.com/goforj/wire => ./wirestub",
+		"",
+	}, "\n"))
+	writeTestFile(t, filepath.Join(root, "app", "app.go"), strings.Join([]string{
+		"package app",
+		"",
+		"import (",
+		`	"example.com/extdep"`,
+		`	"example.com/extdep/bundle"`,
+		")",
+		"",
+		"var _ = extdep.Set",
+		"var _ = bundle.Set",
+		"",
+		"// Init builds Thing.",
+		"func Init() *extdep.Thing { return nil }",
+		"",
+	}, "\n"))
+
+	env := append(os.Environ(),
+		"HOME="+homeDir,
+		"GOPROXY="+fileURLForTest(t, proxyDir),
+		"GOSUMDB=off",
+		"GOCACHE="+goCacheDir,
+		"GOMODCACHE="+goModCacheDir,
+	)
+	runGoModTidyForTest(t, root, env)
+
+	for i := 0; i < 2; i++ {
+		result := loadPackagesForTest(t, root, env, []string{"./app"}, ModeCustom)
+		graph := collectGraph(result.Packages)
+		for _, path := range []string{"example.com/extdep", "example.com/extdep/bundle"} {
+			pkg := graph[path]
+			if pkg == nil {
+				t.Fatalf("load %d: missing package %q", i+1, path)
+			}
+			if len(pkg.Syntax) == 0 {
+				t.Fatalf("load %d: %s Syntax len = 0, want source for provider set", i+1, path)
+			}
+			if pkg.TypesInfo == nil {
+				t.Fatalf("load %d: %s TypesInfo = nil, want type information for provider set", i+1, path)
+			}
+			if len(pkg.Errors) != 0 {
+				t.Fatalf("load %d: %s errors = %v", i+1, path, pkg.Errors)
+			}
+		}
+	}
+}
+
 func TestLoadTypedPackageGraphCustomExternalArtifactCache(t *testing.T) {
 	root := t.TempDir()
 	artifactDir := t.TempDir()

@@ -466,18 +466,25 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		pkg = packageStub(l.fset, meta)
 		l.packages[path] = pkg
 	}
-	artifactPolicy := l.artifactPolicy(meta, isTarget, isLocal)
-	if artifactPolicy.read {
+	needFullState := isTarget || isLocal || packageImportsWire(meta)
+	artifact := l.artifactPolicy(meta, isTarget, isLocal)
+	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
-			linkStart := time.Now()
-			if err := l.linkPackageImports(pkg, meta); err != nil {
-				return nil, err
+			if !packageHasProviderSetVar(typed) {
+				linkStart := time.Now()
+				if err := l.linkPackageImports(pkg, meta); err != nil {
+					return nil, err
+				}
+				l.stats.artifactImportLink += time.Since(linkStart)
+				pkg.Types = typed
+				pkg.TypesInfo = nil
+				pkg.Syntax = nil
+				return pkg, nil
 			}
-			l.stats.artifactImportLink += time.Since(linkStart)
-			pkg.Types = typed
-			pkg.TypesInfo = nil
-			pkg.Syntax = nil
-			return pkg, nil
+			// Provider sets need their source AST and type information, so
+			// fall through to the source-loading path instead of reusing the
+			// artifact.
+			needFullState = true
 		}
 	}
 	files, parseErrs := l.parseFiles(metaFiles(meta), isLocal)
@@ -492,46 +499,60 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		tpkg = types.NewPackage(meta.ImportPath, meta.Name)
 		l.typesPkgs[path] = tpkg
 	}
-	needFullState := isTarget || isLocal
 	var info *types.Info
 	if needFullState {
 		info = newTypesInfo()
 	}
-	var typeErrors []packages.Error
-	cfg := &types.Config{
-		Sizes:            types.SizesFor("gc", runtime.GOARCH),
-		IgnoreFuncBodies: !isLocal,
-		Importer: importerFunc(func(importPath string) (*types.Package, error) {
-			if importPath == "unsafe" {
-				return types.Unsafe, nil
-			}
-			target := resolvedImportTarget(meta, importPath)
-			dep, err := l.loadPackage(target)
-			if err != nil {
-				return nil, err
-			}
-			pkg.Imports[importPath] = dep
-			if dep.Types != nil {
-				return dep.Types, nil
-			}
-			if typed := l.typesPkgs[target]; typed != nil {
-				return typed, nil
-			}
-			if len(dep.Errors) > 0 {
-				return nil, dependencyImportError(dep)
-			}
-			return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
-		}),
-		Error: func(err error) {
+	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
+		var typeErrors []packages.Error
+		cfg := &types.Config{
+			Sizes:            types.SizesFor("gc", runtime.GOARCH),
+			IgnoreFuncBodies: !isLocal,
+			Importer: importerFunc(func(importPath string) (*types.Package, error) {
+				if importPath == "unsafe" {
+					return types.Unsafe, nil
+				}
+				target := resolvedImportTarget(meta, importPath)
+				dep, err := l.loadPackage(target)
+				if err != nil {
+					return nil, err
+				}
+				pkg.Imports[importPath] = dep
+				if dep.Types != nil {
+					return dep.Types, nil
+				}
+				if typed := l.typesPkgs[target]; typed != nil {
+					return typed, nil
+				}
+				if len(dep.Errors) > 0 {
+					return nil, dependencyImportError(dep)
+				}
+				return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
+			}),
+			Error: func(err error) {
+				typeErrors = append(typeErrors, toPackagesError(l.fset, err))
+			},
+		}
+		checker := types.NewChecker(cfg, l.fset, target, info)
+		typecheckStart := time.Now()
+		if err := l.checkFiles(path, checker, files); err != nil && len(typeErrors) == 0 {
 			typeErrors = append(typeErrors, toPackagesError(l.fset, err))
-		},
+		}
+		return typeErrors, time.Since(typecheckStart)
 	}
-	checker := types.NewChecker(cfg, l.fset, tpkg, info)
-	typecheckStart := time.Now()
-	if err := l.checkFiles(path, checker, files); err != nil && len(typeErrors) == 0 {
-		typeErrors = append(typeErrors, toPackagesError(l.fset, err))
+	typeErrors, typecheckDuration := typecheck(tpkg, info)
+	if !needFullState && packageHasProviderSetVar(tpkg) {
+		// A package can re-export a ProviderSet without importing Wire
+		// directly. Re-typecheck it with full state so the source AST and
+		// type information are available to Wire.
+		needFullState = true
+		tpkg = types.NewPackage(meta.ImportPath, meta.Name)
+		l.typesPkgs[path] = tpkg
+		info = newTypesInfo()
+		var secondDuration time.Duration
+		typeErrors, secondDuration = typecheck(tpkg, info)
+		typecheckDuration += secondDuration
 	}
-	typecheckDuration := time.Since(typecheckStart)
 	l.stats.typecheck += typecheckDuration
 	if isLocal {
 		l.stats.localTypecheck += typecheckDuration
@@ -546,7 +567,10 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Types = tpkg
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
-	if artifactPolicy.write && len(pkg.Errors) == 0 {
+	if needFullState && !isLocal {
+		artifact = artifactPolicy{}
+	}
+	if artifact.write && len(pkg.Errors) == 0 {
 		_ = l.writeArtifact(meta, tpkg, isLocal)
 	}
 	return pkg, nil
@@ -554,6 +578,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 
 func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isLocal bool) artifactPolicy {
 	if !loaderArtifactEnabled(l.env) || isTarget {
+		return artifactPolicy{}
+	}
+	if !isLocal && packageImportsWire(meta) {
 		return artifactPolicy{}
 	}
 	policy := artifactPolicy{write: true}
@@ -1067,6 +1094,52 @@ func metaFiles(meta *packageMeta) []string {
 		return append(append([]string(nil), meta.GoFiles...), meta.CgoFiles...)
 	}
 	return meta.GoFiles
+}
+
+// packageImportsWire reports whether the package directly imports the Wire
+// marker package. Such packages may define ProviderSet variables, which need
+// their source AST and type information for Wire's object cache.
+func packageImportsWire(meta *packageMeta) bool {
+	if meta == nil {
+		return false
+	}
+	for _, imp := range meta.Imports {
+		if isWireImportPath(imp) {
+			return true
+		}
+		if target := meta.ImportMap[imp]; isWireImportPath(target) {
+			return true
+		}
+	}
+	for _, target := range meta.ImportMap {
+		if isWireImportPath(target) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWireImportPath matches both the Google Wire and GoForj Wire marker packages,
+// including vendored import paths.
+func isWireImportPath(path string) bool {
+	const vendorPart = "vendor/"
+	if i := strings.LastIndex(path, vendorPart); i != -1 && (i == 0 || path[i-1] == '/') {
+		path = path[i+len(vendorPart):]
+	}
+	return path == "github.com/goforj/wire" || path == "github.com/google/wire"
+}
+
+func packageHasProviderSetVar(pkg *types.Package) bool {
+	if pkg == nil || pkg.Scope() == nil {
+		return false
+	}
+	for _, name := range pkg.Scope().Names() {
+		obj, ok := pkg.Scope().Lookup(name).(*types.Var)
+		if ok && isProviderSetTypeForLoader(obj.Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func discoverySnapshotForMeta(meta map[string]*packageMeta, complete bool) *DiscoverySnapshot {
