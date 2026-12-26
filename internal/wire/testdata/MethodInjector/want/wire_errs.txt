@@ -1,1 +1,1 @@
-a call to wire.Build indicates that this function is an injector, but injectors must be functions, not methods
+example.com/foo/wire.go:x:y: inject Init: a call to wire.Build indicates that this function is an injector, but injectors must be functions, not methods
