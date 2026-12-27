@@ -337,9 +337,9 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 				if len(errs) > 0 {
 					ec.add(mapErrors(errs, func(e error) error {
 						if w, ok := e.(*wireErr); ok {
-							return notePosition(w.position, fmt.Errorf("inject %s: %v", fn.Name.Name, w.error))
+							return notePosition(w.position, fmt.Errorf("inject %s: %w", fn.Name.Name, w.error))
 						}
-						return notePosition(fset.Position(fn.Pos()), fmt.Errorf("inject %s: %v", fn.Name.Name, e))
+						return notePosition(fset.Position(fn.Pos()), fmt.Errorf("inject %s: %w", fn.Name.Name, e))
 					})...)
 					continue
 				}
@@ -840,7 +840,7 @@ func (oc *objectCache) finalizeProviderSet(pset *ProviderSet) []error {
 	if len(errs) > 0 {
 		return errs
 	}
-	if errs := verifyAcyclic(pset.providerMap, oc.hasher); len(errs) > 0 {
+	if errs := verifyAcyclic(oc.fset, pset.providerMap, oc.hasher); len(errs) > 0 {
 		return errs
 	}
 	return nil
@@ -1149,7 +1149,7 @@ func processValue(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*V
 	ok := true
 	ast.Inspect(call.Args[0], func(node ast.Node) bool {
 		switch expr := node.(type) {
-		case nil, *ast.ArrayType, *ast.BasicLit, *ast.BinaryExpr, *ast.ChanType, *ast.CompositeLit, *ast.FuncType, *ast.Ident, *ast.IndexExpr, *ast.InterfaceType, *ast.KeyValueExpr, *ast.MapType, *ast.ParenExpr, *ast.SelectorExpr, *ast.SliceExpr, *ast.StarExpr, *ast.StructType, *ast.TypeAssertExpr:
+		case nil, *ast.ArrayType, *ast.BasicLit, *ast.BinaryExpr, *ast.ChanType, *ast.CompositeLit, *ast.FuncType, *ast.Ident, *ast.IndexExpr, *ast.IndexListExpr, *ast.InterfaceType, *ast.KeyValueExpr, *ast.MapType, *ast.ParenExpr, *ast.SelectorExpr, *ast.SliceExpr, *ast.StarExpr, *ast.StructType, *ast.TypeAssertExpr:
 			// Good!
 		case *ast.UnaryExpr:
 			if expr.Op == token.ARROW {
@@ -1314,6 +1314,9 @@ func findInjectorBuild(info *types.Info, fn *ast.FuncDecl) (*ast.CallExpr, error
 	}
 	if wireBuildCall == nil {
 		return nil, nil
+	}
+	if fn.Recv != nil {
+		return nil, errors.New("a call to wire.Build indicates that this function is an injector, but injectors must be functions, not methods")
 	}
 	if invalid {
 		return nil, errors.New("a call to wire.Build indicates that this function is an injector, but injectors must consist of only the wire.Build call and an optional return")

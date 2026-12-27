@@ -114,9 +114,8 @@ func solve(fset *token.FileSet, out types.Type, given *types.Tuple, set *Provide
 	var used []*providerSetSrc
 	var calls []call
 	type frame struct {
-		t    types.Type
-		from types.Type
-		up   *frame
+		t  types.Type
+		up *frame
 	}
 	stk := []frame{{t: out}}
 dfs:
@@ -129,17 +128,38 @@ dfs:
 
 		pv := set.For(curr.t)
 		if pv.IsNil() {
-			if curr.from == nil {
-				ec.add(fmt.Errorf("no provider found for %s, output of injector", types.TypeString(curr.t, nil)))
-				index.Set(curr.t, errAbort)
-				continue
+			missing := &MissingProviderError{
+				Injector:    set.InjectorArgs.Name,
+				Position:    fset.Position(set.InjectorArgs.Pos).String(),
+				MissingType: types.TypeString(curr.t, nil),
+				Expected:    shortType(curr.t),
 			}
-			sb := new(strings.Builder)
-			fmt.Fprintf(sb, "no provider found for %s", types.TypeString(curr.t, nil))
+			var consumer ProvidedType
+			if curr.up != nil {
+				consumer = set.For(curr.up.t)
+			}
+			missing.Hint, missing.Available = providerHint(set, curr.t, consumer)
 			for f := curr.up; f != nil; f = f.up {
-				fmt.Fprintf(sb, "\nneeded by %s in %s", types.TypeString(f.t, nil), set.srcMap.At(f.t).(*providerSetSrc).description(fset, f.t))
+				source := set.srcMap.At(f.t).(*providerSetSrc)
+				step := Dependency{Display: shortType(f.t), Type: types.TypeString(f.t, nil), Source: source.description(fset, f.t)}
+				if source.Import != nil {
+					step.ProviderSet = source.Import.VarName
+				}
+				if pv := set.For(f.t); pv.IsProvider() {
+					if types.Identical(pv.Type(), f.t) {
+						step.Display = pv.Provider().Pkg.Name() + "." + pv.Provider().Name
+					}
+					step.Provider = pv.Provider().Name
+					step.Position = fset.Position(pv.Provider().Pos).String()
+				} else if pv.IsField() {
+					field := pv.Field()
+					step.Display = "wire.FieldsOf"
+					step.Field = shortType(field.Parent) + "." + field.Name
+					step.Position = fset.Position(field.Pos).String()
+				}
+				missing.Chain = append(missing.Chain, step)
 			}
-			ec.add(errors.New(sb.String()))
+			ec.add(missing)
 			index.Set(curr.t, errAbort)
 			continue
 		}
@@ -149,7 +169,7 @@ dfs:
 			// Interface binding does not create a call.
 			i := index.At(concrete)
 			if i == nil {
-				stk = append(stk, curr, frame{t: concrete, from: curr.t, up: &curr})
+				stk = append(stk, curr, frame{t: concrete, up: &curr})
 				continue
 			}
 			index.Set(curr.t, i)
@@ -173,7 +193,7 @@ dfs:
 						stk = append(stk, curr)
 						visitedArgs = false
 					}
-					stk = append(stk, frame{t: a.Type, from: curr.t, up: &curr})
+					stk = append(stk, frame{t: a.Type, up: &curr})
 				}
 			}
 			if !visitedArgs {
@@ -226,7 +246,7 @@ dfs:
 			if index.At(f.Parent) == nil {
 				// Fields have one dependency which is the parent struct. Make
 				// sure to visit it first if it is not already visited.
-				stk = append(stk, curr, frame{t: f.Parent, from: curr.t, up: &curr})
+				stk = append(stk, curr, frame{t: f.Parent, up: &curr})
 				continue
 			}
 			index.Set(curr.t, given.Len()+len(calls))
@@ -434,7 +454,8 @@ func buildProviderMap(fset *token.FileSet, hasher typeutil.Hasher, set *Provider
 	return providerMap, srcMap, nil
 }
 
-func verifyAcyclic(providerMap *typeutil.Map, hasher typeutil.Hasher) []error {
+// verifyAcyclic retains the providers on each cycle for terminal diagnostics.
+func verifyAcyclic(fset *token.FileSet, providerMap *typeutil.Map, hasher typeutil.Hasher) []error {
 	// We must visit every provider type inside provider map, but we don't
 	// have a well-defined starting point and there may be several
 	// distinct graphs. Thus, we start a depth-first search at every
@@ -481,20 +502,7 @@ func verifyAcyclic(providerMap *typeutil.Map, hasher typeutil.Hasher) []error {
 					hasCycle := false
 					for i, b := range curr {
 						if types.Identical(a, b) {
-							sb := new(strings.Builder)
-							fmt.Fprintf(sb, "cycle for %s:\n", types.TypeString(a, nil))
-							for j := i; j < len(curr); j++ {
-								t := providerMap.At(curr[j]).(*ProvidedType)
-								if t.IsProvider() {
-									p := t.Provider()
-									fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(curr[j], nil), p.Pkg.Path(), p.Name)
-								} else {
-									p := t.Field()
-									fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(curr[j], nil), p.Parent, p.Name)
-								}
-							}
-							fmt.Fprintf(sb, "%s", types.TypeString(a, nil))
-							ec.add(errors.New(sb.String()))
+							ec.add(cycleError(fset, providerMap, curr[i:]))
 							hasCycle = true
 							break
 						}
@@ -512,6 +520,28 @@ func verifyAcyclic(providerMap *typeutil.Map, hasher typeutil.Hasher) []error {
 	return ec.errors
 }
 
+// cycleError keeps the original type path and the source location of each provider.
+func cycleError(fset *token.FileSet, providerMap *typeutil.Map, path []types.Type) error {
+	sb := new(strings.Builder)
+	issue := &GraphError{Cycle: true, Title: "Dependency cycle", Subject: shortType(path[0]), Hint: "Remove a dependency from the cycle or move shared work into a separate provider."}
+	fmt.Fprintf(sb, "cycle for %s:\n", types.TypeString(path[0], nil))
+	for _, typ := range path {
+		t := providerMap.At(typ).(*ProvidedType)
+		if t.IsProvider() {
+			p := t.Provider()
+			issue.Steps = append(issue.Steps, GraphStep{Name: p.Pkg.Name() + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Pkg.Path(), p.Name)
+		} else {
+			p := t.Field()
+			issue.Steps = append(issue.Steps, GraphStep{Name: shortType(p.Parent) + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Parent, p.Name)
+		}
+	}
+	fmt.Fprintf(sb, "%s", types.TypeString(path[0], nil))
+	issue.message = sb.String()
+	return issue
+}
+
 // bindingConflictError creates a new error describing multiple bindings
 // for the same output type.
 func bindingConflictError(fset *token.FileSet, typ types.Type, set *ProviderSet, cur, prev *providerSetSrc) error {
@@ -522,5 +552,10 @@ func bindingConflictError(fset *token.FileSet, typ types.Type, set *ProviderSet,
 	fmt.Fprintf(sb, "multiple bindings for %s\n", types.TypeString(typ, nil))
 	fmt.Fprintf(sb, "current:\n<- %s\n", strings.Join(cur.trace(fset, typ), "\n<- "))
 	fmt.Fprintf(sb, "previous:\n<- %s", strings.Join(prev.trace(fset, typ), "\n<- "))
-	return notePosition(fset.Position(set.Pos), errors.New(sb.String()))
+	return notePosition(fset.Position(set.Pos), &GraphError{
+		message: sb.String(), Title: "Multiple bindings", Subject: shortType(typ),
+		Position: fset.Position(set.Pos).String(),
+		Steps:    []GraphStep{bindingStep(fset, typ, prev), bindingStep(fset, typ, cur)},
+		Hint:     "Keep only one binding for this type in the injector graph.",
+	})
 }

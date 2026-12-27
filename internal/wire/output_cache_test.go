@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -267,5 +268,65 @@ var F = func() int { return 2 }
 	write(src + "func broken(")
 	if _, _, err := fingerprintDependencies(files, prev); err == nil {
 		t.Error("accepted malformed dependency")
+	}
+}
+
+// TestOutputCacheGeneratorUpgrade prevents a previously successful generation from hiding new validation errors.
+func TestOutputCacheGeneratorUpgrade(t *testing.T) {
+	wd := t.TempDir()
+	root := &packages.Package{PkgPath: "example.com/app"}
+	key := func(version string) string {
+		t.Helper()
+		info := &debug.BuildInfo{Main: debug.Module{Path: "github.com/goforj/wire", Version: version}}
+		k, _, err := outputCacheKeyForGenerator(wd, &GenerateOptions{}, root, generatorVersion(info))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(wd, k)
+	}
+	old := key("v1.4.0")
+	if err := writeOutputCache(old, &outputCacheEntry{Version: outputCacheVersion, Content: []byte("func Init() {}")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit := readOutputCache(key("v1.4.0")); !hit {
+		t.Fatal("unchanged generator missed cached output")
+	}
+	if _, hit := readOutputCache(key("v1.4.1")); hit {
+		t.Fatal("new generator reused stale output")
+	}
+}
+
+// TestExecutableIdentity checks local rebuilds with identical file names and sizes.
+func TestExecutableIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wire")
+	if _, err := executableIdentity(path); err == nil {
+		t.Fatal("missing binary returned a cache identity")
+	}
+	build := func(content string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := executableIdentity(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	before := build("old")
+	if before != build("old") || before == build("new") {
+		t.Fatal("binary identity must track executable contents")
+	}
+}
+
+// TestGeneratorVersionFallback requires a binary fingerprint for builds without a reliable version.
+func TestGeneratorVersionFallback(t *testing.T) {
+	if generatorVersion(nil) != "" {
+		t.Fatal("missing build info should use the executable")
+	}
+	for _, version := range []string{"", "(devel)", "v1.4.0+dirty"} {
+		if generatorVersion(&debug.BuildInfo{Main: debug.Module{Version: version}}) != "" {
+			t.Fatalf("version %q should use the executable", version)
+		}
 	}
 }

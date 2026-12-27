@@ -190,7 +190,7 @@ func generateInjectors(oc *objectCache, g *gen, pkg *packages.Package) (injector
 			}
 			buildCall, err := findInjectorBuild(pkg.TypesInfo, fn)
 			if err != nil {
-				ec.add(err)
+				ec.add(notePosition(g.pkg.Fset.Position(fn.Pos()), fmt.Errorf("inject %s: %v", fn.Name.Name, err)))
 				continue
 			}
 			if buildCall == nil {
@@ -372,9 +372,9 @@ func (g *gen) inject(pos token.Pos, name string, sig *types.Signature, set *Prov
 	if len(errs) > 0 {
 		return mapErrors(errs, func(e error) error {
 			if w, ok := e.(*wireErr); ok {
-				return notePosition(w.position, fmt.Errorf("inject %s: %v", name, w.error))
+				return notePosition(w.position, fmt.Errorf("inject %s: %w", name, w.error))
 			}
-			return notePosition(g.pkg.Fset.Position(pos), fmt.Errorf("inject %s: %v", name, e))
+			return notePosition(g.pkg.Fset.Position(pos), fmt.Errorf("inject %s: %w", name, e))
 		})
 	}
 	type pendingVar struct {
@@ -451,12 +451,17 @@ func (g *gen) inject(pos token.Pos, name string, sig *types.Signature, set *Prov
 func (g *gen) rewritePkgRefs(info *types.Info, node ast.Node) ast.Node {
 	start, end := node.Pos(), node.End()
 	node = copyAST(node)
-	// First, rewrite all package names. This lets us know all the
-	// potentially colliding identifiers.
+	// Copied nodes have no entries in info.Scopes, but copyAST preserves
+	// identifier identity. Reserve declarations before choosing replacements
+	// so renaming time cannot capture an existing time2 in either order.
+	reserved := make(map[string]bool)
 	node = astutil.Apply(node, func(c *astutil.Cursor) bool {
 		switch node := c.Node().(type) {
 		case *ast.Ident:
 			// This is an unqualified identifier (qualified identifiers are peeled off below).
+			if info.Defs[node] != nil {
+				reserved[node.Name] = true
+			}
 			obj := info.ObjectOf(node)
 			if obj == nil {
 				return false
@@ -495,20 +500,8 @@ func (g *gen) rewritePkgRefs(info *types.Info, node ast.Node) ast.Node {
 	// Now that we have all the identifiers, rename any variables declared
 	// in this scope to not collide.
 	newNames := make(map[types.Object]string)
-	inNewNames := func(n string) bool {
-		for _, other := range newNames {
-			if other == n {
-				return true
-			}
-		}
-		return false
-	}
-	var scopeStack []*types.Scope
 	pkgScope := g.pkg.Types.Scope()
 	node = astutil.Apply(node, func(c *astutil.Cursor) bool {
-		if scope := info.Scopes[c.Node()]; scope != nil {
-			scopeStack = append(scopeStack, scope)
-		}
 		id, ok := c.Node().(*ast.Ident)
 		if !ok {
 			return true
@@ -532,33 +525,17 @@ func (g *gen) rewritePkgRefs(info *types.Info, node ast.Node) ast.Node {
 		// Rename any symbols defined within rewritePkgRefs's node that conflict
 		// with any symbols in the generated file.
 		objName := obj.Name()
-		if pos := obj.Pos(); pos < start || end <= pos || !(g.nameInFileScope(objName) || inNewNames(objName)) {
+		if pos := obj.Pos(); pos < start || end <= pos || !g.nameInFileScope(objName) {
 			return true
 		}
 		newName := disambiguate(objName, func(n string) bool {
-			if g.nameInFileScope(n) || inNewNames(n) {
-				return true
-			}
-			if len(scopeStack) > 0 {
-				// Avoid picking a name that conflicts with other names in the
-				// current scope.
-				_, obj := scopeStack[len(scopeStack)-1].LookupParent(n, token.NoPos)
-				if obj != nil {
-					return true
-				}
-			}
-			return false
+			return reserved[n] || g.nameInFileScope(n)
 		})
+		reserved[newName] = true
 		newNames[obj] = newName
 		c.Replace(ast.NewIdent(newName))
 		return false
-	}, func(c *astutil.Cursor) bool {
-		if info.Scopes[c.Node()] != nil {
-			// Should be top of stack; pop it.
-			scopeStack = scopeStack[:len(scopeStack)-1]
-		}
-		return true
-	})
+	}, nil)
 	return node
 }
 
@@ -712,7 +689,9 @@ func injectPass(name string, sig *types.Signature, calls []call, set *ProviderSe
 	if injectSig.cleanup {
 		ig.p(", func() {\n")
 		for i := len(ig.cleanupNames) - 1; i >= 0; i-- {
-			ig.p("\t\t%s()\n", ig.cleanupNames[i])
+			ig.p("\t\tif %s != nil {\n", ig.cleanupNames[i])
+			ig.p("\t\t\t%s()\n", ig.cleanupNames[i])
+			ig.p("\t\t}\n")
 		}
 		ig.p("\t}")
 	}
@@ -752,7 +731,9 @@ func (ig *injectorGen) funcProviderCall(lname string, c *call, injectSig outputS
 	if c.hasErr {
 		ig.p("\tif %s != nil {\n", ig.errVar)
 		for i := prevCleanup - 1; i >= 0; i-- {
-			ig.p("\t\t%s()\n", ig.cleanupNames[i])
+			ig.p("\t\tif %s != nil {\n", ig.cleanupNames[i])
+			ig.p("\t\t\t%s()\n", ig.cleanupNames[i])
+			ig.p("\t\t}\n")
 		}
 		ig.p("\t\treturn %s", zeroValue(injectSig.out, ig.g.qualifyPkg))
 		if injectSig.cleanup {

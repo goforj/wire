@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"io/ioutil"
@@ -318,6 +319,32 @@ func TestZeroValue(t *testing.T) {
 	}
 	assertPanic("unsupported", func() { zeroValue(types.NewTuple(), nil) })
 	assertPanic("unsafe", func() { zeroValue(types.Typ[types.UnsafePointer], nil) })
+}
+
+// TestRewritePkgRefsReservesNames protects definitions and uses when a generated import shadows a parameter.
+func TestRewritePkgRefsReservesNames(t *testing.T) {
+	for _, params := range []string{"time2, time", "time, time2"} {
+		t.Run(params, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "wire.go", "package p; func pair("+params+" int) (int, int) { return time2, time }", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := &types.Info{Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object)}
+			pkg, err := new(types.Config).Check("example.com/p", fset, []*ast.File{file}, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := newGen(&packages.Package{PkgPath: pkg.Path(), Name: pkg.Name(), Types: pkg})
+			g.imports["time"] = importInfo{name: "time"}
+			fn := g.rewritePkgRefs(info, file.Decls[0]).(*ast.FuncDecl)
+			names := fn.Type.Params.List[0].Names
+			results := fn.Body.List[0].(*ast.ReturnStmt).Results
+			if names[0].Name == names[1].Name || results[0].(*ast.Ident).Name != "time2" || results[1].(*ast.Ident).Name != "time3" {
+				t.Fatalf("rewritten declaration: %s", types.ExprString(fn.Type))
+			}
+		})
+	}
 }
 
 func TestGenImportHelpers(t *testing.T) {
@@ -896,7 +923,7 @@ func (test *testCase) materialize(gopath string) error {
 	const importPath = "example.com"
 	const depPath = "github.com/goforj/wire"
 	depLoc := filepath.Join(gopath, "src", filepath.FromSlash(depPath))
-	example := fmt.Sprintf("module %s\n\nrequire %s v0.1.0\nreplace %s => %s\n", importPath, depPath, depPath, depLoc)
+	example := fmt.Sprintf("module %s\n\ngo 1.18\n\nrequire %s v0.1.0\nreplace %s => %s\n", importPath, depPath, depPath, depLoc)
 	gomod := filepath.Join(gopath, "src", filepath.FromSlash(importPath), "go.mod")
 	if err := ioutil.WriteFile(gomod, []byte(example), 0666); err != nil {
 		return fmt.Errorf("generate go.mod for %s: %v", gomod, err)

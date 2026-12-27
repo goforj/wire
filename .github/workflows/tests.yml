@@ -13,17 +13,34 @@
 # limitations under the License.
 
 name: Wire Tests
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * 0'
+
+concurrency:
+  group: wire-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 jobs:
   build:
+    name: build (${{ matrix.os }}, ${{ matrix.go-version }}, ${{ matrix.cache-mode }})
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go-version: [1.25.x]
+        go-version: [1.25.x, 1.26.x, 1.27.x]
         cache-mode: [mtime, content]
+        # Run older Go versions on Linux for each change and on all platforms weekly.
+        suite: ["${{ github.event_name == 'schedule' && 'full' || 'standard' }}"]
+        exclude:
+          - {suite: standard, os: macos-latest, go-version: 1.25.x}
+          - {suite: standard, os: macos-latest, go-version: 1.26.x}
+          - {suite: standard, os: windows-latest, go-version: 1.25.x}
+          - {suite: standard, os: windows-latest, go-version: 1.26.x}
     runs-on: ${{ matrix.os }}
     env:
       WIRE_CACHE_MODE: ${{ matrix.cache-mode }}

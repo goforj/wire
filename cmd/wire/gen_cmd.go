@@ -17,13 +17,14 @@ package main
 import (
 	"context"
 	"flag"
-	"log"
+	"fmt"
 	"os"
 
 	"github.com/google/subcommands"
 )
 
 type genCmd struct {
+	diagnostics     diagnosticOutput
 	generateCommand string
 	headerFile      string
 	prefixFileName  string
@@ -41,7 +42,7 @@ func (*genCmd) Synopsis() string {
 
 // Usage returns the help text for the subcommand.
 func (*genCmd) Usage() string {
-	return `gen [packages]
+	return `gen [-json] [packages]
 
   Given one or more packages, gen creates the wire_gen.go file for each.
 
@@ -55,6 +56,7 @@ func (cmd *genCmd) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&cmd.headerFile, "header_file", "", "path to file to insert as a header in wire_gen.go")
 	f.StringVar(&cmd.prefixFileName, "output_file_prefix", "", "string to prepend to output file names.")
 	f.StringVar(&cmd.tags, "tags", "", "append build tags to the default wirebuild")
+	cmd.diagnostics.addFlags(f)
 	cmd.profile.addFlags(f)
 }
 
@@ -62,7 +64,7 @@ func (cmd *genCmd) SetFlags(f *flag.FlagSet) {
 func (cmd *genCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...interface{}) subcommands.ExitStatus {
 	stop, err := cmd.profile.start()
 	if err != nil {
-		log.Println(err)
+		cmd.diagnostics.failure(err)
 		return subcommands.ExitFailure
 	}
 	defer stop()
@@ -70,12 +72,12 @@ func (cmd *genCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...interfa
 
 	wd, err := os.Getwd()
 	if err != nil {
-		log.Println("failed to get working directory: ", err)
+		cmd.diagnostics.failure(fmt.Errorf("failed to get working directory: %w", err))
 		return subcommands.ExitFailure
 	}
 	opts, err := newGenerateOptions(cmd.headerFile)
 	if err != nil {
-		log.Println(err)
+		cmd.diagnostics.failure(err)
 		return subcommands.ExitFailure
 	}
 
@@ -83,7 +85,7 @@ func (cmd *genCmd) Execute(ctx context.Context, f *flag.FlagSet, args ...interfa
 	opts.Tags = cmd.tags
 	opts.GenerateCommand = cmd.generateCommand
 
-	if !runGenerateCommand(ctx, wd, os.Environ(), packages(f), opts, cmd.profile.timings) {
+	if !runGenerateCommand(ctx, wd, os.Environ(), packages(f), opts, cmd.profile.timings, cmd.diagnostics) {
 		return subcommands.ExitFailure
 	}
 	return subcommands.ExitSuccess

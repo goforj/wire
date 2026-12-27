@@ -9,14 +9,16 @@ import (
 	"github.com/goforj/wire/internal/wire"
 )
 
-func runGenerateCommand(ctx context.Context, wd string, env []string, patterns []string, opts *wire.GenerateOptions, timings bool) bool {
+// runGenerateCommand shares generation and diagnostic handling between gen and watch.
+func runGenerateCommand(ctx context.Context, wd string, env []string, patterns []string, opts *wire.GenerateOptions, timings bool, diagnostics diagnosticOutput) bool {
 	totalStart := time.Now()
 	genStart := time.Now()
 	outs, errs := wire.Generate(ctx, wd, env, patterns, opts)
 	logTiming(timings, "wire.Generate", genStart)
 	if len(errs) > 0 {
-		logErrors(errs)
-		log.Println("generate failed")
+		if !diagnostics.report(errs) {
+			log.Println("generate failed")
+		}
 		return false
 	}
 	if len(outs) == 0 {
@@ -24,11 +26,14 @@ func runGenerateCommand(ctx context.Context, wd string, env []string, patterns [
 		return true
 	}
 	success := true
+	needsSummary := false
 	writeStart := time.Now()
 	for _, out := range outs {
 		if len(out.Errs) > 0 {
-			logErrors(out.Errs)
-			log.Printf("%s: generate failed\n", out.PkgPath)
+			if !diagnostics.report(out.Errs) {
+				needsSummary = true
+				log.Printf("%s: generate failed\n", out.PkgPath)
+			}
 			success = false
 		}
 		if len(out.Content) == 0 {
@@ -41,12 +46,15 @@ func runGenerateCommand(ctx context.Context, wd string, env []string, patterns [
 				logSuccessf("%s: unchanged %s (%s)", out.PkgPath, out.OutputPath, formatDuration(time.Since(totalStart)))
 			}
 		} else {
-			log.Printf("%s: failed to write %s: %v\n", out.PkgPath, out.OutputPath, err)
+			needsSummary = true
+			diagnostics.failure(fmt.Errorf("%s: failed to write %s: %w", out.PkgPath, out.OutputPath, err))
 			success = false
 		}
 	}
 	if !success {
-		log.Println("at least one generate failure")
+		if needsSummary {
+			log.Println("at least one generate failure")
+		}
 		return false
 	}
 	logTiming(timings, "writes", writeStart)
