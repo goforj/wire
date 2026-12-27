@@ -648,7 +648,9 @@ func (l *customTypedGraphLoader) readArtifact(path string, meta *packageMeta, is
 	for _, imp := range meta.Imports {
 		target := resolvedImportTarget(meta, imp)
 		if target == "unsafe" {
-			l.typesPkgs[target] = types.Unsafe
+			// Keep the global types.Unsafe out of the imports map: export data
+			// decoding may call SetImports on packages in the map, and
+			// mutating types.Unsafe concurrently across loaders is a data race.
 			continue
 		}
 		dep, err := l.loadPackage(target)
