@@ -86,6 +86,8 @@ func TestLoadPackagesCustomHonorsTargetGOARCH(t *testing.T) {
 	} {
 		t.Run(test.arch, func(t *testing.T) {
 			env := append(os.Environ(),
+				// linux supports both amd64 and 386 on every CI host.
+				"GOOS=linux",
 				"GOARCH="+test.arch,
 				"GOWORK=off",
 				"WIRE_CACHE_DIR="+tempCacheDirForTest(t, "wire-arch-cache-"),
