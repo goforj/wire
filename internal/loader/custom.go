@@ -613,18 +613,17 @@ func (l *customTypedGraphLoader) checkFiles(path string, checker *types.Checker,
 func (l *customTypedGraphLoader) readArtifact(path string, meta *packageMeta, isLocal bool) (*types.Package, bool) {
 	start := time.Now()
 	entry, prefetched := l.artifactPrefetch[path]
-	artifactPath := ""
+	var data []byte
 	if prefetched {
-		artifactPath = entry.path
 		if entry.err != nil {
 			debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=prefetch_error err=%v", path, isLocal, entry.err)
 			l.stats.artifactMisses++
 			return nil, false
 		}
+		data = entry.data
 	} else {
 		pathStart := time.Now()
-		var err error
-		artifactPath, err = loaderArtifactPath(l.env, meta, isLocal)
+		artifactPath, err := loaderArtifactPath(l.env, meta, isLocal)
 		l.stats.artifactPath += time.Since(pathStart)
 		if err != nil {
 			debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=path_error err=%v", path, isLocal, err)
@@ -632,44 +631,46 @@ func (l *customTypedGraphLoader) readArtifact(path string, meta *packageMeta, is
 			l.stats.artifactMisses++
 			return nil, false
 		}
-	}
-	if isLocal {
-		preloadStart := time.Now()
-		for _, imp := range meta.Imports {
-			target := imp
-			if mapped := meta.ImportMap[imp]; mapped != "" {
-				target = mapped
-			}
-			dep, err := l.loadPackage(target)
-			if err != nil {
-				debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=preload_dep_error dep=%s err=%v", path, isLocal, target, err)
-				l.stats.artifactRead += time.Since(start)
-				l.stats.artifactMisses++
-				return nil, false
-			}
-			if dep != nil && dep.Types != nil {
-				l.typesPkgs[target] = dep.Types
-			}
+		readStart := time.Now()
+		data, err = os.ReadFile(artifactPath)
+		l.stats.artifactRead += time.Since(readStart)
+		if err != nil {
+			debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=read_error err=%v", path, isLocal, err)
+			l.stats.artifactMisses++
+			return nil, false
 		}
-		l.stats.artifactImportLink += time.Since(preloadStart)
 	}
-	var tpkg *types.Package
+	// Load every dependency before decoding the export data so the decoder
+	// binds references to the same *types.Package objects that the rest of
+	// the graph will use. Decoding first would create incomplete placeholders
+	// that are later replaced during source loading, splitting type identity.
+	preloadStart := time.Now()
+	for _, imp := range meta.Imports {
+		target := resolvedImportTarget(meta, imp)
+		if target == "unsafe" {
+			l.typesPkgs[target] = types.Unsafe
+			continue
+		}
+		dep, err := l.loadPackage(target)
+		if err != nil {
+			debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=preload_dep_error dep=%s err=%v", path, isLocal, target, err)
+			l.stats.artifactRead += time.Since(start)
+			l.stats.artifactMisses++
+			return nil, false
+		}
+		if dep != nil && dep.Types != nil {
+			l.typesPkgs[target] = dep.Types
+		}
+	}
+	l.stats.artifactImportLink += time.Since(preloadStart)
 	decodeStart := time.Now()
-	var err error
-	if prefetched {
-		tpkg, err = readLoaderArtifactData(entry.data, l.fset, l.typesPkgs, path)
-	} else {
-		tpkg, err = readLoaderArtifact(artifactPath, l.fset, l.typesPkgs, path)
-	}
+	tpkg, err := readLoaderArtifactData(data, l.fset, l.typesPkgs, path)
 	l.stats.artifactDecode += time.Since(decodeStart)
 	if err != nil {
 		debugf(l.ctx, "loader.artifact.read_miss pkg=%s local=%t reason=decode_error err=%v", path, isLocal, err)
 		l.stats.artifactRead += time.Since(start)
 		l.stats.artifactMisses++
 		return nil, false
-	}
-	if !prefetched {
-		l.stats.artifactRead += time.Since(start)
 	}
 	l.stats.artifactHits++
 	l.typesPkgs[path] = tpkg

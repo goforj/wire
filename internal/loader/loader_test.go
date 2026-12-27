@@ -630,10 +630,19 @@ func TestLoadPackagesCustomKeepsExternalProviderSetSource(t *testing.T) {
 			"type Thing struct{}",
 			"",
 			"// NewThing creates Thing.",
-			"func NewThing() *Thing { return &Thing{} }",
+			"func NewThing() Thing { return Thing{} }",
 			"",
 			"// Set is a provider set.",
 			"var Set = wire.NewSet(NewThing)",
+			"",
+		}, "\n"),
+		"adapter/adapter.go": strings.Join([]string{
+			"package adapter",
+			"",
+			`import "example.com/extdep"`,
+			"",
+			"// Use consumes the value provided by extdep.NewThing.",
+			"func Use(extdep.Thing) string { return \"ok\" }",
 			"",
 		}, "\n"),
 		"bundle/bundle.go": strings.Join([]string{
@@ -675,43 +684,70 @@ func TestLoadPackagesCustomKeepsExternalProviderSetSource(t *testing.T) {
 		"package app",
 		"",
 		"import (",
-		`	"example.com/extdep"`,
+		`	"example.com/extdep/adapter"`,
 		`	"example.com/extdep/bundle"`,
 		")",
 		"",
-		"var _ = extdep.Set",
+		"var _ = adapter.Use",
 		"var _ = bundle.Set",
-		"",
-		"// Init builds Thing.",
-		"func Init() *extdep.Thing { return nil }",
 		"",
 	}, "\n"))
 
+	cacheDir := t.TempDir()
 	env := append(os.Environ(),
 		"HOME="+homeDir,
 		"GOPROXY="+fileURLForTest(t, proxyDir),
 		"GOSUMDB=off",
 		"GOCACHE="+goCacheDir,
 		"GOMODCACHE="+goModCacheDir,
+		"WIRE_CACHE_DIR="+cacheDir,
+		"WIRE_LOADER_ARTIFACTS=1",
 	)
 	runGoModTidyForTest(t, root, env)
 
 	for i := 0; i < 2; i++ {
 		result := loadPackagesForTest(t, root, env, []string{"./app"}, ModeCustom)
 		graph := collectGraph(result.Packages)
-		for _, path := range []string{"example.com/extdep", "example.com/extdep/bundle"} {
+		for _, path := range []string{"example.com/extdep", "example.com/extdep/adapter", "example.com/extdep/bundle"} {
 			pkg := graph[path]
 			if pkg == nil {
 				t.Fatalf("load %d: missing package %q", i+1, path)
 			}
+			if len(pkg.Errors) != 0 {
+				t.Fatalf("load %d: %s errors = %v", i+1, path, pkg.Errors)
+			}
+		}
+		for _, path := range []string{"example.com/extdep", "example.com/extdep/bundle"} {
+			pkg := graph[path]
 			if len(pkg.Syntax) == 0 {
 				t.Fatalf("load %d: %s Syntax len = 0, want source for provider set", i+1, path)
 			}
 			if pkg.TypesInfo == nil {
 				t.Fatalf("load %d: %s TypesInfo = nil, want type information for provider set", i+1, path)
 			}
-			if len(pkg.Errors) != 0 {
-				t.Fatalf("load %d: %s errors = %v", i+1, path, pkg.Errors)
+		}
+		adapterPkg := graph["example.com/extdep/adapter"]
+		extdepPkg := graph["example.com/extdep"]
+		useObj := adapterPkg.Types.Scope().Lookup("Use")
+		if useObj == nil {
+			t.Fatalf("load %d: adapter.Use not found", i+1)
+		}
+		useSig, ok := useObj.Type().(*types.Signature)
+		if !ok || useSig.Params().Len() != 1 {
+			t.Fatalf("load %d: adapter.Use has unexpected type %v", i+1, useObj.Type())
+		}
+		thingObj := extdepPkg.Types.Scope().Lookup("Thing")
+		if thingObj == nil {
+			t.Fatalf("load %d: extdep.Thing not found", i+1)
+		}
+		if !types.Identical(useSig.Params().At(0).Type(), thingObj.Type()) {
+			t.Fatalf("load %d: adapter.Use parameter type %s is not identical to extdep.Thing %s",
+				i+1, useSig.Params().At(0).Type(), thingObj.Type())
+		}
+		if i == 0 {
+			entries, err := os.ReadDir(filepath.Join(cacheDir, "loader-artifacts"))
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("expected loader artifacts after first load: entries=%d err=%v", len(entries), err)
 			}
 		}
 	}

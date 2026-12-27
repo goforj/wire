@@ -136,14 +136,6 @@ func hashFileInput(sum io.Writer, path string, useFileContent bool) error {
 	return nil
 }
 
-func readLoaderArtifact(path string, fset *token.FileSet, imports map[string]*types.Package, pkgPath string) (*types.Package, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return readLoaderArtifactData(data, fset, imports, pkgPath)
-}
-
 func readLoaderArtifactData(data []byte, fset *token.FileSet, imports map[string]*types.Package, pkgPath string) (*types.Package, error) {
 	return gcexportdata.Read(bytes.NewReader(data), fset, imports, pkgPath)
 }
