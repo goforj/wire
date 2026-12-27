@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 
 	"github.com/goforj/wire/internal/cachepaths"
 	"github.com/goforj/wire/internal/cachepolicy"
@@ -21,6 +23,7 @@ type discoveryCacheEntry struct {
 	Meta      map[string]*packageMeta
 	Global    []discoveryFileMeta
 	LocalPkgs []discoveryLocalPackage
+	Trees     []discoveryTreeFingerprint
 }
 
 type discoveryLocalPackage struct {
@@ -48,7 +51,12 @@ type discoveryFileFingerprint struct {
 	Hash string
 }
 
-const discoveryCacheVersion = 6
+type discoveryTreeFingerprint struct {
+	Root string
+	Hash string
+}
+
+const discoveryCacheVersion = 7
 
 func readDiscoveryCache(req goListRequest) (map[string]*packageMeta, bool) {
 	entry, err := loadDiscoveryCacheEntry(req)
@@ -68,13 +76,7 @@ func buildDiscoveryCacheEntry(req goListRequest, meta map[string]*packageMeta) (
 		Version: discoveryCacheVersion,
 		Meta:    meta,
 	}
-	global := []string{
-		filepath.Join(workspace, "go.mod"),
-		filepath.Join(workspace, "go.sum"),
-		filepath.Join(workspace, "go.work"),
-		filepath.Join(workspace, "go.work.sum"),
-	}
-	for _, name := range global {
+	for _, name := range discoveryGlobalFiles(req, meta) {
 		if fm, ok := statDiscoveryFile(name, useFileContent); ok {
 			entry.Global = append(entry.Global, fm)
 		}
@@ -91,7 +93,7 @@ func buildDiscoveryCacheEntry(req goListRequest, meta map[string]*packageMeta) (
 		if fm, ok := statDiscoveryDir(pkg.Dir); ok {
 			lp.DirMeta = fm
 		}
-		for _, name := range metaFiles(pkg) {
+		for _, name := range discoveryPackageFiles(pkg) {
 			if fm, ok := fingerprintDiscoveryFile(name); ok {
 				lp.Files = append(lp.Files, fm)
 			}
@@ -101,6 +103,13 @@ func buildDiscoveryCacheEntry(req goListRequest, meta map[string]*packageMeta) (
 	}
 	sort.Slice(locals, func(i, j int) bool { return locals[i].ImportPath < locals[j].ImportPath })
 	entry.LocalPkgs = locals
+	for _, root := range discoveryWildcardRoots(req, meta) {
+		hash, ok := fingerprintDiscoveryTree(root)
+		if !ok {
+			return nil, fmt.Errorf("fingerprint discovery root %q", root)
+		}
+		entry.Trees = append(entry.Trees, discoveryTreeFingerprint{Root: root, Hash: hash})
+	}
 	return entry, nil
 }
 
@@ -124,7 +133,276 @@ func validateDiscoveryCacheEntry(entry *discoveryCacheEntry) bool {
 			}
 		}
 	}
+	for _, tree := range entry.Trees {
+		hash, ok := fingerprintDiscoveryTree(tree.Root)
+		if !ok || hash != tree.Hash {
+			return false
+		}
+	}
 	return true
+}
+
+func discoveryPackageFiles(meta *packageMeta) []string {
+	names := append(append([]string(nil), metaFiles(meta)...), meta.IgnoredGoFiles...)
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if len(out) == 0 || out[len(out)-1] != name {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func effectiveDiscoveryEnv(env []string) []string {
+	if len(env) == 0 {
+		return os.Environ()
+	}
+	return env
+}
+
+func discoveryEnvValue(env []string, key string) string {
+	value := envValue(env, key)
+	switch key {
+	case "GOOS":
+		if value == "" {
+			return runtime.GOOS
+		}
+	case "GOARCH":
+		if value == "" {
+			return runtime.GOARCH
+		}
+	case "GOWORK":
+		if value == "auto" {
+			return ""
+		}
+	}
+	return value
+}
+
+// discoveryEnvFingerprint captures the Go environment variables that affect
+// package discovery so a cache entry is not reused across different targets.
+func discoveryEnvFingerprint(env []string) string {
+	env = effectiveDiscoveryEnv(env)
+	keys := []string{
+		"GO111MODULE", "GO386", "GOAMD64", "GOARCH", "GOARM", "GOEXPERIMENT",
+		"GOFLAGS", "GOMIPS", "GOMIPS64", "GOMODCACHE", "GOOS", "GOPATH",
+		"GOPPC64", "GORISCV64", "GOROOT", "GOTOOLCHAIN", "GOWASM", "GOWORK",
+		"CGO_ENABLED", "GOENV",
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, key := range keys {
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(discoveryEnvValue(env, key))
+		b.WriteByte(0)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// findDiscoveryGoWork mirrors the go command's workspace-file discovery.
+func findDiscoveryGoWork(req goListRequest) string {
+	env := effectiveDiscoveryEnv(req.Env)
+	if value := envValue(env, "GOWORK"); value != "" && value != "auto" {
+		if value == "off" {
+			return ""
+		}
+		path := value
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(req.WD, path)
+		}
+		return canonicalLoaderPath(path)
+	}
+	dir := canonicalLoaderPath(req.WD)
+	for {
+		candidate := filepath.Join(dir, "go.work")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return canonicalLoaderPath(candidate)
+		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			return ""
+		}
+		dir = next
+	}
+}
+
+func localModuleDirs(meta map[string]*packageMeta) []string {
+	dirs := make(map[string]struct{})
+	for _, pkg := range meta {
+		if pkg == nil || pkg.Module == nil {
+			continue
+		}
+		mod := pkg.Module
+		if mod.Main && mod.Dir != "" {
+			dirs[canonicalLoaderPath(mod.Dir)] = struct{}{}
+		}
+		if mod.Replace != nil && mod.Replace.Version == "" && mod.Replace.Dir != "" {
+			dirs[canonicalLoaderPath(mod.Replace.Dir)] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		out = append(out, dir)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func discoveryGlobalFiles(req goListRequest, meta map[string]*packageMeta) []string {
+	files := make(map[string]struct{})
+	add := func(path string) {
+		if strings.TrimSpace(path) == "" {
+			return
+		}
+		files[canonicalLoaderPath(path)] = struct{}{}
+	}
+	roots := []string{req.WD, detectModuleRoot(req.WD)}
+	roots = append(roots, localModuleDirs(meta)...)
+	if goWork := findDiscoveryGoWork(req); goWork != "" {
+		add(goWork)
+		add(filepath.Join(filepath.Dir(goWork), "go.work.sum"))
+		roots = append(roots, filepath.Dir(goWork))
+	}
+	for _, root := range roots {
+		for _, name := range []string{"go.mod", "go.sum", "go.work", "go.work.sum"} {
+			add(filepath.Join(root, name))
+		}
+	}
+	for _, pkg := range meta {
+		if pkg == nil || pkg.Module == nil {
+			continue
+		}
+		mod := pkg.Module
+		if !mod.Main && !(mod.Replace != nil && mod.Replace.Version == "" && mod.Replace.Dir != "") {
+			continue
+		}
+		if mod.GoMod != "" {
+			add(mod.GoMod)
+			add(filepath.Join(filepath.Dir(mod.GoMod), "go.sum"))
+		}
+		if mod.Replace != nil && mod.Replace.GoMod != "" {
+			add(mod.Replace.GoMod)
+			add(filepath.Join(filepath.Dir(mod.Replace.GoMod), "go.sum"))
+		}
+	}
+	out := make([]string, 0, len(files))
+	for path := range files {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func discoveryHasWildcard(patterns []string) bool {
+	for _, pattern := range patterns {
+		if strings.Contains(pattern, "...") {
+			return true
+		}
+	}
+	return false
+}
+
+func discoveryWildcardRoots(req goListRequest, meta map[string]*packageMeta) []string {
+	if !discoveryHasWildcard(req.Patterns) {
+		return nil
+	}
+	roots := make(map[string]struct{})
+	add := func(path string) {
+		if strings.TrimSpace(path) == "" {
+			return
+		}
+		roots[canonicalLoaderPath(path)] = struct{}{}
+	}
+	addModuleRoots := func() {
+		add(req.WD)
+		add(detectModuleRoot(req.WD))
+		for _, dir := range localModuleDirs(meta) {
+			add(dir)
+		}
+		if goWork := findDiscoveryGoWork(req); goWork != "" {
+			add(filepath.Dir(goWork))
+		}
+	}
+	hasFilesystemRoot := false
+	hasImportRoot := false
+	for _, pattern := range req.Patterns {
+		index := strings.Index(pattern, "...")
+		if index < 0 {
+			continue
+		}
+		if !strings.HasPrefix(pattern, "./") && !strings.HasPrefix(pattern, "../") &&
+			!strings.HasPrefix(pattern, "/") && !filepath.IsAbs(pattern) {
+			hasImportRoot = true
+			continue
+		}
+		prefix := strings.TrimSuffix(pattern[:index], "/")
+		if prefix == "" || prefix == "." {
+			add(req.WD)
+			hasFilesystemRoot = true
+		} else if filepath.IsAbs(prefix) {
+			add(prefix)
+			hasFilesystemRoot = true
+		} else if strings.HasPrefix(pattern, "./") || strings.HasPrefix(pattern, "../") {
+			add(filepath.Join(req.WD, filepath.FromSlash(prefix)))
+			hasFilesystemRoot = true
+		}
+	}
+	if hasImportRoot || !hasFilesystemRoot {
+		addModuleRoots()
+	}
+	out := make([]string, 0, len(roots))
+	for root := range roots {
+		out = append(out, root)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fingerprintDiscoveryTree detects packages added or removed under a wildcard
+// pattern without hashing file contents.
+func fingerprintDiscoveryTree(root string) (string, bool) {
+	root = canonicalLoaderPath(root)
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	sum := sha256.New()
+	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		if info.IsDir() {
+			name := info.Name()
+			if name == "vendor" || name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		name := info.Name()
+		if !strings.HasSuffix(name, ".go") && name != "go.mod" && name != "go.work" {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		sum.Write([]byte(filepath.ToSlash(rel)))
+		sum.Write([]byte{0})
+		return nil
+	})
+	if err != nil {
+		return "", false
+	}
+	return hex.EncodeToString(sum.Sum(nil)), true
 }
 
 const discoveryCacheDirEnv = cachepaths.DiscoveryCacheDirEnv
@@ -143,6 +421,8 @@ func discoveryCachePath(req goListRequest) (string, error) {
 		NeedDeps     bool
 		SkipCompiled bool
 		Go           string
+		Env          string
+		GoWork       string
 	}{
 		Version:      discoveryCacheVersion,
 		CacheMode:    cachepolicy.ModeLabel(),
@@ -152,6 +432,8 @@ func discoveryCachePath(req goListRequest) (string, error) {
 		NeedDeps:     req.NeedDeps,
 		SkipCompiled: req.SkipCompiled,
 		Go:           runtime.Version(),
+		Env:          discoveryEnvFingerprint(req.Env),
+		GoWork:       findDiscoveryGoWork(req),
 	}
 	key, err := hashGob(sumReq)
 	if err != nil {
