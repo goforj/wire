@@ -245,6 +245,89 @@ func discoveryEnvFingerprint(env []string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func discoveryUserConfigDir(env []string) string {
+	switch runtime.GOOS {
+	case "windows":
+		return envValueFold(env, "AppData")
+	case "darwin", "ios":
+		home := envValue(env, "HOME")
+		if home == "" {
+			return ""
+		}
+		return filepath.Join(home, "Library", "Application Support")
+	case "plan9":
+		home := envValue(env, "home")
+		if home == "" {
+			return ""
+		}
+		return filepath.Join(home, "lib")
+	default:
+		if xdg := envValue(env, "XDG_CONFIG_HOME"); xdg != "" {
+			return xdg
+		}
+		home := envValue(env, "HOME")
+		if home == "" {
+			return ""
+		}
+		return filepath.Join(home, ".config")
+	}
+}
+
+func envValueFold(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		name, value, ok := strings.Cut(env[i], "=")
+		if ok && strings.EqualFold(name, key) {
+			return value
+		}
+	}
+	return ""
+}
+
+// discoveryGOENVPath mirrors cmd/go's user env-file location without spawning
+// the go command on every cache lookup.
+func discoveryGOENVPath(req goListRequest) (string, bool) {
+	env := effectiveDiscoveryEnv(req.Env)
+	if value := envValue(env, "GOENV"); value != "" {
+		if value == "off" {
+			return "", true
+		}
+		if !filepath.IsAbs(value) {
+			value = filepath.Join(req.WD, value)
+		}
+		return canonicalLoaderPath(value), false
+	}
+	dir := discoveryUserConfigDir(env)
+	if dir == "" {
+		return "", false
+	}
+	path := filepath.Join(dir, "go", "env")
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(req.WD, path)
+	}
+	return canonicalLoaderPath(path), false
+}
+
+// discoveryGOENVFingerprint hashes the effective user GOENV file so go env -w
+// changes invalidate discovery metadata without running go env on warm hits.
+func discoveryGOENVFingerprint(req goListRequest) string {
+	path, disabled := discoveryGOENVPath(req)
+	if disabled {
+		return "off"
+	}
+	if path == "" {
+		return "unresolved"
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "missing\x00" + path
+		}
+		return "error\x00" + path
+	}
+	sum := sha256.Sum256(data)
+	return "file\x00" + path + "\x00" + hex.EncodeToString(sum[:])
+}
+
 // findDiscoveryGoWork mirrors the go command's workspace-file discovery.
 func findDiscoveryGoWork(req goListRequest) string {
 	env := effectiveDiscoveryEnv(req.Env)
@@ -554,6 +637,7 @@ func discoveryCachePath(req goListRequest) (string, error) {
 		Go           string
 		Env          string
 		GoWork       string
+		GoEnv        string
 	}{
 		Version:      discoveryCacheVersion,
 		CacheMode:    cachepolicy.ModeLabel(),
@@ -565,6 +649,7 @@ func discoveryCachePath(req goListRequest) (string, error) {
 		Go:           runtime.Version(),
 		Env:          discoveryEnvFingerprint(req.Env),
 		GoWork:       findDiscoveryGoWork(req),
+		GoEnv:        discoveryGOENVFingerprint(req),
 	}
 	key, err := hashGob(sumReq)
 	if err != nil {

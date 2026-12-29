@@ -200,6 +200,64 @@ func TestDiscoveryCacheInvalidatesOnARM64FeatureLevel(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCacheInvalidatesOnGOENVChange(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/goenvcache\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(root, "arch", "amd64.go"), "//go:build amd64\n\npackage arch\n\nfunc Arch() int { return 1 }\n")
+	writeTestFile(t, filepath.Join(root, "arch", "arm64.go"), "//go:build arm64\n\npackage arch\n\nfunc Arch() int { return 2 }\n")
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	writeTestFile(t, goenv, "GOARCH=amd64\n")
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-goenv-")
+	load := func(goenvPath string) *packages.Package {
+		t.Helper()
+		env := discoveryTestEnv(t, cacheDir, "GOOS=linux", "GOENV="+goenvPath)
+		result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+			WD:       root,
+			Env:      env,
+			Patterns: []string{"./arch"},
+			NeedDeps: true,
+		})
+		if err != nil {
+			t.Fatalf("loadRootGraphCustom: %v", err)
+		}
+		return rootPackages(result)["example.com/goenvcache/arch"]
+	}
+
+	first := load(goenv)
+	if first == nil || !hasFileSuffix(first.GoFiles, "amd64.go") {
+		t.Fatalf("first load GoFiles = %v, want only amd64.go", first)
+	}
+	writeTestFile(t, goenv, "GOARCH=arm64\n")
+	second := load(goenv)
+	if second == nil || !hasFileSuffix(second.GoFiles, "arm64.go") {
+		t.Fatalf("after GOENV update, GoFiles = %v, want only arm64.go", second.GoFiles)
+	}
+}
+
+func TestDiscoveryGOENVPath(t *testing.T) {
+	wd := t.TempDir()
+	explicit := filepath.Join(t.TempDir(), "env")
+	path, disabled := discoveryGOENVPath(goListRequest{WD: wd, Env: []string{"GOENV=" + explicit}})
+	if disabled || path != explicit {
+		t.Fatalf("explicit GOENV path = (%q, %v), want (%q, false)", path, disabled, explicit)
+	}
+	if _, disabled := discoveryGOENVPath(goListRequest{WD: wd, Env: []string{"GOENV=off"}}); !disabled {
+		t.Fatal("GOENV=off was not reported as disabled")
+	}
+	relative := "custom-env"
+	path, disabled = discoveryGOENVPath(goListRequest{WD: wd, Env: []string{"GOENV=" + relative}})
+	if disabled || path != canonicalLoaderPath(filepath.Join(wd, relative)) {
+		t.Fatalf("relative GOENV path = (%q, %v), want (%q, false)", path, disabled, filepath.Join(wd, relative))
+	}
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		want := canonicalLoaderPath(filepath.Join(dir, "go", "env"))
+		path, disabled = discoveryGOENVPath(goListRequest{WD: wd, Env: os.Environ()})
+		if disabled || path != want {
+			t.Fatalf("default GOENV path = (%q, %v), want (%q, false)", path, disabled, want)
+		}
+	}
+}
+
 func TestDiscoveryCacheInvalidatesWhenExcludedPackageBecomesActive(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/excluded\n\ngo 1.25.0\n")
@@ -460,7 +518,7 @@ func discoveryTestEnv(t *testing.T, cacheDir string, updates ...string) []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "GOWORK", "GOPROXY", "GOSUMDB", "WIRE_CACHE_DIR", "WIRE_LOADER_ARTIFACTS":
+		case "GOOS", "GOARCH", "GOARM64", "GOENV", "GOWORK", "GOPROXY", "GOSUMDB", "WIRE_CACHE_DIR", "WIRE_LOADER_ARTIFACTS":
 			continue
 		}
 		env = append(env, entry)
