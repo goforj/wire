@@ -114,6 +114,11 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 				meta.CompiledGoFiles[i] = filepath.Join(meta.Dir, name)
 			}
 		}
+		for i, name := range meta.IgnoredGoFiles {
+			if !filepath.IsAbs(name) {
+				meta.IgnoredGoFiles[i] = filepath.Join(meta.Dir, name)
+			}
+		}
 		if meta.Export != "" && !filepath.IsAbs(meta.Export) {
 			meta.Export = filepath.Join(meta.Dir, meta.Export)
 		}

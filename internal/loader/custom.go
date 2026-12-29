@@ -52,6 +52,7 @@ type packageMeta struct {
 	GoFiles         []string
 	CgoFiles        []string
 	CompiledGoFiles []string
+	IgnoredGoFiles  []string
 	Imports         []string
 	ImportMap       map[string]string
 	Module          *goListModule
