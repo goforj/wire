@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +25,8 @@ type discoveryCacheEntry struct {
 	Global    []discoveryFileMeta
 	LocalPkgs []discoveryLocalPackage
 	Trees     []discoveryTreeFingerprint
+	TreeDirs  []discoveryTreeDirMeta
+	TreeFiles []discoveryFileFingerprint
 }
 
 type discoveryLocalPackage struct {
@@ -52,11 +55,17 @@ type discoveryFileFingerprint struct {
 }
 
 type discoveryTreeFingerprint struct {
-	Root string
-	Hash string
+	Root    string
+	Missing bool
 }
 
-const discoveryCacheVersion = 7
+type discoveryTreeDirMeta struct {
+	Path    string
+	Size    int64
+	ModTime int64
+}
+
+const discoveryCacheVersion = 8
 
 func readDiscoveryCache(req goListRequest) (map[string]*packageMeta, bool) {
 	entry, err := loadDiscoveryCacheEntry(req)
@@ -103,13 +112,33 @@ func buildDiscoveryCacheEntry(req goListRequest, meta map[string]*packageMeta) (
 	}
 	sort.Slice(locals, func(i, j int) bool { return locals[i].ImportPath < locals[j].ImportPath })
 	entry.LocalPkgs = locals
-	for _, root := range discoveryWildcardRoots(req, meta) {
-		hash, ok := fingerprintDiscoveryTree(root)
-		if !ok {
-			return nil, fmt.Errorf("fingerprint discovery root %q", root)
-		}
-		entry.Trees = append(entry.Trees, discoveryTreeFingerprint{Root: root, Hash: hash})
+	packageDirs := make(map[string]bool, len(locals))
+	for _, lp := range locals {
+		packageDirs[canonicalLoaderPath(lp.Dir)] = true
 	}
+	treeDirs := make(map[string]discoveryTreeDirMeta)
+	treeFiles := make(map[string]discoveryFileFingerprint)
+	for _, root := range discoveryWildcardRoots(req, meta) {
+		tree, dirs, files, err := buildDiscoveryTree(root, packageDirs)
+		if err != nil {
+			return nil, err
+		}
+		entry.Trees = append(entry.Trees, tree)
+		for _, dir := range dirs {
+			treeDirs[dir.Path] = dir
+		}
+		for _, file := range files {
+			treeFiles[file.Path] = file
+		}
+	}
+	for _, dir := range treeDirs {
+		entry.TreeDirs = append(entry.TreeDirs, dir)
+	}
+	sort.Slice(entry.TreeDirs, func(i, j int) bool { return entry.TreeDirs[i].Path < entry.TreeDirs[j].Path })
+	for _, file := range treeFiles {
+		entry.TreeFiles = append(entry.TreeFiles, file)
+	}
+	sort.Slice(entry.TreeFiles, func(i, j int) bool { return entry.TreeFiles[i].Path < entry.TreeFiles[j].Path })
 	return entry, nil
 }
 
@@ -134,8 +163,22 @@ func validateDiscoveryCacheEntry(entry *discoveryCacheEntry) bool {
 		}
 	}
 	for _, tree := range entry.Trees {
-		hash, ok := fingerprintDiscoveryTree(tree.Root)
-		if !ok || hash != tree.Hash {
+		info, err := os.Stat(tree.Root)
+		if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		isDir := err == nil && info.IsDir()
+		if tree.Missing == isDir {
+			return false
+		}
+	}
+	for _, dir := range entry.TreeDirs {
+		if !matchesDiscoveryTreeDir(dir) {
+			return false
+		}
+	}
+	for _, file := range entry.TreeFiles {
+		if !matchesDiscoveryFingerprint(file) {
 			return false
 		}
 	}
@@ -185,7 +228,7 @@ func discoveryEnvValue(env []string, key string) string {
 func discoveryEnvFingerprint(env []string) string {
 	env = effectiveDiscoveryEnv(env)
 	keys := []string{
-		"GO111MODULE", "GO386", "GOAMD64", "GOARCH", "GOARM", "GOEXPERIMENT",
+		"GO111MODULE", "GO386", "GOAMD64", "GOARCH", "GOARM", "GOARM64", "GOEXPERIMENT",
 		"GOFLAGS", "GOMIPS", "GOMIPS64", "GOMODCACHE", "GOOS", "GOPATH",
 		"GOPPC64", "GORISCV64", "GOROOT", "GOTOOLCHAIN", "GOWASM", "GOWORK",
 		"CGO_ENABLED", "GOENV",
@@ -329,25 +372,14 @@ func discoveryWildcardRoots(req goListRequest, meta map[string]*packageMeta) []s
 	hasFilesystemRoot := false
 	hasImportRoot := false
 	for _, pattern := range req.Patterns {
-		index := strings.Index(pattern, "...")
-		if index < 0 {
+		if !strings.Contains(pattern, "...") {
 			continue
 		}
-		if !strings.HasPrefix(pattern, "./") && !strings.HasPrefix(pattern, "../") &&
-			!strings.HasPrefix(pattern, "/") && !filepath.IsAbs(pattern) {
+		if root, ok := discoveryPatternRoot(req.WD, pattern); ok {
+			add(root)
+			hasFilesystemRoot = true
+		} else {
 			hasImportRoot = true
-			continue
-		}
-		prefix := strings.TrimSuffix(pattern[:index], "/")
-		if prefix == "" || prefix == "." {
-			add(req.WD)
-			hasFilesystemRoot = true
-		} else if filepath.IsAbs(prefix) {
-			add(prefix)
-			hasFilesystemRoot = true
-		} else if strings.HasPrefix(pattern, "./") || strings.HasPrefix(pattern, "../") {
-			add(filepath.Join(req.WD, filepath.FromSlash(prefix)))
-			hasFilesystemRoot = true
 		}
 	}
 	if hasImportRoot || !hasFilesystemRoot {
@@ -357,52 +389,151 @@ func discoveryWildcardRoots(req goListRequest, meta map[string]*packageMeta) []s
 	for root := range roots {
 		out = append(out, root)
 	}
+	return normalizeDiscoveryRoots(out)
+}
+
+// discoveryPatternRoot returns the directory that must be scanned for a
+// filesystem wildcard pattern. A partial final component such as "./foo..."
+// scans its parent directory because Go matches foo, foobar, and similar names.
+func discoveryPatternRoot(wd, pattern string) (string, bool) {
+	index := strings.Index(pattern, "...")
+	if index < 0 {
+		return "", false
+	}
+	if !strings.HasPrefix(pattern, "./") && !strings.HasPrefix(pattern, "../") &&
+		!strings.HasPrefix(pattern, "/") && !filepath.IsAbs(pattern) {
+		return "", false
+	}
+	raw := pattern[:index]
+	if strings.HasSuffix(raw, "/") {
+		root := filepath.FromSlash(strings.TrimSuffix(raw, "/"))
+		switch {
+		case root == "":
+			return string(filepath.Separator), true
+		case filepath.IsAbs(root) || strings.HasPrefix(root, string(filepath.Separator)):
+			return filepath.Clean(root), true
+		default:
+			return filepath.Join(wd, root), true
+		}
+	}
+	if filepath.IsAbs(pattern) {
+		return filepath.Dir(filepath.Clean(filepath.FromSlash(raw))), true
+	}
+	if strings.HasPrefix(raw, "/") {
+		return filepath.Dir(filepath.FromSlash(raw)), true
+	}
+	return filepath.Dir(filepath.Join(wd, filepath.FromSlash(raw))), true
+}
+
+// normalizeDiscoveryRoots keeps only outermost roots so overlapping wildcard
+// patterns are scanned once.
+func normalizeDiscoveryRoots(roots []string) []string {
+	sort.Slice(roots, func(i, j int) bool {
+		if len(roots[i]) != len(roots[j]) {
+			return len(roots[i]) < len(roots[j])
+		}
+		return roots[i] < roots[j]
+	})
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		covered := false
+		for _, existing := range out {
+			rel, err := filepath.Rel(existing, root)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, root)
+		}
+	}
 	sort.Strings(out)
 	return out
 }
 
-// fingerprintDiscoveryTree detects packages added or removed under a wildcard
-// pattern without hashing file contents.
-func fingerprintDiscoveryTree(root string) (string, bool) {
+// buildDiscoveryTree records directory metadata and Go-file fingerprints for
+// wildcard packages that are not already covered by LocalPkgs. Cache validation
+// can then stat directories and check those fingerprints instead of walking
+// every file in mixed-language trees.
+func buildDiscoveryTree(root string, packageDirs map[string]bool) (discoveryTreeFingerprint, []discoveryTreeDirMeta, []discoveryFileFingerprint, error) {
 	root = canonicalLoaderPath(root)
 	info, err := os.Stat(root)
-	if err != nil || !info.IsDir() {
-		return "", false
+	if err != nil {
+		if os.IsNotExist(err) {
+			return discoveryTreeFingerprint{Root: root, Missing: true}, nil, nil, nil
+		}
+		return discoveryTreeFingerprint{}, nil, nil, fmt.Errorf("stat discovery root %q: %w", root, err)
 	}
-	sum := sha256.New()
-	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	if !info.IsDir() {
+		return discoveryTreeFingerprint{Root: root, Missing: true}, nil, nil, nil
+	}
+
+	var dirs []discoveryTreeDirMeta
+	var files []discoveryFileFingerprint
+	addDir := func(path string, info os.FileInfo) {
+		if info == nil || !info.IsDir() {
+			return
+		}
+		canonical := canonicalLoaderPath(path)
+		if packageDirs[canonical] {
+			return
+		}
+		dirs = append(dirs, discoveryTreeDirMeta{
+			Path:    canonical,
+			Size:    info.Size(),
+			ModTime: info.ModTime().UnixNano(),
+		})
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if path == root {
+			addDir(root, info)
 			return nil
 		}
-		if info.IsDir() {
-			name := info.Name()
+		if d.IsDir() {
+			name := d.Name()
 			if name == "vendor" || name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 				return filepath.SkipDir
 			}
+			dirInfo, err := d.Info()
+			if err != nil {
+				return err
+			}
+			addDir(path, dirInfo)
 			return nil
 		}
-		if !info.Mode().IsRegular() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
-		name := info.Name()
-		if !strings.HasSuffix(name, ".go") && name != "go.mod" && name != "go.work" {
+		name := d.Name()
+		isGo := strings.HasSuffix(name, ".go")
+		if !isGo && name != "go.mod" && name != "go.work" {
 			return nil
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
+		dir := canonicalLoaderPath(filepath.Dir(path))
+		if isGo && packageDirs[dir] {
+			return nil
 		}
-		sum.Write([]byte(filepath.ToSlash(rel)))
-		sum.Write([]byte{0})
+		if fp, ok := fingerprintDiscoveryFile(path); ok {
+			files = append(files, fp)
+		}
 		return nil
 	})
 	if err != nil {
-		return "", false
+		return discoveryTreeFingerprint{}, nil, nil, fmt.Errorf("walk discovery root %q: %w", root, err)
 	}
-	return hex.EncodeToString(sum.Sum(nil)), true
+	return discoveryTreeFingerprint{Root: root}, dirs, files, nil
+}
+
+func matchesDiscoveryTreeDir(dir discoveryTreeDirMeta) bool {
+	info, err := os.Stat(dir.Path)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	return info.Size() == dir.Size && info.ModTime().UnixNano() == dir.ModTime
 }
 
 const discoveryCacheDirEnv = cachepaths.DiscoveryCacheDirEnv

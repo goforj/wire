@@ -16,6 +16,7 @@ package loader
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,7 @@ func TestDiscoveryCachePathIncludesGoEnvironment(t *testing.T) {
 	}{
 		{name: "GOOS", update: "GOOS=windows"},
 		{name: "GOARCH", update: "GOARCH=386"},
+		{name: "GOARM64", update: "GOARM64=v8.1"},
 		{name: "GOWORK", update: "GOWORK=" + filepath.Join(root, "go.work")},
 		{name: "CGO_ENABLED", update: "CGO_ENABLED=1"},
 		{name: "GOFLAGS", update: "GOFLAGS=-tags=extra"},
@@ -164,6 +166,210 @@ func TestDiscoveryCacheInvalidatesOnIgnoredGoFileEdit(t *testing.T) {
 	}
 	if !hasFileSuffix(second.GoFiles, "ignored.go") {
 		t.Fatalf("second load GoFiles = %v, want ignored.go included", second.GoFiles)
+	}
+}
+
+func TestDiscoveryCacheInvalidatesOnARM64FeatureLevel(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/armfeature\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(root, "arm", "low.go"), "//go:build !arm64.v8.1\n\npackage arm\n\nfunc Low() int { return 1 }\n")
+	writeTestFile(t, filepath.Join(root, "arm", "high.go"), "//go:build arm64.v8.1\n\npackage arm\n\nfunc High() int { return 2 }\n")
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-arm64-")
+	load := func(goarm64 string) *packages.Package {
+		t.Helper()
+		env := discoveryTestEnv(t, cacheDir, "GOOS=linux", "GOARCH=arm64", "GOARM64="+goarm64)
+		result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+			WD:       root,
+			Env:      env,
+			Patterns: []string{"./arm"},
+			NeedDeps: true,
+		})
+		if err != nil {
+			t.Fatalf("loadRootGraphCustom(GOARM64=%s): %v", goarm64, err)
+		}
+		return rootPackages(result)["example.com/armfeature/arm"]
+	}
+
+	low := load("v8.0")
+	if low == nil || !hasFileSuffix(low.GoFiles, "low.go") || hasFileSuffix(low.GoFiles, "high.go") {
+		t.Fatalf("GOARM64=v8.0 GoFiles = %v, want only low.go", low)
+	}
+	high := load("v8.1")
+	if high == nil || !hasFileSuffix(high.GoFiles, "high.go") || hasFileSuffix(high.GoFiles, "low.go") {
+		t.Fatalf("GOARM64=v8.1 GoFiles = %v, want only high.go", high)
+	}
+}
+
+func TestDiscoveryCacheInvalidatesWhenExcludedPackageBecomesActive(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/excluded\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(root, "one", "one.go"), "package one\n\nfunc One() {}\n")
+	excludedPath := filepath.Join(root, "future", "future.go")
+	writeTestFile(t, excludedPath, "//go:build ignore\n\npackage future\n\nfunc Future() {}\n")
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-excluded-")
+	load := func() map[string]*packages.Package {
+		t.Helper()
+		env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
+		result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+			WD:       root,
+			Env:      env,
+			Patterns: []string{"./..."},
+			NeedDeps: true,
+		})
+		if err != nil {
+			t.Fatalf("loadRootGraphCustom: %v", err)
+		}
+		return rootPackages(result)
+	}
+
+	first := load()
+	if first["example.com/excluded/one"] == nil {
+		t.Fatalf("first load packages = %v, want one", first)
+	}
+	if first["example.com/excluded/future"] != nil {
+		t.Fatalf("first load unexpectedly included future")
+	}
+
+	writeTestFile(t, excludedPath, "//go:build wireinject\n\npackage future\n\nfunc Future() {}\n")
+	second := load()
+	if second["example.com/excluded/future"] == nil {
+		t.Fatalf("second load packages = %v, want newly active future", second)
+	}
+}
+
+func TestDiscoveryCacheTracksPartialWildcardSiblings(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/partial\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(root, "foo", "foo.go"), "package foo\n\nfunc Foo() {}\n")
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-partial-")
+	load := func() map[string]*packages.Package {
+		t.Helper()
+		env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
+		result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+			WD:       root,
+			Env:      env,
+			Patterns: []string{"./foo..."},
+			NeedDeps: true,
+		})
+		if err != nil {
+			t.Fatalf("loadRootGraphCustom: %v", err)
+		}
+		return rootPackages(result)
+	}
+
+	first := load()
+	if first["example.com/partial/foo"] == nil {
+		t.Fatalf("first load packages = %v, want foo", first)
+	}
+	if first["example.com/partial/foobar"] != nil {
+		t.Fatalf("first load unexpectedly included foobar")
+	}
+
+	writeTestFile(t, filepath.Join(root, "foobar", "foobar.go"), "package foobar\n\nfunc Foo() {}\n")
+	second := load()
+	if second["example.com/partial/foobar"] == nil {
+		t.Fatalf("second load packages = %v, want foobar matched by ./foo...", second)
+	}
+}
+
+func TestDiscoveryCacheCachesPartialWildcardWithMissingPrefixDir(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/noprefix\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(root, "foobar", "foobar.go"), "package foobar\n\nfunc Foo() {}\n")
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-noprefix-")
+	env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
+	result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+		WD:       root,
+		Env:      env,
+		Patterns: []string{"./foo..."},
+		NeedDeps: true,
+	})
+	if err != nil {
+		t.Fatalf("loadRootGraphCustom: %v", err)
+	}
+	if rootPackages(result)["example.com/noprefix/foobar"] == nil {
+		t.Fatalf("packages = %v, want foobar matched by ./foo...", rootPackages(result))
+	}
+	req := goListRequest{WD: root, Env: env, Patterns: []string{"./foo..."}, NeedDeps: true, SkipCompiled: true}
+	if _, ok := readDiscoveryCache(req); !ok {
+		t.Fatal("expected discovery cache entry even though the partial prefix directory does not exist")
+	}
+}
+
+func TestDiscoveryCacheCachesMissingWildcardRoot(t *testing.T) {
+	root := t.TempDir()
+	env := discoveryTestEnv(t, tempCacheDirForTest(t, "wire-discovery-missing-"), "GOWORK=off")
+	req := goListRequest{
+		WD:       root,
+		Env:      env,
+		Patterns: []string{"./future/..."},
+		NeedDeps: true,
+	}
+	entry, err := buildDiscoveryCacheEntry(req, map[string]*packageMeta{})
+	if err != nil {
+		t.Fatalf("buildDiscoveryCacheEntry: %v", err)
+	}
+	if !validateDiscoveryCacheEntry(entry) {
+		t.Fatal("missing root cache entry should be valid before the directory exists")
+	}
+	writeTestFile(t, filepath.Join(root, "future", "future.go"), "package future\n")
+	if validateDiscoveryCacheEntry(entry) {
+		t.Fatal("cache entry stayed valid after the missing root directory appeared")
+	}
+}
+
+func TestDiscoveryPatternRoot(t *testing.T) {
+	wd := filepath.Join(t.TempDir(), "workspace")
+	parent := filepath.Dir(wd)
+	for _, test := range []struct {
+		pattern string
+		want    string
+		ok      bool
+	}{
+		{pattern: "./...", want: wd, ok: true},
+		{pattern: "./foo...", want: wd, ok: true},
+		{pattern: "./foo/...", want: filepath.Join(wd, "foo"), ok: true},
+		{pattern: "./foo/bar...", want: filepath.Join(wd, "foo"), ok: true},
+		{pattern: "./foo.../bar", want: wd, ok: true},
+		{pattern: "../foo...", want: parent, ok: true},
+		{pattern: "../foo/...", want: filepath.Join(parent, "foo"), ok: true},
+		{pattern: "foo...", ok: false},
+		{pattern: "foo/...", ok: false},
+		{pattern: "...", ok: false},
+	} {
+		got, ok := discoveryPatternRoot(wd, test.pattern)
+		if ok != test.ok || (ok && filepath.Clean(got) != filepath.Clean(test.want)) {
+			t.Errorf("discoveryPatternRoot(%q) = (%q, %v), want (%q, %v)", test.pattern, got, ok, test.want, test.ok)
+		}
+	}
+}
+
+func TestDiscoveryWildcardFindsGoPackagesInMixedLanguageTree(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/mixedtree\n\ngo 1.25.0\n")
+	pluginDir := filepath.Join(root, "frontend", "node_modules", "plugin")
+	writeTestFile(t, filepath.Join(pluginDir, "plugin.go"), "package plugin\n\nfunc Name() string { return \"plugin\" }\n")
+	for i := 0; i < 100; i++ {
+		writeTestFile(t, filepath.Join(root, "frontend", "node_modules", "assets", fmt.Sprintf("asset%03d.js", i)), "export default 1;\n")
+	}
+	cacheDir := tempCacheDirForTest(t, "wire-discovery-mixed-")
+	env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
+	result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
+		WD:       root,
+		Env:      env,
+		Patterns: []string{"./..."},
+		NeedDeps: true,
+	})
+	if err != nil {
+		t.Fatalf("loadRootGraphCustom: %v", err)
+	}
+	pkgPath := "example.com/mixedtree/frontend/node_modules/plugin"
+	if rootPackages(result)[pkgPath] == nil {
+		t.Fatalf("packages = %v, want %s", rootPackages(result), pkgPath)
+	}
+	req := goListRequest{WD: root, Env: env, Patterns: []string{"./..."}, NeedDeps: true, SkipCompiled: true}
+	if _, ok := readDiscoveryCache(req); !ok {
+		t.Fatal("expected warm discovery cache entry for mixed-language tree")
 	}
 }
 
