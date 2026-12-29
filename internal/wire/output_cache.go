@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	outputCacheVersion    = 4
+	outputCacheVersion    = 5
 	outputCacheDirEnv     = cachepaths.OutputCacheDirEnv
 	outputCacheEnabledEnv = "WIRE_OUTPUT_CACHE"
 )
@@ -66,13 +66,14 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env []string, pa
 	}
 	candidates := make(map[string]outputCacheCandidate, len(rootResult.Packages))
 	results := make([]GenerateResult, 0, len(rootResult.Packages))
+	target := loader.EffectiveTarget(ctx, wd, env)
 	for _, pkg := range rootResult.Packages {
 		outDir, err := detectOutputDir(pkg.GoFiles)
 		if err != nil {
 			debugf(ctx, "generate.output_cache=bad_output_dir")
 			return candidates, nil, rootResult.Discovery, false
 		}
-		key, files, err := outputCacheKey(wd, opts, pkg)
+		key, files, err := outputCacheKeyForTarget(wd, opts, pkg, target)
 		if err != nil {
 			debugf(ctx, "generate.output_cache=key_error")
 			return candidates, nil, rootResult.Discovery, false
@@ -224,19 +225,32 @@ func executableIdentity(path string) (string, error) {
 
 // outputCacheKey bypasses cached output when the running generator cannot be identified.
 func outputCacheKey(wd string, opts *GenerateOptions, root *packages.Package) (string, []string, error) {
+	return outputCacheKeyForTarget(wd, opts, root, loader.Target{})
+}
+
+func outputCacheKeyForTarget(wd string, opts *GenerateOptions, root *packages.Package, target loader.Target) (string, []string, error) {
 	identity, err := generatorIdentity()
 	if err != nil {
 		return "", nil, err
 	}
-	return outputCacheKeyForGenerator(wd, opts, root, identity)
+	return outputCacheKeyForGeneratorTarget(wd, opts, root, identity, target)
 }
 
 // outputCacheKeyForGenerator fixes dependency order so entries can compare hashes by index.
 func outputCacheKeyForGenerator(wd string, opts *GenerateOptions, root *packages.Package, identity string) (string, []string, error) {
+	return outputCacheKeyForGeneratorTarget(wd, opts, root, identity, loader.Target{})
+}
+
+func outputCacheKeyForGeneratorTarget(wd string, opts *GenerateOptions, root *packages.Package, identity string, target loader.Target) (string, []string, error) {
 	var dependencies []string
 	sum := sha256.New()
 	sum.Write([]byte("wire-output-cache-v" + strconv.Itoa(outputCacheVersion) + "\n"))
 	sum.Write([]byte(identity))
+	sum.Write([]byte{0})
+	sum.Write([]byte("target\x00"))
+	sum.Write([]byte(target.GOOS))
+	sum.Write([]byte{0})
+	sum.Write([]byte(target.GOARCH))
 	sum.Write([]byte{0})
 	sum.Write([]byte(runtime.Version()))
 	sum.Write([]byte{'\n'})

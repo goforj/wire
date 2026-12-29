@@ -25,7 +25,6 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -64,7 +63,10 @@ type goListModule struct {
 	Main    bool
 	Dir     string
 	GoMod   string
-	Replace *goListModule
+	// GoVersion is the effective language version of the module (for
+	// example, "1.25.0"), used when type-checking source.
+	GoVersion string
+	Replace   *goListModule
 }
 
 type goListError struct {
@@ -73,6 +75,7 @@ type goListError struct {
 
 type customValidator struct {
 	fset     *token.FileSet
+	sizes    types.Sizes
 	meta     map[string]*packageMeta
 	touched  map[string]struct{}
 	packages map[string]*types.Package
@@ -84,6 +87,7 @@ type customTypedGraphLoader struct {
 	workspace        string
 	ctx              context.Context
 	env              []string
+	sizes            types.Sizes
 	fset             *token.FileSet
 	meta             map[string]*packageMeta
 	targets          map[string]struct{}
@@ -148,6 +152,7 @@ func validateTouchedPackagesCustom(ctx context.Context, req TouchedValidationReq
 	}
 	validator := &customValidator{
 		fset:     token.NewFileSet(),
+		sizes:    sizesForTarget(EffectiveTarget(ctx, req.WD, req.Env)),
 		meta:     meta,
 		touched:  make(map[string]struct{}, len(req.Touched)),
 		packages: make(map[string]*types.Package, len(meta)),
@@ -398,8 +403,9 @@ func (v *customValidator) validatePackage(path string) (*packages.Package, error
 	})
 	var typeErrors []packages.Error
 	cfg := &types.Config{
-		Importer: importer,
-		Sizes:    types.SizesFor("gc", runtime.GOARCH),
+		Importer:  importer,
+		Sizes:     v.sizes,
+		GoVersion: typeGoVersionForMeta(meta),
 		Error: func(err error) {
 			typeErrors = append(typeErrors, toPackagesError(v.fset, err))
 		},
@@ -506,7 +512,8 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
 		var typeErrors []packages.Error
 		cfg := &types.Config{
-			Sizes:            types.SizesFor("gc", runtime.GOARCH),
+			Sizes:            l.sizes,
+			GoVersion:        typeGoVersionForMeta(meta),
 			IgnoreFuncBodies: !isLocal,
 			Importer: importerFunc(func(importPath string) (*types.Package, error) {
 				if importPath == "unsafe" {
@@ -870,7 +877,8 @@ func (v *customValidator) loadDependencyFromSource(path string) (*types.Package,
 			}
 			return v.importFromExport(target)
 		}),
-		Sizes:            types.SizesFor("gc", runtime.GOARCH),
+		Sizes:            v.sizes,
+		GoVersion:        typeGoVersionForMeta(meta),
 		IgnoreFuncBodies: true,
 	}
 	if err := types.NewChecker(cfg, v.fset, tpkg, info).Files(files); err != nil {
@@ -1253,10 +1261,12 @@ func envValue(env []string, key string) string {
 }
 
 func newCustomTypedGraphLoader(ctx context.Context, wd string, env []string, fset *token.FileSet, meta map[string]*packageMeta, targets map[string]struct{}, parseFile ParseFileFunc, discoveryDuration time.Duration) *customTypedGraphLoader {
+	target := EffectiveTarget(ctx, wd, env)
 	return &customTypedGraphLoader{
 		workspace:        detectModuleRoot(wd),
 		ctx:              ctx,
 		env:              append([]string(nil), env...),
+		sizes:            sizesForTarget(target),
 		fset:             fset,
 		meta:             meta,
 		targets:          targets,
