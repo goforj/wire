@@ -60,12 +60,13 @@ type discoveryTreeFingerprint struct {
 }
 
 type discoveryTreeDirMeta struct {
-	Path    string
-	Size    int64
-	ModTime int64
+	Path        string
+	Size        int64
+	ModTime     int64
+	EntriesHash string
 }
 
-const discoveryCacheVersion = 8
+const discoveryCacheVersion = 9
 
 func readDiscoveryCache(req goListRequest) (map[string]*packageMeta, bool) {
 	entry, err := loadDiscoveryCacheEntry(req)
@@ -554,39 +555,39 @@ func buildDiscoveryTree(root string, packageDirs map[string]bool) (discoveryTree
 
 	var dirs []discoveryTreeDirMeta
 	var files []discoveryFileFingerprint
-	addDir := func(path string, info os.FileInfo) {
-		if info == nil || !info.IsDir() {
-			return
-		}
+	addDir := func(path string) error {
 		canonical := canonicalLoaderPath(path)
 		if packageDirs[canonical] {
-			return
+			return nil
+		}
+		dirInfo, err := os.Stat(canonical)
+		if err != nil {
+			return err
+		}
+		if !dirInfo.IsDir() {
+			return nil
 		}
 		dirs = append(dirs, discoveryTreeDirMeta{
-			Path:    canonical,
-			Size:    info.Size(),
-			ModTime: info.ModTime().UnixNano(),
+			Path:        canonical,
+			Size:        dirInfo.Size(),
+			ModTime:     dirInfo.ModTime().UnixNano(),
+			EntriesHash: hashDiscoveryDirEntries(canonical),
 		})
+		return nil
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if path == root {
-			addDir(root, info)
-			return nil
+			return addDir(root)
 		}
 		if d.IsDir() {
 			name := d.Name()
 			if name == "vendor" || name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 				return filepath.SkipDir
 			}
-			dirInfo, err := d.Info()
-			if err != nil {
-				return err
-			}
-			addDir(path, dirInfo)
-			return nil
+			return addDir(path)
 		}
 		if !d.Type().IsRegular() {
 			return nil
@@ -613,10 +614,32 @@ func buildDiscoveryTree(root string, packageDirs map[string]bool) (discoveryTree
 
 func matchesDiscoveryTreeDir(dir discoveryTreeDirMeta) bool {
 	info, err := os.Stat(dir.Path)
-	if err != nil || !info.IsDir() {
+	if err == nil && info.IsDir() && info.Size() == dir.Size && info.ModTime().UnixNano() == dir.ModTime {
+		return true
+	}
+	if dir.EntriesHash == "" {
 		return false
 	}
-	return info.Size() == dir.Size && info.ModTime().UnixNano() == dir.ModTime
+	return hashDiscoveryDirEntries(dir.Path) == dir.EntriesHash
+}
+
+func hashDiscoveryDirEntries(path string) string {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.New()
+	for _, entry := range entries {
+		sum.Write([]byte(entry.Name()))
+		sum.Write([]byte{0})
+		if entry.IsDir() {
+			sum.Write([]byte{'d'})
+		} else {
+			sum.Write([]byte{'f'})
+		}
+		sum.Write([]byte{0})
+	}
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 const discoveryCacheDirEnv = cachepaths.DiscoveryCacheDirEnv

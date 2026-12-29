@@ -265,9 +265,9 @@ func TestDiscoveryCacheInvalidatesWhenExcludedPackageBecomesActive(t *testing.T)
 	excludedPath := filepath.Join(root, "future", "future.go")
 	writeTestFile(t, excludedPath, "//go:build ignore\n\npackage future\n\nfunc Future() {}\n")
 	cacheDir := tempCacheDirForTest(t, "wire-discovery-excluded-")
+	env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
 	load := func() map[string]*packages.Package {
 		t.Helper()
-		env := discoveryTestEnv(t, cacheDir, "GOWORK=off")
 		result, err := loadRootGraphCustom(context.Background(), RootLoadRequest{
 			WD:       root,
 			Env:      env,
@@ -286,6 +286,10 @@ func TestDiscoveryCacheInvalidatesWhenExcludedPackageBecomesActive(t *testing.T)
 	}
 	if first["example.com/excluded/future"] != nil {
 		t.Fatalf("first load unexpectedly included future")
+	}
+	req := goListRequest{WD: root, Env: env, Patterns: []string{"./..."}, NeedDeps: true, SkipCompiled: true}
+	if _, ok := readDiscoveryCache(req); !ok {
+		t.Fatal("expected warm discovery cache entry for excluded package fixture")
 	}
 
 	writeTestFile(t, excludedPath, "//go:build wireinject\n\npackage future\n\nfunc Future() {}\n")
@@ -399,6 +403,23 @@ func TestDiscoveryPatternRoot(t *testing.T) {
 		if ok != test.ok || (ok && filepath.Clean(got) != filepath.Clean(test.want)) {
 			t.Errorf("discoveryPatternRoot(%q) = (%q, %v), want (%q, %v)", test.pattern, got, ok, test.want, test.ok)
 		}
+	}
+}
+
+func TestDiscoveryTreeDirValidationUsesEntriesFallback(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "assets")
+	writeTestFile(t, filepath.Join(dir, "a.js"), "export default 1;\n")
+	hash := hashDiscoveryDirEntries(dir)
+	if hash == "" {
+		t.Fatal("hashDiscoveryDirEntries returned an empty hash")
+	}
+	meta := discoveryTreeDirMeta{Path: dir, Size: -1, ModTime: -1, EntriesHash: hash}
+	if !matchesDiscoveryTreeDir(meta) {
+		t.Fatal("unchanged directory entries were rejected when metadata differed")
+	}
+	writeTestFile(t, filepath.Join(dir, "b.js"), "export default 2;\n")
+	if matchesDiscoveryTreeDir(meta) {
+		t.Fatal("changed directory entries were accepted via stale metadata")
 	}
 }
 
