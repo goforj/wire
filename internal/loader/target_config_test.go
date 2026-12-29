@@ -15,6 +15,8 @@
 package loader
 
 import (
+	"context"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -35,11 +37,35 @@ func TestTypeGoVersionForMeta(t *testing.T) {
 		{name: "empty version", meta: &packageMeta{Module: &goListModule{}}, want: ""},
 		{name: "module version", meta: &packageMeta{Module: &goListModule{GoVersion: "1.25.0"}}, want: "go1.25.0"},
 		{name: "already prefixed", meta: &packageMeta{Module: &goListModule{GoVersion: "go1.22"}}, want: "go1.22"},
+		{name: "future checker version", meta: &packageMeta{Module: &goListModule{GoVersion: "1.99.0"}}, want: ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if got := typeGoVersionForMeta(test.meta); got != test.want {
 				t.Fatalf("typeGoVersionForMeta() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestTypeGoVersionForChecker(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		moduleVersion  string
+		checkerVersion string
+		want           string
+	}{
+		{name: "newer than checker", moduleVersion: "1.27.0", checkerVersion: "go1.25.0", want: ""},
+		{name: "newer patch than checker", moduleVersion: "1.25.1", checkerVersion: "go1.25.0", want: ""},
+		{name: "equal to checker", moduleVersion: "1.25.0", checkerVersion: "go1.25.0", want: "go1.25.0"},
+		{name: "older than checker", moduleVersion: "1.21.0", checkerVersion: "go1.25.0", want: "go1.21.0"},
+		{name: "unknown checker", moduleVersion: "1.25.0", checkerVersion: "", want: "go1.25.0"},
+		{name: "invalid module version", moduleVersion: "not-a-version", checkerVersion: "go1.25.0", want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			meta := &packageMeta{Module: &goListModule{GoVersion: test.moduleVersion}}
+			if got := typeGoVersionForChecker(meta, test.checkerVersion); got != test.want {
+				t.Fatalf("typeGoVersionForChecker() = %q, want %q", got, test.want)
 			}
 		})
 	}
@@ -135,6 +161,77 @@ func TestLoadPackagesCustomHonorsModuleGoVersion(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			runModuleGoVersionCase(t, source, test.goVersion, test.wantErrMsg)
 		})
+	}
+}
+
+// TestLoadCustomPackagesAllowsFutureModuleGoVersion simulates a mixed-toolchain
+// setup where the project declares a Go version newer than the embedded checker.
+func TestLoadCustomPackagesAllowsFutureModuleGoVersion(t *testing.T) {
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "future.go")
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/future\n\ngo 1.25.0\n")
+	writeTestFile(t, sourcePath, "package future\n\nfunc Provide() int { return 42 }\n")
+	meta := map[string]*packageMeta{
+		"example.com/future": {
+			ImportPath: "example.com/future",
+			Name:       "future",
+			Dir:        root,
+			GoFiles:    []string{sourcePath},
+			Module: &goListModule{
+				Path:      "example.com/future",
+				Main:      true,
+				Dir:       root,
+				GoMod:     filepath.Join(root, "go.mod"),
+				GoVersion: "1.99.0",
+			},
+		},
+	}
+	env := append(os.Environ(),
+		"GOOS=linux",
+		"GOARCH=amd64",
+		"GOWORK=off",
+		"WIRE_CACHE_DIR="+tempCacheDirForTest(t, "wire-future-cache-"),
+		"WIRE_LOADER_ARTIFACTS=0",
+	)
+	roots, err := loadCustomPackagesFromMeta(
+		context.Background(),
+		root,
+		env,
+		token.NewFileSet(),
+		meta,
+		map[string]struct{}{"example.com/future": {}},
+		[]string{"example.com/future"},
+		nil,
+		0,
+		"test",
+	)
+	if err != nil {
+		t.Fatalf("loadCustomPackagesFromMeta: %v", err)
+	}
+	if len(roots) != 1 {
+		t.Fatalf("loaded %d roots, want 1", len(roots))
+	}
+	if errText := packageErrorsText(roots[0]); errText != "" {
+		t.Fatalf("future module errors = %q, want none", errText)
+	}
+}
+
+func TestEffectiveTargetFromGOENV(t *testing.T) {
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	writeTestFile(t, goenv, "GOARCH=386\n")
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GOARCH", "GOOS", "GOENV":
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, "GOOS=linux", "GOENV="+goenv)
+	target := EffectiveTarget(context.Background(), t.TempDir(), env)
+	if target.GOOS != "linux" || target.GOARCH != "386" {
+		t.Fatalf("EffectiveTarget() = %+v, want GOOS=linux GOARCH=386", target)
 	}
 }
 
