@@ -56,15 +56,15 @@ type sourceGraph struct {
 }
 
 type sourcePackage struct {
-	meta                   *packageMeta
-	local, direct          bool
-	once                   sync.Once
-	done                   chan struct{}
-	pkg                    *packages.Package
-	reusable               bool
-	err                    error
-	declarations           []byte
-	read, parse, typecheck time.Duration
+	meta                           *packageMeta
+	local, direct                  bool
+	once                           sync.Once
+	done                           chan struct{}
+	pkg                            *packages.Package
+	reusable                       bool
+	err                            error
+	declarations                   []byte
+	read, parse, typecheck, encode time.Duration
 }
 
 // checkSourceGraph starts with ordinary Go source. If selection or type checking
@@ -73,7 +73,7 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 	if l.parseFile != nil {
 		return unsupportedError{reason: "custom source parser"}
 	}
-	start := time.Now()
+	defer logTiming(l.ctx, "loader.declarations.source.wall", time.Now())
 	g := sourceGraph{loader: l, nodes: make(map[string]*sourcePackage, len(l.meta)), slots: make(chan struct{}, min(runtime.GOMAXPROCS(0), 12))}
 	l.source = make(map[string]bool)
 	for path, m := range l.meta {
@@ -108,7 +108,9 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 			return n.err
 		}
 	}
+	var encode time.Duration
 	for path, n := range g.nodes {
+		encode += n.encode
 		if n.pkg != nil {
 			l.stats.recordSource(n)
 		}
@@ -124,7 +126,8 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 		}
 	}
 	logInt(l.ctx, "loader.declarations.external", len(l.meta)-len(l.source))
-	logTiming(l.ctx, "loader.declarations.source.wall", start)
+	logInt(l.ctx, "loader.declarations.external.checked", l.stats.externalPackages)
+	logDuration(l.ctx, "loader.declarations.encode.cumulative", encode)
 	return nil
 }
 
@@ -351,10 +354,12 @@ func (g *sourceGraph) checkExternal(n *sourcePackage, files []*ast.File) error {
 	}
 	if l.reusable != nil {
 		var data bytes.Buffer
+		start := time.Now()
 		if err := gcexportdata.Write(&data, l.fset, pkg); err != nil {
 			return err
 		}
 		n.declarations = data.Bytes()
+		n.encode = time.Since(start)
 	}
 	return nil
 }

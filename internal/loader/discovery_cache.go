@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -100,8 +101,20 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 	if indirectFlags(build["GOFLAGS"]) {
 		return ""
 	}
+	// A package manager can replace Go or retarget a symlink without
+	// changing PATH. Its release tags determine which files are active.
+	tool, err := exec.LookPath("go")
+	if err != nil {
+		return ""
+	}
+	tool = canonicalLoaderPath(tool)
+	info, err := os.Stat(tool)
+	if err != nil {
+		return ""
+	}
 	data, err := json.Marshal([]any{
 		"wire-request-v5", generator, options, cachepolicy.ModeLabel(),
+		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
 	})

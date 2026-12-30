@@ -300,3 +300,44 @@ func TestOutputPathCollision(t *testing.T) {
 		}
 	}
 }
+
+// TestRequestCacheGoTool replaces Go at a stable PATH entry. The command's
+// release tags can select different files even with identical source inputs.
+func TestRequestCacheGoTool(t *testing.T) {
+	dir := t.TempDir()
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	tool := filepath.Join(dir, name)
+	t.Setenv("PATH", dir)
+	key := func() string {
+		return requestCachePath(goListRequest{WD: dir, Env: []string{"WIRE_CACHE_DIR=" + dir}}, "v1.5.0", nil)
+	}
+	if key() != "" {
+		t.Fatal("cached a request without a Go command")
+	}
+	if err := os.WriteFile(tool, []byte("first"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	first := key()
+	if first == "" || key() != first {
+		t.Fatal("unchanged toolchain did not retain its key")
+	}
+	if err := os.WriteFile(tool, []byte("second"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	second := key()
+	if second == "" || second == first {
+		t.Fatal("in-place Go upgrade retained the old selection")
+	}
+	if err := os.Rename(tool, tool+".other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool+".other", tool); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if switched := key(); switched == "" || switched == second {
+		t.Fatal("changing the toolchain symlink retained the old selection")
+	}
+}
