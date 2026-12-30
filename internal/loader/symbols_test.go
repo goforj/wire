@@ -36,13 +36,13 @@ func TestDeclarationSources(t *testing.T) {
 		"unsafe":                 {},
 	}
 	want := map[string]bool{"app": true, "sets": true, "definitions": true}
-	got, err := sourcePackages(meta, root)
+	got, err := sourcePackages(meta, root, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("live source: %v, %v", got, err)
 	}
 	meta["mutable"].sourceChanged = true
 	want["lib"], want["mutable"] = true, true
-	got, err = sourcePackages(meta, root)
+	got, err = sourcePackages(meta, root, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("cached source: %v, %v", got, err)
 	}
@@ -60,7 +60,7 @@ func TestDeclarationFallback(t *testing.T) {
 		"remapped":               {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, ImportMap: map[string]string{"foo": "vendor/foo"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root); err == nil {
+			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root, nil); err == nil {
 				t.Fatal("expected full loader")
 			}
 		})

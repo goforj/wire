@@ -157,7 +157,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
-		if err := l.useCompilerDeclarations(); err != nil {
+		if err := l.useCompilerDeclarations(req.SourcePackages); err != nil {
 			return nil, err
 		}
 	} else {

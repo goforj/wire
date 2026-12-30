@@ -271,27 +271,63 @@ func Check(ctx context.Context, wd string, env []string, tags string, patterns [
 // compiler exports preserve lines but can lose the original column numbers.
 func loadInfo(ctx context.Context, wd string, env []string, tags string, patterns []string, positions bool) (*Info, []error) {
 	loadStart := time.Now()
-	var discovery *loader.DiscoverySnapshot
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: tags, Patterns: patterns}
 	if loader.ModeFromEnv(env) == loader.ModeAuto {
-		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
-			WD: wd, Env: env, Tags: tags, Patterns: patterns,
-		})
-		if err == nil {
-			info, errs := analyzePackages(ctx, roots.Packages)
-			if len(errs) == 0 && (!positions || len(info.Sets) == 0) {
-				debugf(ctx, "load.packages.backend=declarations")
-				logTiming(ctx, "load.packages", loadStart)
-				return info, nil
+		info, ok := declarationInfo(ctx, &req)
+		if ok && positions {
+			if req.SourcePackages = info.providerSources(); len(req.SourcePackages) > 0 {
+				info, ok = declarationInfo(ctx, &req)
 			}
-			discovery = roots.Discovery
+		}
+		if ok {
+			debugf(ctx, "load.packages.backend=declarations")
+			logTiming(ctx, "load.packages", loadStart)
+			return info, nil
 		}
 	}
-	pkgs, errs := load(ctx, wd, env, tags, patterns, discovery)
+	pkgs, errs := load(ctx, wd, env, tags, patterns, req.Discovery)
 	logTiming(ctx, "load.packages", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
 	}
 	return analyzePackages(ctx, pkgs)
+}
+
+// declarationInfo shares Go's selection with any subsequent load for precise
+// source positions or full diagnostics.
+func declarationInfo(ctx context.Context, req *loader.PackageLoadRequest) (*Info, bool) {
+	roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), *req)
+	if err != nil {
+		return nil, false
+	}
+	req.Discovery = roots.Discovery
+	info, errs := analyzePackages(ctx, roots.Packages)
+	return info, len(errs) == 0
+}
+
+// providerSources selects only packages whose displayed declarations are
+// missing column information in the compiler's export data.
+func (info *Info) providerSources() map[string]bool {
+	paths := make(map[string]bool)
+	for _, set := range info.Sets {
+		for _, typ := range set.Outputs() {
+			value := set.For(typ)
+			var pkg *types.Package
+			var pos token.Pos
+			switch {
+			case value.IsProvider():
+				provider := value.Provider()
+				pkg, pos = provider.Pkg, provider.Pos
+			case value.IsField():
+				field := value.Field()
+				pkg, pos = field.Pkg, field.Pos
+			}
+			if pkg != nil && info.Fset.Position(pos).Column <= 1 {
+				paths[pkg.Path()] = true
+			}
+		}
+	}
+	return paths
 }
 
 // analyzePackages gives check and show the same provider and injector analysis

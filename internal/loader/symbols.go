@@ -36,8 +36,8 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*Packa
 
 // useCompilerDeclarations keeps one importer for all ordinary dependencies
 // so aliases and method sets refer to the same type identities.
-func (l *customTypedGraphLoader) useCompilerDeclarations() error {
-	source, err := sourcePackages(l.meta, l.workspace)
+func (l *customTypedGraphLoader) useCompilerDeclarations(required map[string]bool) error {
+	source, err := sourcePackages(l.meta, l.workspace, required)
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func nativeDeclarationSizes(env []string) bool {
 // sourcePackages keeps every path between an injector and a Wire marker.
 // Otherwise an imported package could re-export a provider set without its
 // defining expression, or expose a second type identity for a source package.
-func sourcePackages(meta map[string]*packageMeta, workspace string) (map[string]bool, error) {
+func sourcePackages(meta map[string]*packageMeta, workspace string, required map[string]bool) (map[string]bool, error) {
 	parents := make(map[string][]string)
 	source := make(map[string]bool)
 	var queue []string
@@ -89,7 +89,7 @@ func sourcePackages(meta map[string]*packageMeta, workspace string) (map[string]
 		}
 		// An export is stale after any local edit since the last Go listing.
 		// Parents of edited packages must share the new source type identities.
-		if packageImportsWire(m) || m.sourceChanged {
+		if packageImportsWire(m) || m.sourceChanged || required[path] {
 			source[path] = true
 			queue = append(queue, path)
 		}

@@ -54,6 +54,8 @@ type DiscoverySnapshot struct {
 type PackageLoadRequest struct {
 	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
 	FreshDiscovery bool
+	// SourcePackages identifies providers whose exact positions are needed for display.
+	SourcePackages map[string]bool
 	WD             string
 	Env            []string
 	Tags           string

@@ -198,7 +198,13 @@ func gather(info *wire.Info, key wire.ProviderSetID) (_ []outGroup, imports map[
 			if inputVisited.At(curr) != nil {
 				continue
 			}
-			switch pv := set.For(curr); {
+			pv := set.For(curr)
+			// An input may spell the same type through an alias. Keep the
+			// provider's spelling without replacing a separately bound interface.
+			if !pv.IsNil() && types.Identical(curr, pv.Type()) {
+				curr = pv.Type()
+			}
+			switch {
 			case pv.IsNil():
 				// This is an input.
 				inputVisited.Set(curr, -1)
