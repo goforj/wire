@@ -18,83 +18,38 @@ import (
 	"context"
 	"fmt"
 	"go/importer"
-	"go/token"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
-	"time"
-
-	"golang.org/x/tools/go/packages"
 )
 
 // LoadInjectorDeclarations keeps source for Wire expressions and uses compiler
 // declarations for ordinary dependencies. Go selects and validates the files,
 // including bodies, before any syntax can be omitted.
-func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*RootLoadResult, error) {
-	start := time.Now()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadResult, error) {
 	if !nativeDeclarationSizes(r.Env) {
 		return nil, unsupportedError{reason: "target sizes require the existing loader"}
 	}
-	var meta map[string]*packageMeta
-	if r.Discovery != nil {
-		meta = r.Discovery.meta
-	}
-	if len(meta) == 0 {
-		var err error
-		meta, err = runGoList(ctx, goListRequest{
-			WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns,
-			NeedDeps: true, SkipCompiled: true, Fresh: r.FreshDiscovery,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	source, err := sourcePackages(meta, detectModuleRoot(r.WD))
+	return loadPackagesCustom(ctx, r, true)
+}
+
+// useCompilerDeclarations keeps one importer for all ordinary dependencies
+// so aliases and method sets refer to the same type identities.
+func (l *customTypedGraphLoader) useCompilerDeclarations() error {
+	source, err := sourcePackages(l.meta, l.workspace)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	roots := nonDepRootImportPaths(meta)
-	if len(roots) == 0 {
-		return nil, unsupportedError{reason: "no declaration roots"}
-	}
-	targets := make(map[string]struct{}, len(roots))
-	for _, path := range roots {
-		targets[path] = struct{}{}
-	}
-	if r.Fset == nil {
-		r.Fset = token.NewFileSet()
-	}
-	l := newCustomTypedGraphLoader(ctx, r.WD, r.Env, r.Fset, meta, targets, r.ParseFile, time.Since(start))
 	l.source = source
-	l.importer = importer.ForCompiler(r.Fset, "gc", func(path string) (io.ReadCloser, error) {
-		m := meta[path]
+	l.importer = importer.ForCompiler(l.fset, "gc", func(path string) (io.ReadCloser, error) {
+		m := l.meta[path]
 		if m == nil || m.Export == "" || source[path] {
 			return nil, fmt.Errorf("missing compiler declarations for %s", path)
 		}
 		return os.Open(m.Export)
 	})
-	// Only packages importing Wire can declare injectors. Other matched packages
-	// have already been checked by Go and still need an empty output entry.
-	loadStart := time.Now()
-	var pkgs []*packages.Package
-	for _, path := range roots {
-		if !source[path] {
-			pkgs = append(pkgs, packageStub(r.Fset, meta[path]))
-			continue
-		}
-		pkg, err := l.loadPackage(path)
-		if err != nil {
-			return nil, err
-		}
-		pkgs = append(pkgs, pkg)
-	}
-	l.stats.rootLoad = time.Since(loadStart)
-	logTypedLoadStats(ctx, "declarations", l.stats)
-	return &RootLoadResult{Packages: pkgs, Backend: ModeCustom, Discovery: discoverySnapshotForMeta(meta, true)}, nil
+	return nil
 }
 
 // nativeDeclarationSizes avoids mixing target-specific compiler constants with

@@ -15,75 +15,42 @@
 package loader
 
 import (
-	"context"
 	"go/ast"
 	"go/token"
 
 	"golang.org/x/tools/go/packages"
 )
 
+// Mode selects how Wire loads packages for analysis.
 type Mode string
 
 const (
-	ModeAuto     Mode = "auto"
-	ModeCustom   Mode = "custom"
+	// ModeAuto lets Wire choose a loader for the requested packages.
+	ModeAuto Mode = "auto"
+	// ModeCustom requests the source loader with native fallback.
+	ModeCustom Mode = "custom"
+	// ModeFallback requests the Go package driver directly.
 	ModeFallback Mode = "fallback"
 )
 
+// FallbackReason distinguishes an explicit mode from an unsupported package graph.
 type FallbackReason string
 
 const (
-	FallbackReasonNone                 FallbackReason = ""
-	FallbackReasonForcedFallback       FallbackReason = "forced_fallback"
-	FallbackReasonCustomNotImplemented FallbackReason = "custom_not_implemented"
-	FallbackReasonCustomUnsupported    FallbackReason = "custom_unsupported"
+	// FallbackReasonNone indicates that the selected backend handled the request.
+	FallbackReasonNone FallbackReason = ""
+	// FallbackReasonForcedFallback identifies an explicit fallback request.
+	FallbackReasonForcedFallback FallbackReason = "forced_fallback"
+	// FallbackReasonCustomUnsupported identifies a graph that requires the Go package driver.
+	FallbackReasonCustomUnsupported FallbackReason = "custom_unsupported"
 )
 
-type LocalPackageFingerprint struct {
-	PkgPath     string
-	ContentHash string
-	ShapeHash   string
-	Files       []string
-}
-
+// DiscoverySnapshot keeps Go's package selection consistent across loading paths.
 type DiscoverySnapshot struct {
 	meta map[string]*packageMeta
 }
 
-type TouchedValidationRequest struct {
-	WD      string
-	Env     []string
-	Tags    string
-	Touched []string
-	Local   []LocalPackageFingerprint
-	Mode    Mode
-}
-
-type TouchedValidationResult struct {
-	Packages       []*packages.Package
-	Backend        Mode
-	FallbackReason FallbackReason
-	FallbackDetail string
-}
-
-type RootLoadRequest struct {
-	WD       string
-	Env      []string
-	Tags     string
-	Patterns []string
-	NeedDeps bool
-	Mode     Mode
-	Fset     *token.FileSet
-}
-
-type RootLoadResult struct {
-	Packages       []*packages.Package
-	Backend        Mode
-	FallbackReason FallbackReason
-	FallbackDetail string
-	Discovery      *DiscoverySnapshot
-}
-
+// PackageLoadRequest describes one set of targets and their build environment.
 type PackageLoadRequest struct {
 	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
 	FreshDiscovery bool
@@ -98,41 +65,14 @@ type PackageLoadRequest struct {
 	Discovery      *DiscoverySnapshot
 }
 
+// PackageLoadResult retains the declaration snapshot for diagnostic fallback.
 type PackageLoadResult struct {
+	Discovery      *DiscoverySnapshot
 	Packages       []*packages.Package
 	Backend        Mode
 	FallbackReason FallbackReason
 	FallbackDetail string
 }
 
+// ParseFileFunc lets callers record parse timings without changing file selection.
 type ParseFileFunc func(*token.FileSet, string, []byte) (*ast.File, error)
-
-type LazyLoadRequest struct {
-	WD         string
-	Env        []string
-	Tags       string
-	Package    string
-	Mode       packages.LoadMode
-	LoaderMode Mode
-	Fset       *token.FileSet
-	ParseFile  ParseFileFunc
-	Discovery  *DiscoverySnapshot
-}
-
-type LazyLoadResult struct {
-	Packages       []*packages.Package
-	Backend        Mode
-	FallbackReason FallbackReason
-	FallbackDetail string
-}
-
-type Loader interface {
-	LoadPackages(context.Context, PackageLoadRequest) (*PackageLoadResult, error)
-	LoadRootGraph(context.Context, RootLoadRequest) (*RootLoadResult, error)
-	LoadTypedPackageGraph(context.Context, LazyLoadRequest) (*LazyLoadResult, error)
-	ValidateTouchedPackages(context.Context, TouchedValidationRequest) (*TouchedValidationResult, error)
-}
-
-func New() Loader {
-	return defaultLoader{}
-}

@@ -272,7 +272,7 @@ func Check(ctx context.Context, wd string, env []string, tags string, patterns [
 func loadInfo(ctx context.Context, wd string, env []string, tags string, patterns []string, positions bool) (*Info, []error) {
 	loadStart := time.Now()
 	var discovery *loader.DiscoverySnapshot
-	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
+	if loader.ModeFromEnv(env) == loader.ModeAuto {
 		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
 			WD: wd, Env: env, Tags: tags, Patterns: patterns,
 		})
@@ -401,10 +401,10 @@ func analyzePackages(ctx context.Context, pkgs []*packages.Package) (*Info, []er
 // takes precedence.
 func load(ctx context.Context, wd string, env []string, tags string, patterns []string, discovery *loader.DiscoverySnapshot) ([]*packages.Package, []error) {
 	fset := token.NewFileSet()
-	loaderMode := effectiveLoaderMode(ctx, wd, env)
+	loaderMode := loader.ModeFromEnv(env)
 	parseStats := &parseFileStats{}
 	loadStart := time.Now()
-	result, err := loader.New().LoadPackages(withLoaderTiming(ctx), loader.PackageLoadRequest{
+	result, err := loader.LoadPackages(withLoaderTiming(ctx), loader.PackageLoadRequest{
 		WD:         wd,
 		Env:        env,
 		Tags:       tags,

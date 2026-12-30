@@ -36,7 +36,6 @@ type goListRequest struct {
 	Env          []string
 	Tags         string
 	Patterns     []string
-	NeedDeps     bool
 	SkipCompiled bool
 }
 
@@ -54,12 +53,9 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 
 // listPackages leaves source selection and compiler validation to Go.
 func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
-	args := []string{"list", "-json=" + goListFields, "-e", "-export"}
+	args := []string{"list", "-json=" + goListFields, "-e", "-export", "-deps"}
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
-	}
-	if req.NeedDeps {
-		args = append(args, "-deps")
 	}
 	if req.Tags != "" {
 		args = append(args, "-tags=wireinject "+req.Tags)

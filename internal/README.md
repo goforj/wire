@@ -1,213 +1,48 @@
-# Internal Package Guide
+# How Wire generates injectors
 
-This directory holds the implementation behind the `wire` CLI and library.
-If you are new to the codebase, the two packages that matter most are:
+Start with [Generate](./wire/wire.go) to trace a `wire gen` or `wire diff` request. Both commands produce a `GenerateResult` for each matched package. Only `gen` writes the files, and it leaves files with identical bytes untouched.
 
-- `internal/wire`: parses injector/provider-set source and generates `wire_gen.go`
-- `internal/loader`: loads package graphs, supports the custom loader, and manages loader-side caches
+## How Wire selects source
 
-Everything else is either small support code or repo maintenance helpers.
+On the first run, [discovery.go](./loader/discovery.go) asks Go to select files with the `wireinject` build tag and the tags you supplied. `go list -deps -export` also gives Wire the location of each package's compiler export data. Go can use its own build cache for this step.
 
-## High-Level Flow
+[LoadInjectorDeclarations](./loader/symbols.go) keeps the abstract syntax trees for packages that import Wire and for their importers. For example, if a package re-exports another package's provider set, Wire needs the original `wire.NewSet` expression. The type of that variable alone cannot identify the providers.
 
-For `wire gen`, the rough flow is:
+[The type checker](./loader/custom.go) uses one Go importer for ordinary dependencies. That keeps type identities consistent when several providers refer to the same named type. A package matched by `./...` can have no injectors. Wire keeps its place in the results with empty output.
 
-1. `cmd/wire` parses flags and calls `wire.Generate(...)`
-2. `internal/wire` tries the output cache fast path
-3. `internal/loader` loads the root graph and typed package graph
-4. `internal/wire/parse.go` walks source/type information and builds Wire's internal model
-5. `internal/wire/wire.go` generates formatted Go output
-6. `cmd/wire` writes `wire_gen.go`
+[parse.go](./wire/parse.go) builds a `ProviderSet` from providers, interface bindings, values, fields, and injector arguments. [analyze.go](./wire/analyze.go) resolves dependencies. [wire.go](./wire/wire.go) renders the calls and cleanup functions, copies the injector file's other declarations, and formats the output.
 
-If you are debugging behavior, start in:
+## What happens after an edit
 
-- [`wire/wire.go`](./wire/wire.go)
-- [`wire/parse.go`](./wire/parse.go)
-- [`loader/loader.go`](./loader/loader.go)
-- [`loader/custom.go`](./loader/custom.go)
+[output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, and package metadata in one file. A successful edit replaces that file. A failed generation can retain package selection, but Wire never replays partial output or saved diagnostics.
 
-## Package Overview
+[inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result.
 
-### `internal/wire`
+| Change | Next generation |
+|---|---|
+| No inputs changed | Return all results without decoding the package graph or starting Go. |
+| Only a dependency function body changed | Reuse the output if the dependency's declarations stayed the same. |
+| A target file or another package's declaration changed | Check the edited packages and their importers against the same package selection. |
+| A file joined or left a package, an import or build constraint changed, or a module changed | Ask Go to select packages again. |
 
-This is the core implementation of Wire's analysis and code generation.
+Wire remembers every package edited since the last Go listing. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo packages bypass this cache because a C header can change a Go type.
 
-Important responsibilities:
+## Diagnostics and loader modes
 
-- loading packages through the loader abstraction
-- parsing `wire.NewSet`, `wire.Bind`, `wire.Struct`, `wire.FieldsOf`, and injector functions
-- building the internal provider graph model
-- validating dependency graphs
-- rendering generated Go source
-- managing the output cache
+`wire check` can use compiler declarations for a successful check. For provider errors, Wire runs the full analysis with the same package selection. `wire show` also uses source for named sets because compiler data can lose the original column numbers. [fallback.go](./loader/fallback.go) delegates unsupported graphs to `go/packages`.
 
-Important files:
+[mode.go](./loader/mode.go) reads `WIRE_LOADER_MODE`. The default is `auto`. Set it to `custom` to exercise the source loader or `fallback` to force `go/packages`. The source loader can still use [typed package artifacts](./loader/artifact_cache.go). [cachepaths.go](./cachepaths/cachepaths.go) resolves the directories used by the loader and `wire cache`.
 
-- [`wire/wire.go`](./wire/wire.go)
-  Main generation entry point. Defines `Generate`, `GenerateResult`, and the final generation loop.
-- [`wire/parse.go`](./wire/parse.go)
-  The biggest conceptual file in the repo. Defines the internal model (`ProviderSet`, `Provider`, `Value`, `Field`, etc.) and parses source/type information into that model.
-- [`wire/analyze.go`](./wire/analyze.go)
-  Performs graph validation and dependency analysis once provider sets are parsed.
-- [`wire/output_cache.go`](./wire/output_cache.go)
-  Output cache read/write and key construction.
-- [`wire/load_debug.go`](./wire/load_debug.go)
-  Debug/timing summaries for loaded package graphs.
-- [`wire/timing.go`](./wire/timing.go)
-  Timing/debug plumbing for the `wire` package.
-- [`wire/loader_timing_bridge.go`](./wire/loader_timing_bridge.go)
-  Connects loader timing output into wire timing output.
-- [`wire/errors.go`](./wire/errors.go)
-  Error collection and formatting helpers.
-- [`wire/copyast.go`](./wire/copyast.go)
-  AST copying helpers used during generation.
-- [`wire/loader_validation.go`](./wire/loader_validation.go)
-  Loader-mode-related validation helpers.
+To compare generation with and without saved output, run these commands in a project with an up-to-date injector package. Substitute your package path for `./wire`.
 
-Useful mental model:
+```sh
+wire diff -timings ./wire
+wire diff -timings ./wire
+WIRE_OUTPUT_CACHE=0 wire diff -timings ./wire
+```
 
-- `parse.go` turns package syntax/types into a Wire-specific graph model
-- `analyze.go` validates that graph
-- `wire.go` emits Go code from that graph
+When the second run reuses output, the trace includes `generate.output_cache=hit`. A successful declaration load reports `generate.loader=declarations`. The last command bypasses Wire's generation cache and leaves Go's build cache enabled.
 
-### `internal/loader`
+## Repository checks
 
-This package abstracts package loading and is the main performance-sensitive layer.
-
-Important responsibilities:
-
-- choosing between the custom loader and `go/packages` fallback
-- root graph loading vs typed package loading
-- discovery via `go list`
-- discovery cache
-- loader artifact cache
-- touched-package validation
-- loader timings and fallback reasons
-
-Important files:
-
-- [`loader/loader.go`](./loader/loader.go)
-  Public loader API and shared request/result structs. This is the best entry point for understanding loader responsibilities.
-- [`loader/custom.go`](./loader/custom.go)
-  The custom loader implementation. This is the most performance-critical file in the repo.
-- [`loader/fallback.go`](./loader/fallback.go)
-  `go/packages` fallback implementation and fallback reason handling.
-- [`loader/discovery.go`](./loader/discovery.go)
-  Runs `go list`, decodes package metadata, and populates the discovery cache.
-- [`loader/discovery_cache.go`](./loader/discovery_cache.go)
-  Discovery cache storage and invalidation.
-- [`loader/artifact_cache.go`](./loader/artifact_cache.go)
-  Loader artifact cache keying and read/write helpers.
-- [`loader/mode.go`](./loader/mode.go)
-  Loader mode selection helpers.
-- [`loader/timing.go`](./loader/timing.go)
-  Timing/debug plumbing for the loader package.
-
-Useful mental model:
-
-- `discovery.go` answers "what packages/files/imports exist?"
-- `custom.go` answers "how do we build the package graph and type info efficiently?"
-- `artifact_cache.go` is the typed-package reuse layer
-- `fallback.go` is the correctness backstop
-
-### `internal/cachepaths`
-
-Small shared helper package for Wire-managed cache directories.
-
-Responsibilities:
-
-- resolve the shared cache root
-- resolve specific cache directories
-- support shared and specific env var overrides
-
-Important file:
-
-- [`cachepaths/cachepaths.go`](./cachepaths/cachepaths.go)
-
-This package exists to keep cache path policy centralized instead of duplicated across loader, output cache, and the `wire cache` command.
-
-## Internal Data Structures
-
-These are the main structs worth learning first.
-
-### In `internal/wire`
-
-- `ProviderSet`
-  The central Wire model. Represents a set built from `wire.NewSet(...)` or `wire.Build(...)`.
-- `Provider`
-  A constructor source, either a function or a named struct provider.
-- `IfaceBinding`
-  A `wire.Bind(...)` relationship.
-- `Value`
-  A `wire.Value(...)` source.
-- `Field`
-  A `wire.FieldsOf(...)` source.
-- `InjectorArgs` / `InjectorArg`
-  Injector function argument modeling.
-
-If you understand `ProviderSet`, most of `parse.go` becomes easier to follow.
-
-### In `internal/loader`
-
-- `RootLoadRequest` / `RootLoadResult`
-  Used for lightweight root graph loading, primarily for cache lookup and root discovery.
-- `PackageLoadRequest` / `PackageLoadResult`
-  Used for full typed package loading.
-- `LazyLoadRequest` / `LazyLoadResult`
-  Used for package-targeted typed loading.
-- `TouchedValidationRequest` / `TouchedValidationResult`
-  Used to validate whether a touched local package can stay on the custom path.
-- `DiscoverySnapshot`
-  Captures `go list` metadata so later phases can reuse discovery without rerunning it.
-- `packageMeta`
-  Internal metadata from `go list`. This is the custom loader's raw package description.
-- `customTypedGraphLoader`
-  Main stateful custom loader for building typed package graphs.
-
-## Empty or Transitional Directories
-
-- `internal/cachestore`
-- `internal/semanticcache`
-
-These directories currently exist but do not contain active implementation files.
-Treat them as inactive unless they are populated later.
-
-## Repo Maintenance Files
-
-There are also a few internal scripts/data files that support repo maintenance:
-
-- [`alldeps`](./alldeps)
-  Dependency allowlist/check input.
-- [`runtests.sh`](./runtests.sh)
-  Repo test runner used in CI/dev workflows.
-- [`listdeps.sh`](./listdeps.sh)
-  Dependency listing helper.
-- [`check_api_change.sh`](./check_api_change.sh)
-  API change check helper.
-
-## Suggested Reading Order
-
-If you are trying to understand the codebase quickly:
-
-1. [`wire/wire.go`](./wire/wire.go)
-2. [`loader/loader.go`](./loader/loader.go)
-3. [`loader/custom.go`](./loader/custom.go)
-4. [`wire/parse.go`](./wire/parse.go)
-5. [`wire/analyze.go`](./wire/analyze.go)
-6. [`wire/output_cache.go`](./wire/output_cache.go)
-7. [`loader/discovery.go`](./loader/discovery.go)
-8. [`loader/artifact_cache.go`](./loader/artifact_cache.go)
-
-## Practical Notes For New Readers
-
-- If a behavior issue involves parsing provider sets, start in `internal/wire/parse.go`.
-- If a behavior issue involves performance, cache hits, or package loading, start in `internal/loader/custom.go`.
-- If a behavior issue involves "why did we skip generation?" or "why did generation return instantly?", check `internal/wire/output_cache.go`.
-- If a behavior issue only appears in one environment or workspace, inspect cache path resolution in `internal/cachepaths/cachepaths.go` and discovery behavior in `internal/loader/discovery.go`.
-
-This repo has two real centers of complexity:
-
-- the Wire semantic model in `internal/wire`
-- the package loading/caching machinery in `internal/loader`
-
-Most other internal code exists to support those two areas.
+Run [runtests.sh](./runtests.sh) from the repository root to exercise the CI checks for your platform. [listdeps.sh](./listdeps.sh) lists dependencies for [alldeps](./alldeps). [check_api_change.sh](./check_api_change.sh) checks the public API.

@@ -1,7 +1,6 @@
 package loader
 
 import (
-	"context"
 	"go/token"
 	"os"
 	"os/exec"
@@ -27,14 +26,16 @@ func TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors(t *testing.T) {
 	bridge := filepath.Join(root, "native", "bridge.go")
 	writeTestFile(t, bridge, "package native\n\n/* static int value(void) { return 7; } */\nimport \"C\"\n\nfunc New() *Value { return &Value{Number: int(C.value())} }\n")
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nimport \"example.com/native/native\"\n\nfunc Init() *native.Value { return native.New() }\n")
-	discovery, err := New().LoadRootGraph(context.Background(), RootLoadRequest{WD: root, Env: os.Environ(), Patterns: []string{"./app"}, NeedDeps: true})
+	req := PackageLoadRequest{WD: root, Env: os.Environ(), Patterns: []string{"./app"}, Mode: packages.LoadAllSyntax, Fset: token.NewFileSet()}
+	cache, err := DiscoverGeneration[struct{}](t.Context(), req, "test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if discovery.Discovery == nil || len(discovery.Discovery.meta["example.com/native/native"].CgoFiles) != 1 {
+	req.Discovery = cache.Discovery()
+	if req.Discovery == nil || len(req.Discovery.meta["example.com/native/native"].CgoFiles) != 1 {
 		t.Fatal("discovery lost cgo metadata")
 	}
-	result, err := New().LoadPackages(context.Background(), PackageLoadRequest{WD: root, Env: os.Environ(), Patterns: []string{"./app"}, Discovery: discovery.Discovery, Mode: packages.LoadAllSyntax, Fset: token.NewFileSet()})
+	result, err := LoadPackages(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +51,7 @@ func TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors(t *testing.T) {
 		}
 	}
 	// Native declarations can depend on headers absent from the Go file set.
-	if _, ok := captureInputs(goListRequest{WD: root, Env: os.Environ()}, discovery.Discovery.meta); ok {
+	if _, ok := captureInputs(goListRequest{WD: root, Env: os.Environ()}, req.Discovery.meta); ok {
 		t.Fatal("native graph reused a Go-only input manifest")
 	}
 }

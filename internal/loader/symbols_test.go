@@ -15,7 +15,6 @@
 package loader
 
 import (
-	"go/token"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -112,7 +111,7 @@ func TestVersionedTargetBodies(t *testing.T) {
 			Module: &goListModule{Replace: &goListModule{Dir: dir, Version: "v1.0.0"}}},
 	}
 	for _, declarations := range []bool{false, true} {
-		l := newCustomTypedGraphLoader(t.Context(), wd, nil, token.NewFileSet(), meta, map[string]struct{}{target: {}}, nil, 0)
+		l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: wd}, meta)
 		if declarations {
 			l.source = map[string]bool{target: true}
 		}

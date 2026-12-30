@@ -29,7 +29,7 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env, patterns []
 	if err != nil {
 		return nil
 	}
-	req := loader.RootLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns}
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns}
 	cache, err := loader.DiscoverGeneration[GenerateResult](withLoaderTiming(ctx), req, identity, opts)
 	if err != nil {
 		debugf(ctx, "generate.output_cache=load_root_error")

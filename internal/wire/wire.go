@@ -118,7 +118,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		}
 		discovery = cache.Discovery()
 	}
-	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
+	if loader.ModeFromEnv(env) == loader.ModeAuto {
 		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
 			Discovery: discovery, FreshDiscovery: cache == nil,
 			WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),

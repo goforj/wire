@@ -29,14 +29,14 @@ type CachedRequest[T any] struct {
 
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
-	return discoverySnapshotForMeta(c.meta, true)
+	return &DiscoverySnapshot{meta: c.meta}
 }
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
-func DiscoverGeneration[T any](ctx context.Context, req RootLoadRequest, generator string, options any) (*CachedRequest[T], error) {
+func DiscoverGeneration[T any](ctx context.Context, req PackageLoadRequest, generator string, options any) (*CachedRequest[T], error) {
 	return discover[T](ctx, goListRequest{
 		WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
-		NeedDeps: true, SkipCompiled: true,
+		SkipCompiled: true,
 	}, generator, options)
 }
 
@@ -95,7 +95,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 	data, err := json.Marshal([]any{
 		"wire-request-v2", generator, options, cachepolicy.ModeLabel(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
-		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.NeedDeps, req.SkipCompiled,
+		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
 	})
 	if err != nil {
 		return ""
