@@ -69,7 +69,7 @@ func TestDiscoveryDirDetectsFileSetChange(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "b.go"), []byte("package example\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if matchesDiscoveryDir(before) {
+	if matchesDiscoveryDir(&before) {
 		t.Fatalf("directory metadata did not detect added file")
 	}
 }
@@ -226,7 +226,7 @@ func TestExpectedOutputIsOnlyAddition(t *testing.T) {
 	cache.ExpectOutput(expected, []byte(src))
 	check := func(want bool) {
 		t.Helper()
-		if got := matchesDiscoveryDir(cache.inputs.Dirs[0]); got != want {
+		if got := matchesDiscoveryDir(&cache.inputs.Dirs[0]); got != want {
 			t.Fatalf("matchesDiscoveryDir = %t, want %t", got, want)
 		}
 	}

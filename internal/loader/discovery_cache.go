@@ -188,7 +188,7 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 		d := &c.inputs.Dirs[i]
 		if d.Path == dir && !slices.Contains(d.Entries, name) {
 			digest := sha256.Sum256(content)
-			d.Output, d.Digest = name, hex.EncodeToString(digest[:])
+			d.Output, d.Expected = name, hex.EncodeToString(digest[:])
 			return
 		}
 	}

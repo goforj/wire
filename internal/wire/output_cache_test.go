@@ -316,7 +316,7 @@ func TestGenerationCreatesOutput(t *testing.T) {
 				opts.PrefixOutputFile = "custom_"
 			}
 			env := append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto", "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
-			generate := func(hit bool) GenerateResult {
+			generate := func(hit, wantList bool) GenerateResult {
 				t.Helper()
 				var listed, reused bool
 				ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
@@ -324,8 +324,8 @@ func TestGenerationCreatesOutput(t *testing.T) {
 					reused = reused || label == "generate.output_cache=hit"
 				})
 				results, errs := Generate(ctx, wd, env, []string{pattern}, opts)
-				if len(errs) != 0 || reused != hit || listed == hit {
-					t.Fatalf("expected hit=%t, got hit=%t listed=%t errors=%v", hit, reused, listed, errs)
+				if len(errs) != 0 || reused != hit || listed != wantList {
+					t.Fatalf("expected hit=%t listed=%t, got hit=%t listed=%t errors=%v", hit, wantList, reused, listed, errs)
 				}
 				for _, result := range results {
 					if len(result.Content) > 0 {
@@ -335,25 +335,40 @@ func TestGenerationCreatesOutput(t *testing.T) {
 				t.Fatal("missing injector")
 				return GenerateResult{}
 			}
-			first := generate(false)
-			generate(true) // diff leaves the output absent.
+			first := generate(false, true)
+			generate(true, false) // diff leaves the output absent.
 			if err := first.Commit(); err != nil {
 				t.Fatal(err)
 			}
-			if next := generate(true); !bytes.Equal(first.Content, next.Content) {
+			if next := generate(true, false); !bytes.Equal(first.Content, next.Content) {
 				t.Fatal("generation changed after writing its own output")
 			}
+			// Repeated diffs leave the first injector on disk across multiple edits.
+			var edited GenerateResult
+			for _, name := range []string{"InitializeOne", "InitializeTwo"} {
+				src := strings.Replace(importBenchWireFile(1, "github.com/goforj/wire"), "Initialize", name, 1)
+				writeAppShapeFile(t, filepath.Join(filepath.Dir(first.OutputPath), "wire.go"), src)
+				edited = generate(false, false)
+				if next := generate(true, false); !bytes.Equal(edited.Content, next.Content) || !bytes.Contains(next.Content, []byte(name)) {
+					t.Fatalf("diff returned stale output for %s", name)
+				}
+			}
+			if err := edited.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			generate(true, false)
+
 			extra := filepath.Join(filepath.Dir(first.OutputPath), "extra.go")
 			writeAppShapeFile(t, extra, "package app\nconst Added = 1\n")
-			generate(false)
-			generate(true)
+			generate(false, true)
+			generate(true, false)
 			if err := os.Remove(extra); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Remove(first.OutputPath); err != nil {
 				t.Fatal(err)
 			}
-			generate(false)
+			generate(false, true)
 			writeAppShapeFile(t, first.OutputPath, "package app\nvar Bad = doesNotExist\n")
 			_, errs := Generate(t.Context(), wd, env, []string{pattern}, opts)
 			if !strings.Contains(fmt.Sprint(errs), "doesNotExist") {

@@ -36,7 +36,8 @@ type discoveryDirMeta struct {
 	Recursive bool
 	Entries   []string
 	Output    string
-	Digest    string
+	Expected  string
+	Observed  string
 }
 
 type sourceRole uint8
@@ -283,7 +284,7 @@ func (in *discoveryInputs) checkSources(checkDirs bool) cacheState {
 		wg.Go(func() {
 			if checkDirs {
 				for i := w; i < len(in.Dirs); i += workers {
-					if !matchesDiscoveryDir(in.Dirs[i]) {
+					if !matchesDiscoveryDir(&in.Dirs[i]) {
 						return
 					}
 				}
@@ -386,7 +387,7 @@ func statDiscoveryDir(path string, recursive bool) (discoveryDirMeta, bool) {
 
 // matchesDiscoveryDir permits a newly written injector only when it is the
 // sole addition and its contents match the output excluded by !wireinject.
-func matchesDiscoveryDir(m discoveryDirMeta) bool {
+func matchesDiscoveryDir(m *discoveryDirMeta) bool {
 	current, ok := statDiscoveryDir(m.Path, m.Recursive)
 	if !ok {
 		return false
@@ -403,5 +404,11 @@ func matchesDiscoveryDir(m discoveryDirMeta) bool {
 		return false
 	}
 	digest, err := hashFileContent(filepath.Join(m.Path, m.Output))
-	return err == nil && digest == m.Digest
+	if err != nil || digest != m.Expected && digest != m.Observed {
+		return false
+	}
+	// A diff can change the expected injector without writing it. Remember
+	// the last verified bytes on disk until a later generation replaces them.
+	m.Observed = digest
+	return true
 }
