@@ -209,7 +209,7 @@ func Updated() int { return 2 }
 var Set = wire.NewSet(Original)
 `
 	edited := strings.Replace(providers, "NewSet(Original)", "NewSet(Updated)", 1)
-	for _, scenario := range []string{"save", "undo", "symlink", "outside", "replacement"} {
+	for _, scenario := range []string{"save", "undo", "deferred", "symlink", "outside", "replacement"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			app := filepath.Join(root, "app")
@@ -291,6 +291,28 @@ func Build() int { wire.Build(dep.Set); return 0 }
 			}
 			file := filepath.Join(dir, "dep.go")
 			writeAppShapeFile(t, file, providers)
+			if scenario == "deferred" {
+				// Editing only the injector defers the provider read until
+				// generation. A save at that point must prevent publication.
+				check("Original", false)
+				injector := filepath.Join(app, "wire.go")
+				src, err := os.ReadFile(injector)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeAppShapeFile(t, injector, string(src)+"\n")
+				onEvent = func(label string) {
+					if label == "generate.output_cache=miss" {
+						writeAppShapeFile(t, file, edited)
+					}
+				}
+				check("Updated", false)
+				onEvent = nil
+				writeAppShapeFile(t, file, providers)
+				check("Original", false)
+				check("Original", true)
+				return
+			}
 			saved, undone := false, false
 			onEvent = func(label string) {
 				switch label {

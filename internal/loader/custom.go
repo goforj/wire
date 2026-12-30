@@ -148,7 +148,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		// An outline omits imports used only in external function bodies.
 		// Diagnostics need those imports, even when generation did not.
 		if !declarations && req.Discovery.sourceOnly && hasExternalImports(meta, detectModuleRoot(req.WD)) {
-			req.Discovery.reselected = true
+			req.Discovery.stale.Store(true)
 			req.Discovery = nil
 			meta = nil
 		}

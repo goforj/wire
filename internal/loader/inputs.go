@@ -35,6 +35,7 @@ type discoveryInputs struct {
 	Links  map[string]string
 	Dirs   []discoveryDirMeta
 	Files  []sourceInput
+	goenv  []string
 }
 
 type discoveryDirMeta struct {
@@ -59,8 +60,8 @@ type sourceInput struct {
 	Role                          sourceRole
 	Changed                       bool
 	Content, Header, Declarations string
-	// Keep the bytes checked by this request in memory only. A second read
-	// could associate a later editor save with the earlier fingerprint.
+	// New and modified inputs can be parsed directly from the checked bytes.
+	// Unchanged hits need only the fingerprint, even for large generated files.
 	source     []byte
 	checkBuild bool
 }
@@ -220,6 +221,10 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 				if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
 					return false
 				}
+				switch key, _, _ := strings.Cut(line, "="); key {
+				case "GOOS", "GOARCH", "CGO_ENABLED":
+					in.goenv = append(in.goenv, strings.TrimRight(line, "\r\n"))
+				}
 			}
 		}
 	}
@@ -338,14 +343,27 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 	}
 	bc := build.Default
 	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(strings.ReplaceAll(req.Tags, ",", " "))...)
-	if target := envValue(req.Env, "GOOS"); target != "" {
+	env := req.Env
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	// Go gives nonempty command environment settings precedence over go env -w.
+	setting := func(key string) string {
+		if value := envValue(env, key); value != "" {
+			return value
+		}
+		return envValue(in.goenv, key)
+	}
+	if target := setting("GOOS"); target != "" {
 		bc.GOOS = target
 	}
-	if arch := envValue(req.Env, "GOARCH"); arch != "" {
+	if arch := setting("GOARCH"); arch != "" {
 		bc.GOARCH = arch
 	}
-	if cgo := envValue(req.Env, "CGO_ENABLED"); cgo != "" {
+	if cgo := setting("CGO_ENABLED"); cgo != "" {
 		bc.CgoEnabled = cgo == "1"
+	} else if bc.GOOS != runtime.GOOS || bc.GOARCH != runtime.GOARCH {
+		bc.CgoEnabled = false
 	}
 	for _, f := range in.Files {
 		if changed(f.Path) {
@@ -433,12 +451,13 @@ func (f *sourceInput) check() cacheState {
 	if err != nil {
 		return rediscover
 	}
-	if f.Role != ignored || f.checkBuild {
-		f.source = src
-	}
 	content := sha256.Sum256(src)
 	if f.Content == string(content[:]) {
+		f.source = nil
 		return unchanged
+	}
+	if f.Role != ignored || f.checkBuild {
+		f.source = src
 	}
 	mode := parser.ImportsOnly
 	if f.Role == dependency {

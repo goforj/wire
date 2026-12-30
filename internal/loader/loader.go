@@ -17,6 +17,7 @@ package loader
 import (
 	"go/ast"
 	"go/token"
+	"sync/atomic"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -48,11 +49,11 @@ const (
 // DiscoverySnapshot keeps Go's package selection consistent across loading paths.
 type DiscoverySnapshot struct {
 	meta       map[string]*packageMeta
-	sources    map[string][]byte
+	sources    map[string]checkedSource
 	localTypes declarationBundle
 	cacheTypes bool
 	sourceOnly bool
-	reselected bool
+	stale      atomic.Bool
 }
 
 // PackageLoadRequest describes one set of targets and their build environment.

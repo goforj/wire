@@ -29,29 +29,42 @@ type CachedRequest[T any] struct {
 	Results  []T
 }
 
+type checkedSource struct {
+	data   []byte
+	digest string
+}
+
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 	c.snapshot.cacheTypes = c.path != ""
 	if c.snapshot.cacheTypes && c.snapshot.sources == nil {
-		c.snapshot.sources = make(map[string][]byte, len(c.inputs.Files))
+		c.snapshot.sources = make(map[string]checkedSource, len(c.inputs.Files))
 		for _, f := range c.inputs.Files {
 			if f.Role != ignored {
-				c.snapshot.sources[f.Path] = f.source
+				c.snapshot.sources[f.Path] = checkedSource{data: f.source, digest: f.Content}
 			}
 		}
 	}
 	return &c.snapshot
 }
 
-// readSource gives type checking the exact local bytes that keyed generation.
-// External packages and uncached requests still load their source from disk.
+// readSource verifies a deferred read against the original fingerprint. A
+// save during generation can be used now, but must never survive an undo.
 func (d *DiscoverySnapshot) readSource(path string) ([]byte, error) {
-	if d != nil {
-		if src, ok := d.sources[path]; ok {
-			return src, nil
+	if d == nil {
+		return os.ReadFile(path)
+	}
+	f, tracked := d.sources[path]
+	if f.data != nil {
+		return f.data, nil
+	}
+	src, err := os.ReadFile(path)
+	if tracked && err == nil {
+		if digest := sha256.Sum256(src); string(digest[:]) != f.digest {
+			d.stale.Store(true)
 		}
 	}
-	return os.ReadFile(path)
+	return src, err
 }
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
@@ -270,7 +283,7 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 // Store publishes all records atomically so concurrent readers cannot mix
 // output from one edit with package metadata from another.
 func (c *CachedRequest[T]) Store(results []T) error {
-	if c.path == "" || c.snapshot.reselected || c.snapshot.sourceOnly && len(results) == 0 {
+	if c.path == "" || c.snapshot.stale.Load() || c.snapshot.sourceOnly && len(results) == 0 {
 		return nil
 	}
 	dir := filepath.Dir(c.path)

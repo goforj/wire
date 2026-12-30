@@ -34,6 +34,9 @@ var F = func() int { return 2 }
 	if f.check() != regenerate || f.check() != unchanged {
 		t.Fatal("failed to record original input")
 	}
+	if f.source != nil {
+		t.Fatal("an unchanged input retained its source bytes")
+	}
 	for _, tc := range []struct {
 		from, to string
 		want     cacheState
@@ -55,6 +58,88 @@ var F = func() int { return 2 }
 		}
 		if tc.want != rediscover && current.check() != unchanged {
 			t.Errorf("%s: repeated change", tc.to)
+		}
+	}
+}
+
+// TestDelayedSourceRead verifies that a warm miss can read a previously
+// unchanged input without publishing an intervening edit under the old key.
+func TestDelayedSourceRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dep.go")
+	const original = "package dep\nconst Value = 1\n"
+	const edited = "package dep\nconst Value = 2\n"
+	writeTestFile(t, path, original)
+	input := sourceInput{Path: path, Role: dependency}
+	if input.check() != regenerate || input.check() != unchanged {
+		t.Fatal("expected a previously fingerprinted dependency")
+	}
+	cache := CachedRequest[string]{
+		path:   filepath.Join(dir, "cache.gob"),
+		inputs: discoveryInputs{Files: []sourceInput{input}},
+	}
+	snapshot := cache.Discovery()
+	read := func(want string) {
+		t.Helper()
+		data, err := snapshot.readSource(path)
+		if err != nil || string(data) != want {
+			t.Fatalf("read %q, %v, want %q", data, err, want)
+		}
+	}
+	read(original)
+	writeTestFile(t, path, edited)
+	read(edited)
+	writeTestFile(t, path, original)
+	if err := cache.Store([]string{"edited"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cache.path); !os.IsNotExist(err) {
+		t.Fatalf("published unverified source after undo: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.readSource(path); !os.IsNotExist(err) {
+		t.Fatalf("lost source read error: %v", err)
+	}
+}
+
+// TestDiscoverySavedTarget checks the same build constraints as the Go
+// command when a developer uses go env -w or overrides a saved target.
+func TestDiscoverySavedTarget(t *testing.T) {
+	t.Setenv("GOOS", "")
+	t.Setenv("GOARCH", "")
+	t.Setenv("CGO_ENABLED", "")
+	for _, scenario := range []string{"saved", "override", "cross"} {
+		req := moduleRequest(t, ".")
+		req.sourceOnly = true
+		goenv := filepath.Join(req.WD, "goenv")
+		settings := "GOOS=linux\nGOARCH=386\n"
+		if scenario != "cross" || runtime.GOOS == "linux" && runtime.GOARCH == "386" {
+			settings += "CGO_ENABLED=0\n"
+		}
+		writeTestFile(t, goenv, settings)
+		req.Env = append(req.Env, "GOENV="+goenv, "WIRE_CACHE_DIR="+t.TempDir())
+		want := "linux.go"
+		if scenario == "override" {
+			req.Env = append(req.Env, "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=1")
+			want = "windows.go"
+		}
+		writeTestFile(t, filepath.Join(req.WD, "linux.go"), "//go:build linux && 386 && !cgo\n\npackage app\n")
+		writeTestFile(t, filepath.Join(req.WD, "windows.go"), "//go:build windows && amd64 && cgo\n\npackage app\n")
+		passes := 0
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			if label == "loader.discovery.cache_build.wall" {
+				passes++
+			}
+		})
+		got, err := discover[string](ctx, req, "test", nil)
+		if err != nil || got.path == "" || passes != 1 {
+			t.Fatalf("%s: expected one cacheable selection for %s, got %d passes, %v", scenario, want, passes, err)
+		}
+		files := got.snapshot.meta["example.org/app"].GoFiles
+		if len(files) != 1 || filepath.Base(files[0]) != want {
+			t.Fatalf("want %s, got %v", want, files)
 		}
 	}
 }

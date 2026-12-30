@@ -24,7 +24,9 @@ When a required declaration depends on cgo or an external provider set, Wire ret
 
 [output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, Go executable, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, package metadata, and checked declarations in one file. The saved declarations include the types of direct external imports.
 
-Wire type-checks the same local source bytes it hashed for the cache entry. If you save a file while Wire is running, run Wire again after the save. The first run can still reflect the earlier version. Wire retries package selection once if it detects a change during discovery. If the inputs keep changing, it skips the cache write.
+On a cache hit, Wire checks local files without holding all their contents in memory. If generation needs to read a file again, Wire checks its contents against the earlier fingerprint. A change between reads prevents Wire from caching that result.
+
+If you save a file during generation, run Wire again after the save. The first run can still reflect the earlier version. Wire retries package selection once if it detects a change during discovery. If the inputs keep changing, it skips the cache write.
 
 Wire only stores complete results. If a fallback loader selects files again, Wire skips the cache write for the original selection.
 

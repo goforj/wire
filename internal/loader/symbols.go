@@ -68,7 +68,7 @@ func importedErrorPosition(pkg *packages.Package) bool {
 // reloadSource recovers exact declaration columns when the request cache
 // contains only a direct import's API and omits its transitive dependencies.
 func reloadSource(ctx context.Context, r PackageLoadRequest) (*PackageLoadResult, error) {
-	r.Discovery.reselected = true
+	r.Discovery.stale.Store(true)
 	r.Discovery, r.FreshDiscovery = nil, true
 	return loadPackagesCustom(ctx, r, true)
 }

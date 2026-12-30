@@ -47,7 +47,7 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 	// The package driver selects and reads its own files. Its results cannot
 	// be published under the earlier discovery snapshot's fingerprints.
 	if req.Discovery != nil {
-		req.Discovery.reselected = true
+		req.Discovery.stale.Store(true)
 	}
 	result := &PackageLoadResult{
 		Backend: ModeFallback,
