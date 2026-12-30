@@ -57,7 +57,7 @@ type DiscoverySnapshot struct {
 type PackageLoadRequest struct {
 	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
 	FreshDiscovery bool
-	// SourcePackages identifies providers whose exact positions are needed for display.
+	// SourcePackages identifies declarations that need exact source positions or private names.
 	SourcePackages map[string]bool
 	WD             string
 	Env            []string
@@ -72,6 +72,9 @@ type PackageLoadRequest struct {
 
 // PackageLoadResult retains the declaration snapshot for diagnostic fallback.
 type PackageLoadResult struct {
+	// SourceInjector identifies a single injector checked with its local
+	// function bodies and all its required imports.
+	SourceInjector bool
 	Discovery      *DiscoverySnapshot
 	Packages       []*packages.Package
 	Backend        Mode

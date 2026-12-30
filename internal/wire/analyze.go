@@ -150,12 +150,12 @@ dfs:
 						step.Display = pv.Provider().Pkg.Name() + "." + pv.Provider().Name
 					}
 					step.Provider = pv.Provider().Name
-					step.Position = fset.Position(pv.Provider().Pos).String()
+					step.Position = missing.providerPosition(pv.Provider().Pkg, fset.Position(pv.Provider().Pos))
 				} else if pv.IsField() {
 					field := pv.Field()
 					step.Display = "wire.FieldsOf"
 					step.Field = shortType(field.Parent) + "." + field.Name
-					step.Position = fset.Position(field.Pos).String()
+					step.Position = missing.providerPosition(field.Pkg, fset.Position(field.Pos))
 				}
 				missing.Chain = append(missing.Chain, step)
 			}

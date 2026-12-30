@@ -285,7 +285,7 @@ func loadInfo(ctx context.Context, wd string, env []string, tags string, pattern
 			return info, nil
 		}
 	}
-	pkgs, errs := load(ctx, wd, env, tags, patterns, req.Discovery)
+	pkgs, errs := load(ctx, req)
 	logTiming(ctx, "load.packages", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
@@ -425,37 +425,22 @@ func analyzePackages(ctx context.Context, pkgs []*packages.Package) (*Info, []er
 	return info, ec.errors
 }
 
-// load typechecks the packages that match the given patterns and
-// includes source for all transitive dependencies. The patterns are
-// defined by the underlying build system. For the go tool, this is
-// described at https://golang.org/cmd/go/#hdr-Package_lists_and_patterns
-//
-// wd is the working directory and env is the set of environment
-// variables to use when loading the packages specified by patterns. If
-// env is nil or empty, it is interpreted as an empty set of variables.
-// In case of duplicate environment variables, the last one in the list
-// takes precedence.
-func load(ctx context.Context, wd string, env []string, tags string, patterns []string, discovery *loader.DiscoverySnapshot) ([]*packages.Package, []error) {
-	fset := token.NewFileSet()
-	loaderMode := loader.ModeFromEnv(env)
+// load checks the complete package graph. Keep the requested source packages
+// so an export missing private names or positions cannot mask a diagnostic.
+func load(ctx context.Context, req loader.PackageLoadRequest) ([]*packages.Package, []error) {
 	parseStats := &parseFileStats{}
 	loadStart := time.Now()
-	result, err := loader.LoadPackages(withLoaderTiming(ctx), loader.PackageLoadRequest{
-		WD:         wd,
-		Env:        env,
-		Tags:       tags,
-		Patterns:   append([]string(nil), patterns...),
-		Mode:       packages.LoadAllSyntax,
-		LoaderMode: loaderMode,
-		Fset:       fset,
-		Discovery:  discovery,
-		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
-			start := time.Now()
-			file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
-			parseStats.record(false, time.Since(start), err, false)
-			return file, err
-		},
-	})
+	req.Mode = packages.LoadAllSyntax
+	req.LoaderMode = loader.ModeFromEnv(req.Env)
+	req.Fset = token.NewFileSet()
+	req.FreshDiscovery = false
+	req.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+		start := time.Now()
+		file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
+		parseStats.record(false, time.Since(start), err, false)
+		return file, err
+	}
+	result, err := loader.LoadPackages(withLoaderTiming(ctx), req)
 	logTiming(ctx, "load.packages.load", loadStart)
 	var typedPkgs []*packages.Package
 	if result != nil {
@@ -468,7 +453,7 @@ func load(ctx context.Context, wd string, env []string, tags string, patterns []
 			}
 		}
 	}
-	logLoadDebug(ctx, "typed", packages.LoadAllSyntax, strings.Join(patterns, ","), wd, typedPkgs, parseStats)
+	logLoadDebug(ctx, "typed", req.Mode, strings.Join(req.Patterns, ","), req.WD, typedPkgs, parseStats)
 	if err != nil {
 		return nil, []error{err}
 	}

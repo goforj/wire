@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/ast"
 	"go/importer"
 	"go/types"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/gcexportdata"
+	"golang.org/x/tools/go/packages"
 )
 
 // LoadInjectorDeclarations checks Wire expressions and changed local dependencies
@@ -36,6 +38,37 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*Packa
 	if !nativeDeclarationSizes(r.Env) {
 		return nil, unsupportedError{reason: "target sizes require the existing loader"}
 	}
+	if d := r.Discovery; d != nil && d.sourceOnly {
+		for path := range r.SourcePackages {
+			if m := d.meta[path]; m == nil || len(m.Declarations) != 0 {
+				return reloadSource(ctx, r)
+			}
+		}
+	}
+	result, err := loadPackagesCustom(ctx, r, true)
+	if err == nil && r.Discovery != nil && result.SourceInjector && importedErrorPosition(result.Packages[0]) {
+		return reloadSource(ctx, r)
+	}
+	return result, err
+}
+
+// importedErrorPosition catches secondary errors that point outside the
+// checked injector, such as a method colliding with an imported struct field.
+func importedErrorPosition(pkg *packages.Package) bool {
+	for _, issue := range pkg.TypeErrors {
+		if !slices.ContainsFunc(pkg.Syntax, func(f *ast.File) bool {
+			return f.FileStart <= issue.Pos && issue.Pos < f.FileEnd
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadSource recovers exact declaration columns when the request cache
+// contains only a direct import's API and omits its transitive dependencies.
+func reloadSource(ctx context.Context, r PackageLoadRequest) (*PackageLoadResult, error) {
+	r.Discovery, r.FreshDiscovery = nil, true
 	return loadPackagesCustom(ctx, r, true)
 }
 

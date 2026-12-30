@@ -73,6 +73,8 @@ type goListError struct {
 
 type customTypedGraphLoader struct {
 	source           map[string]bool
+	diagnosticRoot   string
+	requiredSource   map[string]bool
 	workspace        string
 	ctx              context.Context
 	env              []string
@@ -167,6 +169,9 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
+		if sourceOnly && len(paths) == 1 && packageImportsWire(meta[paths[0]]) {
+			l.diagnosticRoot = paths[0]
+		}
 		if err := l.useDeclarations(req); err != nil {
 			return nil, err
 		}
@@ -199,7 +204,12 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	l.stats.rootLoad = time.Since(start)
 	logTypedLoadStats(ctx, stage, l.stats)
-	return &PackageLoadResult{Packages: roots, Backend: ModeCustom, Discovery: &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly}}, nil
+	return &PackageLoadResult{
+		Packages:       roots,
+		Backend:        ModeCustom,
+		SourceInjector: l.diagnosticRoot != "",
+		Discovery:      &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly},
+	}, nil
 }
 
 // loadPackage shares one types.Package per import path across the request.
@@ -332,6 +342,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 				return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
 			}),
 			Error: func(err error) {
+				if issue, ok := err.(types.Error); ok && path == l.diagnosticRoot {
+					pkg.TypeErrors = append(pkg.TypeErrors, issue)
+				}
 				typeErrors = append(typeErrors, toPackagesError(l.fset, err))
 			},
 		}
@@ -370,6 +383,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
 	if l.source != nil && len(pkg.Errors) > 0 {
+		if path == l.diagnosticRoot && checkedTypeErrors(pkg, meta) {
+			return pkg, nil
+		}
 		return nil, unsupportedError{reason: "incomplete declaration graph"}
 	}
 	if l.reusable != nil && !needFullState && !isWireImportPath(path) && meta.Export == "" && l.canReuseImports(meta) {
@@ -384,8 +400,26 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	return pkg, nil
 }
 
+// checkedTypeErrors distinguishes errors in a fully checked injector from
+// secondary failures caused by a missing or incomplete import.
+func checkedTypeErrors(pkg *packages.Package, meta *packageMeta) bool {
+	if len(pkg.Errors) != len(pkg.TypeErrors) {
+		return false
+	}
+	for _, path := range meta.Imports {
+		if path == "unsafe" {
+			continue
+		}
+		dep := pkg.Imports[path]
+		if dep == nil || dep.Types == nil || !dep.Types.Complete() || len(dep.Errors) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isLocal bool) artifactPolicy {
-	if l.source != nil || !loaderArtifactEnabled(l.env) || isTarget {
+	if l.source != nil || l.requiredSource[meta.ImportPath] || !loaderArtifactEnabled(l.env) || isTarget {
 		return artifactPolicy{}
 	}
 	if !isLocal && packageImportsWire(meta) {
@@ -828,6 +862,7 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 	}
 	return &customTypedGraphLoader{
 		workspace:        detectModuleRoot(req.WD),
+		requiredSource:   req.SourcePackages,
 		ctx:              ctx,
 		env:              req.Env,
 		fset:             req.Fset,

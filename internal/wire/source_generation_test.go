@@ -16,6 +16,7 @@ package wire
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,9 +25,10 @@ import (
 	"time"
 )
 
-// TestGenerateFromDependencySource runs generation against real downloaded
-// modules. A fresh Go build cache makes an accidental compiler request visible.
-func TestGenerateFromDependencySource(t *testing.T) {
+// dependencySourceFixture uses a local proxy so an external provider and
+// a local consumer share the same generic type without a workspace.
+func dependencySourceFixture(t *testing.T) (string, string, []string) {
+	t.Helper()
 	root, proxy := t.TempDir(), t.TempDir()
 	writeTestModuleProxy(t, proxy, "github.com/goforj/wire", "v1.0.0", map[string]string{
 		"wire.go": "package wire\nfunc Build(...any) string {return \"\"}\n",
@@ -47,6 +49,8 @@ import (
 
 func New() model.Value { return model.Value{Item: len(strconv.Itoa(1))} }
 func Other() model.Value { return model.Value{} }
+func Need(value model.Value) int { return value.Item }
+func hidden() int { return 1 }
 `,
 		"service.go": `package service
 
@@ -66,6 +70,8 @@ require (
 	writeTestSourceFile(t, filepath.Join(root, "consumer", "consumer.go"), `package consumer
 import "example.org/dep/model"
 func Use(value model.Box[int]) int { value.Read(); return value.Item }
+type Target struct { N int }
+const hidden = 1
 `)
 	const src = `//go:build wireinject
 
@@ -86,8 +92,16 @@ func Init() int {wire.Build(service.New, consumer.Use);return 0}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("populate module cache: %v\n%s", err, out)
 	}
+	return root, src, append(env, "GOPROXY=off")
+}
+
+// TestGenerateFromDependencySource runs generation against real downloaded
+// modules. A fresh Go build cache makes an accidental compiler request visible.
+func TestGenerateFromDependencySource(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	injector := filepath.Join(root, "wire.go")
 	buildCache, wireCache := t.TempDir(), t.TempDir()
-	env = append(env, "GOPROXY=off", "GOCACHE="+buildCache, "WIRE_CACHE_DIR="+wireCache)
+	env = append(env, "GOCACHE="+buildCache, "WIRE_CACHE_DIR="+wireCache)
 	run := func(cache, provider string, hit bool) []byte {
 		t.Helper()
 		var source, cached, listed bool
@@ -112,11 +126,112 @@ func Init() int {wire.Build(service.New, consumer.Use);return 0}
 	if !bytes.Equal(want, run("1", "New", false)) || !bytes.Equal(want, run("1", "New", true)) {
 		t.Fatal("inconsistent generated injector")
 	}
+	testEditedInjectorDiagnostics(t, root, env, injector, src)
+	writeTestSourceFile(t, injector, src)
+	if !bytes.Equal(want, run("1", "New", true)) {
+		t.Fatal("a failed edit replaced the last successful injector")
+	}
 	writeTestSourceFile(t, injector, strings.Replace(src, "service.New", "service.Other", 1))
 	if !bytes.Equal(run("1", "Other", false), run("0", "Other", false)) {
 		t.Fatal("cached declarations changed the result")
 	}
 	if entries, err := os.ReadDir(buildCache); err != nil || len(entries) > 0 {
 		t.Fatalf("generation populated the Go build cache: %d entries, %v", len(entries), err)
+	}
+}
+
+// TestGeneratePrivateSelector distinguishes inaccessible package members from
+// undefined names even after a different error has populated typed artifacts.
+func TestGeneratePrivateSelector(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	env = append(env, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+	if len(errs) > 0 || len(gens) != 1 || len(gens[0].Errs) > 0 {
+		t.Fatalf("initial generation: %v, %+v", errs, gens)
+	}
+	for _, tc := range []struct{ expr, want string }{
+		{"consumer.hidden", "name hidden not exported by package consumer"},
+		{"service.hidden", "name hidden not exported by package service"},
+		{"service.Unknown", "undefined: service.Unknown"},
+	} {
+		writeTestSourceFile(t, filepath.Join(root, "wire.go"), src+"var _ = "+tc.expr+"\n")
+		for _, cache := range []string{"1", "1", "0"} {
+			gens, errs := Generate(t.Context(), root, append(env, "WIRE_OUTPUT_CACHE="+cache), []string{"."}, nil)
+			if len(gens) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), tc.want) {
+				t.Fatalf("%s, cache=%s: got %v, %+v, want %q", tc.expr, cache, errs, gens, tc.want)
+			}
+		}
+	}
+}
+
+// testEditedInjectorDiagnostics requires source columns even for a local
+// provider whose type came from the saved declaration bundle.
+func testEditedInjectorDiagnostics(t *testing.T, root string, env []string, injector, src string) {
+	t.Helper()
+	run := func(source string) ([]GenerateResult, []error) {
+		t.Helper()
+		writeTestSourceFile(t, injector, source)
+		var diagnosed, fallback bool
+		ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+			diagnosed = diagnosed || label == "generate.diagnostics=declarations"
+			fallback = fallback || label == "generate.load" || label == "loader.discovery.golist.wall" && elapsed > 0
+		})
+		gens, errs := Generate(ctx, root, append(env, "WIRE_OUTPUT_CACHE=1"), []string{"."}, nil)
+		if !diagnosed || fallback {
+			t.Fatalf("diagnosed=%v fallback=%v, errors %v, results %+v", diagnosed, fallback, errs, gens)
+		}
+		return gens, errs
+	}
+	bad := strings.Replace(src, "return 0", `return "wrong"`, 1)
+	gens, errs := run(bad)
+	if len(gens) > 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "wire.go:9:63: cannot use") {
+		t.Fatalf("body errors: %v, %+v", errs, gens)
+	}
+	alias := src + "var _ service.Value = 123\n"
+	gens, errs = run(alias)
+	if len(gens) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "wire.go:10:23: cannot use 123") {
+		t.Fatalf("alias errors: %v, %+v", errs, gens)
+	}
+	for range 2 {
+		conflict := src + "type Local consumer.Target\nfunc (Local) N() {}\n"
+		gens, errs = run(conflict)
+		if len(gens) != 0 || len(errs) != 2 || !strings.Contains(errs[1].Error(), "consumer.go:4:22:") {
+			t.Fatalf("imported field position: %v, %+v", errs, gens)
+		}
+		for _, tc := range []struct{ provider, keep, location string }{
+			{"consumer.Use", "service.New", "consumer.go:3:6"},
+			{"service.Need", "consumer.Use", "provider.go:10:6"},
+		} {
+			missing := strings.Replace(src, "service.New, consumer.Use", tc.provider, 1) + "var _ = " + tc.keep + "\n"
+			gens, errs = run(missing)
+			if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 1 || len(gens[0].Content) != 0 {
+				t.Fatalf("missing provider: %v, %+v", errs, gens)
+			}
+			var issue *MissingProviderError
+			if !errors.As(gens[0].Errs[0], &issue) || len(issue.Chain) != 1 {
+				t.Fatalf("missing dependency chain: %+v", issue)
+			}
+			step := issue.Chain[0]
+			if !strings.HasSuffix(step.Position, tc.location) || !strings.Contains(step.Source, tc.location) {
+				t.Fatalf("%s position: %+v", tc.provider, step)
+			}
+		}
+	}
+}
+
+// TestMissingProviderSources keeps mixed failures on the full diagnostic path.
+func TestMissingProviderSources(t *testing.T) {
+	issue := &MissingProviderError{sourcePackages: []string{"service", "service"}}
+	if paths, ok := missingProviderSources([]error{issue}); !ok || len(paths) != 1 || !paths["service"] {
+		t.Fatalf("source request: %v, %v", paths, ok)
+	}
+	if _, ok := missingProviderSources([]error{issue, errors.New("unrelated failure")}); ok {
+		t.Fatal("accepted a partial diagnostic")
+	}
+	if _, ok := missingProviderSources([]error{&MissingProviderError{sourcePackages: []string{""}}}); ok {
+		t.Fatal("accepted an unknown provider package")
+	}
+	if _, ok := missingProviderSources(nil); ok {
+		t.Fatal("accepted an empty target")
 	}
 }

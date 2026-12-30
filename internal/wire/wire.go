@@ -19,6 +19,7 @@ package wire
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -111,37 +112,61 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		return nil, []error{err}
 	}
 	cache := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
-	var discovery *loader.DiscoverySnapshot
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns}
 	if cache != nil {
 		if len(cache.Results) > 0 {
 			return cache.Results, nil
 		}
-		discovery = cache.Discovery()
+		req.Discovery = cache.Discovery()
 	}
 	if loader.ModeFromEnv(env) == loader.ModeAuto {
-		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
-			Discovery: discovery, FreshDiscovery: cache == nil,
-			WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
-		})
-		if err == nil {
+		req.FreshDiscovery = cache == nil
+		// Retry at most once for provider columns omitted from saved types.
+		for {
+			roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), req)
+			if err != nil {
+				debugf(ctx, "generate.declarations=%q", err)
+				break
+			}
+			if errs := collectLoadErrors(roots.Packages); len(errs) > 0 {
+				if paths := unresolvedImports(roots.Packages[0]); len(paths) != 0 {
+					req.SourcePackages = paths
+					debugf(ctx, "generate.declarations=unresolved_selector")
+					break
+				}
+				debugf(ctx, "generate.diagnostics=declarations")
+				return nil, errs
+			}
 			results := generatePackages(ctx, roots.Packages, opts)
 			if completeInjectors(results) {
 				debugf(ctx, "generate.loader=declarations")
 				cacheGeneration(ctx, cache, opts, results)
 				return results, nil
 			}
-			// The full checker needs the same files to report provider errors.
-			discovery = roots.Discovery
+			if roots.SourceInjector {
+				paths, ok := missingProviderSources(results[0].Errs)
+				if ok && len(paths) == 0 {
+					debugf(ctx, "generate.diagnostics=declarations")
+					return results, nil
+				}
+				if ok && req.SourcePackages == nil {
+					req.SourcePackages = paths
+					// A diagnostic reload can select different files. It must
+					// never publish output against the original inputs.
+					cache = nil
+					continue
+				}
+			}
+			req.Discovery = roots.Discovery
 			debugf(ctx, "generate.declarations=incomplete")
-		} else {
-			debugf(ctx, "generate.declarations=%q", err)
+			break
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, []error{err}
 		}
 	}
 	loadStart := time.Now()
-	pkgs, errs := load(ctx, wd, env, opts.Tags, patterns, discovery)
+	pkgs, errs := load(ctx, req)
 	logTiming(ctx, "generate.load", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
@@ -151,7 +176,48 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	return generated, nil
 }
 
-// completeInjectors defers diagnostics and empty targets to the full package graph.
+// unresolvedImports asks the full loader to distinguish an unknown name
+// from a private declaration omitted by a package's exported API.
+func unresolvedImports(pkg *packages.Package) map[string]bool {
+	paths := make(map[string]bool)
+	for _, file := range pkg.Syntax {
+		for node := range ast.Preorder(file) {
+			sel, ok := node.(*ast.SelectorExpr)
+			if !ok || sel.Sel.IsExported() && pkg.TypesInfo.Uses[sel.Sel] != nil {
+				continue
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if name, ok := pkg.TypesInfo.Uses[id].(*types.PkgName); ok {
+				paths[name.Imported().Path()] = true
+			}
+		}
+	}
+	return paths
+}
+
+// missingProviderSources selects only providers whose positions must be
+// recovered from source. Mixed diagnostics still need the full loader.
+func missingProviderSources(errs []error) (map[string]bool, bool) {
+	paths := make(map[string]bool)
+	for _, err := range errs {
+		var missing *MissingProviderError
+		if !errors.As(err, &missing) {
+			return nil, false
+		}
+		for _, path := range missing.sourcePackages {
+			if path == "" {
+				return nil, false
+			}
+			paths[path] = true
+		}
+	}
+	return paths, len(errs) > 0
+}
+
+// completeInjectors rejects partial and empty output so neither can enter the cache.
 func completeInjectors(results []GenerateResult) bool {
 	hasContent := false
 	for _, result := range results {

@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/tools/go/packages"
 )
 
 // sourceFixture keeps module files separate from the application so the same
@@ -61,6 +63,41 @@ func (hidden) Read() int { return 42 }
 		writeTestFile(t, m.GoFiles[0], src)
 	}
 	return newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}, meta)
+}
+
+// TestCheckedTypeErrors prevents a failed import or parser from being
+// misreported as a type error in the injector.
+func TestCheckedTypeErrors(t *testing.T) {
+	issue := packages.Error{Kind: packages.TypeError, Msg: "wrong return type"}
+	dep := types.NewPackage("dep", "dep")
+	dep.MarkComplete()
+	meta := &packageMeta{Imports: []string{"unsafe", "dep"}}
+	for _, tc := range []struct {
+		name string
+		dep  *packages.Package
+		kind packages.ErrorKind
+		want bool
+	}{
+		{"complete", &packages.Package{Types: dep}, packages.TypeError, true},
+		{"parse error", &packages.Package{Types: dep}, packages.ParseError, false},
+		{"missing", nil, packages.TypeError, false},
+		{"no types", &packages.Package{}, packages.TypeError, false},
+		{"incomplete", &packages.Package{Types: types.NewPackage("dep", "dep")}, packages.TypeError, false},
+		{"broken", &packages.Package{Types: dep, Errors: []packages.Error{issue}}, packages.TypeError, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := &packages.Package{
+				Imports: map[string]*packages.Package{"dep": tc.dep},
+				Errors:  []packages.Error{{Kind: tc.kind}},
+			}
+			if tc.kind == packages.TypeError {
+				root.TypeErrors = []types.Error{{Msg: issue.Msg}}
+			}
+			if got := checkedTypeErrors(root, meta); got != tc.want {
+				t.Fatalf("checkedTypeErrors = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 // TestSourceGraphAliasMethods checks that a method declared on an unexported
