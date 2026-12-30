@@ -92,6 +92,16 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("want one cached request, got %v, %v", entries, err)
 	}
+	data, err := os.ReadFile(entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)/2] ^= 1
+	if err := os.WriteFile(entries[0], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	check(true)
 	if err := os.Truncate(entries[0], 8); err != nil {
 		t.Fatal(err)
 	}

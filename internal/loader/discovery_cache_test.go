@@ -74,67 +74,33 @@ func TestDiscoveryDirDetectsFileSetChange(t *testing.T) {
 	}
 }
 
-func TestMatchesDiscoveryFileDefaultModTimeIgnoresContentOnlyChangeWithSameMetadata(t *testing.T) {
-	restore := cachepolicy.SetForTest(cachepolicy.ModeMTime)
-	defer restore()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "go.mod")
-	write := func(content string) {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	write("module example.com/one\n")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta, ok := statDiscoveryFile(path, false)
-	if !ok {
-		t.Fatalf("statDiscoveryFile(%q) failed", path)
-	}
-
-	write("module example.com/two\n")
-	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-
-	if !matchesDiscoveryFile(meta, false) {
-		t.Fatalf("default mod-time matching rejected unchanged size/modtime metadata")
-	}
-}
-
-func TestMatchesDiscoveryFileContentModeDetectsContentOnlyChangeWithSameMetadata(t *testing.T) {
-	restore := cachepolicy.SetForTest(cachepolicy.ModeContent)
-	defer restore()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "go.mod")
-	write := func(content string) {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	write("module example.com/one\n")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta, ok := statDiscoveryFile(path, true)
-	if !ok {
-		t.Fatalf("statDiscoveryFile(%q) failed", path)
-	}
-
-	write("module example.com/two\n")
-	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-
-	if matchesDiscoveryFile(meta, true) {
-		t.Fatalf("content-based matching accepted changed file content")
+// TestRequestModuleReplacement requires a fresh selection when an editor
+// preserves both size and modification time across a local replacement.
+func TestRequestModuleReplacement(t *testing.T) {
+	for _, mode := range []string{cachepolicy.ModeMTime, cachepolicy.ModeContent} {
+		t.Run(mode, func(t *testing.T) {
+			defer cachepolicy.SetForTest(mode)()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "go.mod")
+			const before = "module example.com/app\nreplace example.com/lib => ./libA\n"
+			writeTestFile(t, path, before)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := goListRequest{WD: dir, Env: []string{"GOWORK=off", "GOENV=off"}}
+			var in discoveryInputs
+			if !in.captureConfig(req, map[string]bool{dir: true}) || in.validate() != unchanged {
+				t.Fatal("could not reuse the original module")
+			}
+			writeTestFile(t, path, strings.Replace(before, "libA", "libB", 1))
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if in.validate() != rediscover {
+				t.Fatal("reused the previous local replacement")
+			}
+		})
 	}
 }
 
@@ -194,7 +160,9 @@ func TestRequestConfig(t *testing.T) {
 		return in
 	}
 	for _, change := range []struct{ name, content string }{
-		{filepath.Join(base, "go.work"), "go 1.25\nuse ./app\n"},
+		{filepath.Join(base, "go.work"), "go 1.25\nuse (\n./app\n./other\n)\n"},
+		{filepath.Join(base, "other", "go.mod"), "module other\n"},
+		{filepath.Join(base, "vendor", "modules.txt"), "# replaced\n"},
 		{filepath.Join(lib, "go.mod"), "module other\n"},
 		{filepath.Join(lib, "child", "go.mod"), "module split\n"},
 		{filepath.Join(app, "vendor", "modules.txt"), "# lib\n"},
@@ -205,6 +173,10 @@ func TestRequestConfig(t *testing.T) {
 		if in.validate() != rediscover {
 			t.Errorf("missed change to %s", change.name)
 		}
+	}
+	writeTestFile(t, filepath.Join(base, "go.work"), "bad directive\n")
+	if new(discoveryInputs).captureConfig(req, nil) {
+		t.Fatal("cached an unsupported workspace")
 	}
 	for _, setting := range []string{"GOWORK=/other/go.work", "GOFLAGS=-overlay=elsewhere"} {
 		writeTestFile(t, goenv, setting+"\n")

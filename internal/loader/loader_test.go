@@ -1556,7 +1556,7 @@ func TestLoadTypedPackageGraphCustomGoWorkWorkspaceParity(t *testing.T) {
 		"",
 	}, "\n"))
 
-	env := append(os.Environ(), "HOME="+homeDir)
+	env := append(os.Environ(), "HOME="+homeDir, "GOWORK="+filepath.Join(root, "go.work"))
 	first := loadTypedPackageGraphForTest(t, appRoot, env, "example.com/app/app", ModeCustom)
 	if len(first.Packages) != 1 || len(first.Packages[0].Errors) != 0 {
 		t.Fatalf("first custom load returned errors: %+v", first.Packages)

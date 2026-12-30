@@ -16,7 +16,7 @@ On the first run, [discovery.go](./loader/discovery.go) asks Go to select files 
 
 [output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, and package metadata in one file. A successful edit replaces that file. A failed generation can retain package selection, but Wire never replays partial output or saved diagnostics.
 
-[inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result.
+[inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
 
 | Change | Next generation |
 |---|---|
@@ -29,7 +29,7 @@ Wire remembers every package edited since the last Go listing. If you rename a p
 
 ## Diagnostics and loader modes
 
-`wire check` can use compiler declarations for a successful check. For provider errors, Wire runs the full analysis with the same package selection. `wire show` also uses source for named sets because compiler data can lose the original column numbers. [fallback.go](./loader/fallback.go) delegates unsupported graphs to `go/packages`.
+`wire check` can use compiler declarations for a successful check. For provider errors, Wire runs the full analysis with the same package selection. `wire show` reads a provider's source when compiler data omits its column number. It uses the provider's declared return type even if a consumer refers to that type through an alias. [fallback.go](./loader/fallback.go) delegates unsupported graphs to `go/packages`.
 
 [mode.go](./loader/mode.go) reads `WIRE_LOADER_MODE`. The default is `auto`. Set it to `custom` to exercise the source loader or `fallback` to force `go/packages`. The source loader can still use [typed package artifacts](./loader/artifact_cache.go). [cachepaths.go](./cachepaths/cachepaths.go) resolves the directories used by the loader and `wire cache`.
 

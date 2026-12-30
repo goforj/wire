@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/goforj/wire/internal/cachepolicy"
+	"golang.org/x/mod/modfile"
 )
 
 // The strongest invalidation wins across all inputs in the request.
@@ -26,15 +26,9 @@ const (
 )
 
 type discoveryInputs struct {
-	Config []discoveryFileMeta
+	Config map[string]string
 	Dirs   []discoveryDirMeta
 	Files  []sourceInput
-}
-
-type discoveryFileMeta struct {
-	Path          string
-	Size, ModTime int64
-	Digest        string
 }
 
 type discoveryDirMeta struct {
@@ -157,10 +151,10 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 // captureConfig includes local replacements, the active workspace, and
 // absent files that would change Go's search if they were created.
 func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
-	config := map[string]bool{}
+	config := map[string]string{}
 	for dir := range modules {
 		for _, name := range []string{"go.mod", "go.sum", "vendor/modules.txt"} {
-			config[filepath.Join(dir, name)] = true
+			config[filepath.Join(dir, name)] = ""
 		}
 	}
 	// A new module between a provider and its module root can make an
@@ -168,10 +162,10 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	for _, dir := range in.Dirs {
 		for parent := filepath.Dir(dir.Path); !modules[dir.Path] && !modules[parent]; parent = filepath.Dir(parent) {
 			mod := filepath.Join(parent, "go.mod")
-			if config[mod] || parent == filepath.Dir(parent) {
+			if _, seen := config[mod]; seen || parent == filepath.Dir(parent) {
 				break
 			}
-			config[mod] = true
+			config[mod] = ""
 		}
 	}
 	env := req.Env
@@ -185,7 +179,7 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 		}
 	}
 	if goenv != "" && goenv != "off" {
-		config[goenv] = true
+		config[goenv] = ""
 		// Indirect workspace and flag files require Go's own resolution.
 		if data, err := os.ReadFile(goenv); err == nil {
 			for line := range strings.Lines(string(data)) {
@@ -199,31 +193,64 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	if work == "" || work == "auto" {
 		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
 			work = filepath.Join(dir, "go.work")
-			config[work] = true
+			config[work] = ""
 			if _, err := os.Stat(work); err == nil || dir == filepath.Dir(dir) {
 				break
 			}
 		}
 	}
-	if work != "off" {
-		config[work] = true
-		config[work+".sum"] = true
+	if work != "off" && !captureWorkspace(config, work) {
+		return false
 	}
 	for path := range config {
-		m, ok := statDiscoveryFile(path, path == goenv || cachepolicy.UseFileContent())
+		digest, ok := configDigest(path)
 		if !ok {
 			return false
 		}
-		in.Config = append(in.Config, m)
+		config[path] = digest
+	}
+	in.Config = config
+	return true
+}
+
+// captureWorkspace includes modules outside the import graph because their
+// requirements and replacements can change which version Go selects.
+func captureWorkspace(config map[string]string, work string) bool {
+	config[work] = ""
+	data, err := os.ReadFile(work)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	file, err := modfile.ParseWork(work, data, nil)
+	if err != nil {
+		return false
+	}
+	root := filepath.Dir(work)
+	config[work+".sum"] = ""
+	config[filepath.Join(root, "vendor", "modules.txt")] = ""
+	for _, use := range file.Use {
+		dir := use.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		config[filepath.Join(dir, "go.mod")] = ""
+		config[filepath.Join(dir, "go.sum")] = ""
 	}
 	return true
+}
+
+// configDigest distinguishes absent files from empty files. A replacement can
+// change without affecting the length or timestamp of a module file.
+func configDigest(path string) (string, bool) {
+	digest, err := hashFileContent(path)
+	return digest, err == nil || os.IsNotExist(err)
 }
 
 // validate reuses Go's package selection only when build inputs and package
 // membership still agree with the listing that produced the cached bytes.
 func (in *discoveryInputs) validate() cacheState {
-	for _, fm := range in.Config {
-		if !matchesDiscoveryFile(fm, fm.Digest != "" || cachepolicy.UseFileContent()) {
+	for path, digest := range in.Config {
+		if current, ok := configDigest(path); !ok || current != digest {
 			return rediscover
 		}
 	}
@@ -329,32 +356,6 @@ func (f *sourceInput) check() cacheState {
 	}
 	f.Header, f.Content, f.Declarations = string(header[:]), string(content[:]), decls
 	return state
-}
-
-// statDiscoveryFile records absence too, so creating a module or workspace
-// file invalidates the selection even if it was previously missing.
-func statDiscoveryFile(path string, content bool) (discoveryFileMeta, bool) {
-	m := discoveryFileMeta{Path: path, Size: -1}
-	info, err := os.Stat(path)
-	if os.IsNotExist(err) {
-		return m, true
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return m, false
-	}
-	if content {
-		m.Digest, err = hashFileContent(path)
-		return m, err == nil
-	}
-	m.Size = info.Size()
-	m.ModTime = info.ModTime().UnixNano()
-	return m, true
-}
-
-// matchesDiscoveryFile honors the configured module change policy.
-func matchesDiscoveryFile(m discoveryFileMeta, content bool) bool {
-	current, ok := statDiscoveryFile(m.Path, content)
-	return ok && current == m
 }
 
 // statDiscoveryDir tracks package candidates without reacting to editor files.
