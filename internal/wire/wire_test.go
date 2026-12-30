@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -94,7 +95,23 @@ func TestWire(t *testing.T) {
 				t.Fatal(err)
 			}
 			wd := filepath.Join(gopath, "src", "example.com")
-			gens, errs := Generate(ctx, wd, append(os.Environ(), "GOPATH="+gopath), []string{test.pkg}, &GenerateOptions{Header: test.header})
+			env := append(os.Environ(), "GOPATH="+gopath)
+			patterns := []string{test.pkg}
+			opts := &GenerateOptions{Header: test.header}
+			declarations := false
+			timed := WithTiming(ctx, func(label string, _ time.Duration) {
+				if label == "generate.loader=declarations" {
+					declarations = true
+				}
+			})
+			gens, errs := Generate(timed, wd, env, patterns, opts)
+			if declarations {
+				t.Log("generated from declarations")
+				full, loadErrs := Generate(ctx, wd, append(env, "WIRE_LOADER_MODE=fallback"), patterns, opts)
+				if len(loadErrs) != 0 || len(full) != 1 || len(full[0].Errs) != 0 || len(gens) != 1 || !bytes.Equal(gens[0].Content, full[0].Content) {
+					t.Fatalf("declaration and full generation differ: %v, full=%+v, declarations=%+v", loadErrs, full, gens)
+				}
+			}
 			var gen GenerateResult
 			if len(gens) > 1 {
 				t.Fatalf("got %d generated files, want 0 or 1", len(gens))

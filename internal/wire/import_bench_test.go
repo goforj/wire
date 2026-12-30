@@ -1522,3 +1522,23 @@ func importBenchRepoRoot() (string, error) {
 	}
 	return filepath.Clean(filepath.Join(wd, "..", "..")), nil
 }
+
+// BenchmarkInjectorDeclarations measures CLI generation with dependencies used only by provider bodies.
+func BenchmarkInjectorDeclarations(b *testing.B) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	bin := buildWireBinary(b, repo, "wire")
+	for _, name := range []string{"local-high", "external-high"} {
+		profile, err := importBenchAppProfile(name)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, variant := range []string{"unchanged", "body", "shape"} {
+			b.Run(name+"/"+variant, func(b *testing.B) {
+				benchmarkCurrentWireAppScenario(b, bin, repo, profile.localPkgs, profile.depPkgs, profile.external, variant)
+			})
+		}
+	}
+}
