@@ -50,6 +50,7 @@ type DiscoverySnapshot struct {
 	meta       map[string]*packageMeta
 	localTypes declarationBundle
 	cacheTypes bool
+	sourceOnly bool
 }
 
 // PackageLoadRequest describes one set of targets and their build environment.

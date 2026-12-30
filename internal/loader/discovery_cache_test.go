@@ -245,3 +245,58 @@ func TestExpectedOutputIsOnlyAddition(t *testing.T) {
 	}
 	check(false)
 }
+
+// TestExistingOutput tracks a clean, a diff and a rewrite of an injector that
+// already existed on the first run. Unrelated source must still invalidate it.
+func TestExistingOutput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wire_gen.go")
+	const before = "//go:build !wireinject\n\npackage app\nconst X = 1\n"
+	const after = "//go:build !wireinject\n\npackage app\nconst X = 2\n"
+	writeTestFile(t, path, before)
+	dm, ok := statDiscoveryDir(dir, false)
+	if !ok {
+		t.Fatal("failed to read directory")
+	}
+	f := sourceInput{Path: path, Role: ignored}
+	if f.check() == rediscover {
+		t.Fatal("failed to record existing output")
+	}
+	cache := CachedRequest[struct{}]{inputs: discoveryInputs{Dirs: []discoveryDirMeta{dm}, Files: []sourceInput{f}}}
+	cache.ExpectOutput(path, []byte(after))
+	d := &cache.inputs.Dirs[0]
+	if len(cache.inputs.Files) != 0 || !matchesDiscoveryDir(d) {
+		t.Fatal("diff invalidated the existing injector")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !matchesDiscoveryDir(d) {
+		t.Fatal("clean invalidated the injector")
+	}
+	writeTestFile(t, path, after)
+	if !matchesDiscoveryDir(d) {
+		t.Fatal("rewrite invalidated the injector")
+	}
+	writeTestFile(t, path, "package app\nconst X = 3\n")
+	if matchesDiscoveryDir(d) {
+		t.Fatal("included source mistaken for a generated file")
+	}
+}
+
+// TestOutputPathCollision keeps input files in the selection when the requested
+// output path is already part of the package or lacks a verified digest.
+func TestOutputPathCollision(t *testing.T) {
+	for _, role := range []sourceRole{dependency, ignored} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "existing.go")
+		cache := CachedRequest[struct{}]{inputs: discoveryInputs{
+			Dirs:  []discoveryDirMeta{{Path: dir, Entries: []string{"existing.go"}}},
+			Files: []sourceInput{{Path: path, Role: role}},
+		}}
+		cache.ExpectOutput(path, []byte("package app\n"))
+		if len(cache.inputs.Files) != 1 || cache.inputs.Dirs[0].Output != "" {
+			t.Fatal("discarded application source")
+		}
+	}
+}

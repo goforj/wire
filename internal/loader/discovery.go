@@ -31,6 +31,8 @@ import (
 const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
 
 type goListRequest struct {
+	// sourceOnly leaves compilation to the full loader if source checking fails.
+	sourceOnly   bool
 	Fresh        bool
 	WD           string
 	Env          []string
@@ -67,10 +69,13 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 	return goList(ctx, req)
 }
 
-// goList obtains compiler exports for external dependencies or resolves an
-// entire request when its package selection requires the Go command.
+// goList can resolve workspace, replacement and vendor layouts without
+// asking the compiler to build archives just to discover the selected files.
 func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
-	args := []string{"list", "-json=" + goListFields, "-e", "-export", "-deps"}
+	args := []string{"list", "-json=" + goListFields, "-e", "-deps"}
+	if !req.sourceOnly {
+		args = append(args, "-export")
+	}
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
 	}

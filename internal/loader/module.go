@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/build"
+	"go/version"
 	"io/fs"
 	"maps"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,16 +37,17 @@ import (
 )
 
 type moduleGraph struct {
-	main     *goListModule
-	nested   []string
-	build    build.Context
-	packages map[string]*packageMeta
-	pending  []*packageMeta
-	external map[string]bool
+	manifest    *modfile.File
+	moduleCache string
+	main        *goListModule
+	nested      []string
+	build       build.Context
+	packages    map[string]*packageMeta
+	pending     []*packageMeta
+	external    map[string]bool
 }
 
-// listModule keeps local packages out of the Go build graph. The Go command
-// still resolves module versions and compiler exports for imports outside it.
+// listModule checks local and downloaded sources in one module when selection is unambiguous.
 func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
 	start := time.Now()
 	graph, err := newModuleGraph(ctx, req)
@@ -60,6 +63,19 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 	logTiming(ctx, "loader.discovery.module.wall", start)
 	logInt(ctx, "loader.discovery.module.packages", len(graph.packages))
 	logInt(ctx, "loader.discovery.external.imports", len(graph.external))
+	// Go resolves replacements and exclusions. Keep the local graph intact
+	// if a missing download or ambiguous import requires Go's selection.
+	if req.sourceOnly && len(graph.manifest.Replace) == 0 && len(graph.manifest.Exclude) == 0 && len(graph.external) > 0 {
+		projected := *graph
+		projected.packages = maps.Clone(graph.packages)
+		if err := projected.loadDependencies(ctx); err == nil {
+			return projected.packages, nil
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else {
+			debugf(ctx, "loader.discovery.metadata=%q", err)
+		}
+	}
 	if len(graph.external) > 0 {
 		req.Patterns = slices.Sorted(maps.Keys(graph.external))
 		deps, err := goList(ctx, req)
@@ -84,7 +100,7 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 // newModuleGraph asks for the effective toolchain and build settings once.
 // A different toolchain can select different release and experiment tags.
 func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOMOD", "GOWORK", "GOVERSION",
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOMOD", "GOWORK", "GOVERSION", "GOMODCACHE", "GOROOT",
 		"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64")
 	cmd.Dir = req.WD
 	if len(req.Env) > 0 {
@@ -95,8 +111,8 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 		return nil, err
 	}
 	var env struct {
-		GOMOD, GOWORK, GOVERSION, GOOS, GOARCH               string
-		CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64 string
+		GOMOD, GOWORK, GOVERSION, GOMODCACHE, GOROOT, GOOS, GOARCH string
+		CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64       string
 	}
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, err
@@ -114,7 +130,11 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 		return nil, fmt.Errorf("custom architecture tags")
 	}
 	for _, opt := range strings.Fields(env.GOFLAGS) {
-		if !strings.HasPrefix(opt, "-p=") && opt != "-mod=mod" && opt != "-mod=readonly" {
+		if value, ok := strings.CutPrefix(opt, "-p="); ok {
+			if n, err := strconv.Atoi(value); err != nil || n < 1 || strconv.Itoa(n) != value {
+				return nil, fmt.Errorf("invalid build parallelism")
+			}
+		} else if opt != "-mod=mod" && opt != "-mod=readonly" {
 			return nil, fmt.Errorf("custom build flags")
 		}
 	}
@@ -130,6 +150,9 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if err != nil || file.Module == nil || module.CheckPath(file.Module.Mod.Path) != nil {
 		return nil, fmt.Errorf("unrecognized module")
 	}
+	if file.Go != nil && version.Compare("go"+file.Go.Version, env.GOVERSION) > 0 {
+		return nil, fmt.Errorf("module requires a newer toolchain")
+	}
 	if len(file.Ignore) != 0 {
 		return nil, fmt.Errorf("module ignore directives")
 	}
@@ -144,9 +167,10 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 		return nil, fmt.Errorf("complex build tags")
 	}
 	bc := build.Default
+	bc.GOROOT = env.GOROOT
 	bc.GOOS, bc.GOARCH, bc.CgoEnabled = env.GOOS, env.GOARCH, env.CGO_ENABLED == "1"
 	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(req.Tags)...)
-	return &moduleGraph{
+	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,
 		main:     &goListModule{Path: path, Dir: root, Main: true, GoMod: filepath.Join(root, "go.mod")},
 		nested:   nested,
 		build:    bc,
@@ -227,8 +251,8 @@ func (g *moduleGraph) target(dir string) error {
 	return g.add(path, false)
 }
 
-// add queues each local package once. External paths become the arguments
-// to a single export request, regardless of how many files import them.
+// add queues each local package once. External imports can be resolved
+// together once all the local files have been selected.
 func (g *moduleGraph) add(path string, dep bool) error {
 	if g.packages[path] != nil || g.external[path] {
 		return nil
@@ -264,9 +288,14 @@ func (g *moduleGraph) local(path string) bool {
 	return true
 }
 
-// walk reads independent package directories concurrently. Only the calling
-// goroutine mutates the graph between levels of the import tree.
+// walk discovers packages in batches. Only the calling goroutine mutates
+// the graph between levels of the import tree.
 func (g *moduleGraph) walk(ctx context.Context) error {
+	return g.walkImports(ctx, g.selectFiles, func(path string) error { return g.add(path, true) })
+}
+
+// walkImports uses the same directory walk for project and dependency sources.
+func (g *moduleGraph) walkImports(ctx context.Context, selectFiles func(*packageMeta) error, add func(string) error) error {
 	for len(g.pending) > 0 {
 		batch := g.pending
 		g.pending = nil
@@ -280,7 +309,7 @@ func (g *moduleGraph) walk(ctx context.Context) error {
 						errs[i] = err
 						return
 					}
-					if err := g.selectFiles(batch[j]); err != nil {
+					if err := selectFiles(batch[j]); err != nil {
 						errs[i] = err
 						return
 					}
@@ -295,7 +324,7 @@ func (g *moduleGraph) walk(ctx context.Context) error {
 		}
 		for _, m := range batch {
 			for _, imp := range m.Imports {
-				if err := g.add(imp, true); err != nil {
+				if err := add(imp); err != nil {
 					return err
 				}
 			}

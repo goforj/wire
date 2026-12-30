@@ -41,7 +41,9 @@ func (e unsupportedError) Error() string { return e.reason }
 
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
-	sourceChanged   bool
+	sourceChanged bool
+	// Declarations holds the checked API of a direct import on a cached edit.
+	Declarations    []byte `json:"-"`
 	ImportPath      string
 	Name            string
 	Dir             string
@@ -138,12 +140,18 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	var meta map[string]*packageMeta
 	if req.Discovery != nil {
 		meta = req.Discovery.meta
+		// An outline omits imports used only in external function bodies.
+		// Diagnostics need those imports, even when generation did not.
+		if !declarations && req.Discovery.sourceOnly && hasExternalImports(meta, detectModuleRoot(req.WD)) {
+			meta = nil
+		}
 	}
 	if len(meta) == 0 {
 		var err error
 		meta, err = runGoList(ctx, goListRequest{
 			WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
 			SkipCompiled: declarations, Fresh: req.FreshDiscovery,
+			sourceOnly: declarations && req.FreshDiscovery,
 		})
 		if err != nil {
 			return nil, err
@@ -155,6 +163,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	l := newCustomTypedGraphLoader(ctx, req, meta)
 	l.stats.discovery = time.Since(start)
+	sourceOnly := req.sourceOnly()
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
@@ -190,7 +199,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	l.stats.rootLoad = time.Since(start)
 	logTypedLoadStats(ctx, stage, l.stats)
-	return &PackageLoadResult{Packages: roots, Backend: ModeCustom, Discovery: &DiscoverySnapshot{meta: meta}}, nil
+	return &PackageLoadResult{Packages: roots, Backend: ModeCustom, Discovery: &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly}}, nil
 }
 
 // loadPackage shares one types.Package per import path across the request.
@@ -363,7 +372,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	if l.source != nil && len(pkg.Errors) > 0 {
 		return nil, unsupportedError{reason: "incomplete declaration graph"}
 	}
-	if l.reusable != nil && !needFullState && meta.Export == "" && l.canReuseImports(meta) {
+	if l.reusable != nil && !needFullState && !isWireImportPath(path) && meta.Export == "" && l.canReuseImports(meta) {
 		l.reusable[path] = tpkg
 	}
 	if needFullState && !isLocal {

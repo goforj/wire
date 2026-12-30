@@ -108,7 +108,7 @@ func TestDeclarationTargetSizes(t *testing.T) {
 func TestGoListFields(t *testing.T) {
 	var names []string
 	for _, field := range reflect.VisibleFields(reflect.TypeOf(packageMeta{})) {
-		if field.IsExported() {
+		if field.IsExported() && field.Tag.Get("json") != "-" {
 			names = append(names, field.Name)
 		}
 	}

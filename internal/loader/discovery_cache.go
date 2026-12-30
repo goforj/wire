@@ -36,10 +36,15 @@ func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
 func DiscoverGeneration[T any](ctx context.Context, req PackageLoadRequest, generator string, options any) (*CachedRequest[T], error) {
-	return discover[T](ctx, goListRequest{
+	sourceOnly := ModeFromEnv(req.Env) == ModeAuto && nativeDeclarationSizes(req.Env)
+	cache, err := discover[T](ctx, goListRequest{
 		WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
-		SkipCompiled: true,
+		SkipCompiled: true, sourceOnly: sourceOnly,
 	}, generator, options)
+	if err == nil && sourceOnly && len(cache.snapshot.meta) > 0 {
+		cache.snapshot.sourceOnly = hasExternalImports(cache.snapshot.meta, detectModuleRoot(req.WD))
+	}
+	return cache, err
 }
 
 // discover asks Go for a new selection only when the inputs that determine
@@ -96,7 +101,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v4", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v5", generator, options, cachepolicy.ModeLabel(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
 	})
@@ -191,18 +196,30 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 	dir, name := filepath.Dir(path), filepath.Base(path)
 	for i := range c.inputs.Dirs {
 		d := &c.inputs.Dirs[i]
-		if d.Path == dir && !slices.Contains(d.Entries, name) {
-			digest := sha256.Sum256(content)
-			d.Output, d.Expected = name, hex.EncodeToString(digest[:])
-			return
+		if d.Path != dir {
+			continue
 		}
+		if idx := slices.Index(d.Entries, name); idx >= 0 {
+			// An existing injector can be absent after a clean. Its old bytes also
+			// remain valid after a diff until generation replaces them.
+			i := slices.IndexFunc(c.inputs.Files, func(f sourceInput) bool { return f.Path == path && f.Role == ignored })
+			if i < 0 || len(c.inputs.Files[i].Content) != sha256.Size {
+				return
+			}
+			d.Observed = hex.EncodeToString([]byte(c.inputs.Files[i].Content))
+			c.inputs.Files = slices.Delete(c.inputs.Files, i, i+1)
+			d.Entries = slices.Delete(d.Entries, idx, idx+1)
+		}
+		digest := sha256.Sum256(content)
+		d.Output, d.Expected = name, hex.EncodeToString(digest[:])
+		return
 	}
 }
 
 // Store publishes all records atomically so concurrent readers cannot mix
 // output from one edit with package metadata from another.
 func (c *CachedRequest[T]) Store(results []T) error {
-	if c.path == "" {
+	if c.path == "" || c.snapshot.sourceOnly && len(results) == 0 {
 		return nil
 	}
 	dir := filepath.Dir(c.path)

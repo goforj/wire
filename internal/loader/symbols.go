@@ -46,8 +46,8 @@ type declarationBundle struct {
 	Data  []byte
 }
 
-// useDeclarations uses the toolchain's importer for its own compiler format.
-// Only the local bundle is written and read by the same version of x/tools.
+// useDeclarations checks fresh imports once. On edits, the importer shares
+// identities with the local declarations restored from the same request.
 func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
 	d := req.Discovery
 	var checked map[string]bool
@@ -58,6 +58,16 @@ func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
 			checked = make(map[string]bool, len(d.localTypes.Paths))
 			for _, path := range d.localTypes.Paths {
 				checked[path] = true
+			}
+		}
+	}
+	if req.sourceOnly() {
+		for path, m := range l.meta {
+			if m == nil || m.Error != nil {
+				return unsupportedError{reason: "incomplete package selection for " + path}
+			}
+			if path != "unsafe" && !isLocalSourcePackage(l.workspace, m) && len(m.Declarations) == 0 {
+				return l.checkSourceGraph()
 			}
 		}
 	}
@@ -145,6 +155,9 @@ func (l *customTypedGraphLoader) importDeclarations(path string) (*types.Package
 	if p := l.typesPkgs[path]; p != nil && p.Complete() {
 		return p, nil
 	}
+	if m := l.meta[path]; m != nil && len(m.Declarations) > 0 {
+		return gcexportdata.Read(bytes.NewReader(m.Declarations), l.fset, l.typesPkgs, path)
+	}
 	return l.compiler.Import(path)
 }
 
@@ -206,7 +219,7 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required, ch
 		if m == nil || m.Error != nil {
 			return nil, unsupportedError{reason: "compiler could not validate " + path}
 		}
-		unbuilt := m.Export == "" && path != "unsafe"
+		unbuilt := m.Export == "" && len(m.Declarations) == 0 && path != "unsafe"
 		if unbuilt && !canCheckLocalSource(workspace, m) {
 			return nil, unsupportedError{reason: "missing compiler export for " + path}
 		}

@@ -1,0 +1,146 @@
+// Copyright 2026 The Wire Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loader
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/sumdb/dirhash"
+)
+
+// dependencyFixture builds the same download records used by a module proxy,
+// without relying on the developer's cache or a network connection.
+func dependencyFixture(t *testing.T, manifest string) (*moduleGraph, *goListModule) {
+	t.Helper()
+	req := moduleRequest(t, ".")
+	cache := t.TempDir()
+	g, err := newModuleGraph(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.moduleCache = cache
+	g.external["example.org/lib"] = true
+	if err := g.manifest.AddRequire("example.org/lib", "v1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	m := &goListModule{Path: "example.org/lib", Version: "v1.0.0",
+		Dir:   filepath.Join(cache, "example.org/lib@v1.0.0"),
+		GoMod: filepath.Join(cache, "cache/download/example.org/lib/@v/v1.0.0.mod")}
+	writeTestFile(t, m.GoMod, manifest)
+	writeTestFile(t, strings.TrimSuffix(m.GoMod, ".mod")+".ziphash", "h1:fixture")
+	writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package lib\nconst X = 42\n")
+	writeTestFile(t, filepath.Join(m.Dir, "lib_test.go"), "package lib_test\nimport _ \"ignored.example/pkg\"\n")
+	hash, err := dirhash.Hash1([]string{"go.mod"}, func(string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewBufferString(manifest)), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(req.WD, "go.sum"), fmt.Sprintf("example.org/lib v1.0.0 h1:fixture\nexample.org/lib v1.0.0/go.mod %s\n", hash))
+	return g, m
+}
+
+// TestDependencySelection requires Go to resolve every ambiguous selection.
+// Direct reads are limited to complete downloads pinned in the project's sums.
+func TestDependencySelection(t *testing.T) {
+	const manifest = "module example.org/lib\n\ngo 1.25.0\n"
+	g, m := dependencyFixture(t, manifest)
+	if err := g.loadDependencies(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.packages[m.Path]; got == nil || got.Dir != m.Dir || got.Name != "lib" || !got.DepOnly || len(got.GoFiles) != 1 || len(got.Imports) != 0 || got.Export != "" {
+		t.Fatalf("dependency: %+v", got)
+	}
+	for _, test := range []struct {
+		name, contents, message string
+	}{
+		{"malformed", "invalid go.mod", "unsupported dependency manifest"},
+		{"wrong module", "module example.org/different\n", "unsupported dependency manifest"},
+		{"needs newer Go", "module example.org/lib\ngo 1.99.0\n", "requires newer Go"},
+		{"conflicting requirement", manifest + "require example.org/lib v1.2.0\n", "ambiguous version"},
+		{"partial", manifest, "incomplete download"},
+		{"invalid sum", manifest, "invalid go.sum entry"},
+		{"conflicting sum", manifest, "conflicting go.sum entries"},
+		{"wrong archive", manifest, "mismatched module checksum"},
+		{"changed manifest", manifest, "unverified go.mod"},
+		{"old main", manifest, "requires Go version selection"},
+		{"unknown module", manifest, "missing requirement"},
+		{"local cycle", manifest, "dependency imports local"},
+		{"main package", manifest, "unsupported dependency"},
+		{"overlap", manifest, "overlapping module roots"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g, m := dependencyFixture(t, test.contents)
+			sum := filepath.Join(g.main.Dir, "go.sum")
+			prefix := strings.TrimSuffix(m.GoMod, ".mod")
+			switch test.name {
+			case "partial":
+				writeTestFile(t, prefix+".partial", "")
+			case "invalid sum":
+				writeTestFile(t, sum, "malformed\n")
+			case "conflicting sum":
+				writeTestFile(t, sum, "example.org/lib v1.0.0 h1:sum1\nexample.org/lib v1.0.0 h1:sum2\n")
+			case "wrong archive":
+				writeTestFile(t, prefix+".ziphash", "h1:modified")
+			case "changed manifest":
+				writeTestFile(t, m.GoMod, manifest+"// changed\n")
+			case "old main":
+				g.manifest.Go = &modfile.Go{Version: "1.20"}
+			case "unknown module":
+				g.manifest.Require = nil
+			case "local cycle":
+				writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package lib\nimport _ \"example.org/app\"\n")
+			case "main package":
+				writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package main\n")
+			case "overlap":
+				if err := g.manifest.AddRequire("example.org", "v1.0.0"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(g.moduleCache, "example.org@v1.0.0/lib"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := g.loadDependencies(t.Context()); err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("wanted %q, got %v", test.message, err)
+			}
+		})
+	}
+}
+
+// TestReplacementMetadata verifies Go selects the replacement while Wire
+// obtains the declarations without requesting a compiled archive.
+func TestReplacementMetadata(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib => ./replacement\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+	writeTestFile(t, filepath.Join(req.WD, "replacement/go.mod"), "module example.org/lib\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(req.WD, "replacement/lib.go"), "package lib\n")
+	meta, err := listModule(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := meta["example.org/lib"]
+	if m == nil || m.Module == nil || m.Module.Replace == nil || m.Export != "" || len(m.GoFiles) != 1 {
+		t.Fatalf("replacement: %+v", m)
+	}
+}

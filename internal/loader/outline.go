@@ -1,0 +1,247 @@
+// Copyright 2026 The Wire Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loader
+
+import (
+	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"os"
+	"strconv"
+	"time"
+)
+
+// readDeclarations retains imported types, method sets and initializers for
+// checking local code. Only the local packages can contribute injector bodies.
+func (l *customTypedGraphLoader) readDeclarations(n *sourcePackage) ([]*ast.File, error) {
+	start := time.Now()
+	m := n.meta
+	files := make([]*ast.File, 0, len(m.GoFiles))
+	for _, path := range m.GoFiles {
+		before := time.Now()
+		src, err := os.ReadFile(path)
+		n.read += time.Since(before)
+		if err != nil {
+			return nil, err
+		}
+		if len(m.GoFiles) == 1 {
+			src = outlineByteData(src)
+		}
+		file, err := parser.ParseFile(l.fset, path, src, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+				fn.Body.List = nil
+			}
+		}
+		files = append(files, file)
+	}
+	l.selectPublic(m, files)
+	n.parse = time.Since(start) - n.read
+	return files, nil
+}
+
+// pruneImports drops imports used only by omitted declarations. Dot imports
+// may supply unqualified names and must remain in scope.
+func (l *customTypedGraphLoader) pruneImports(m *packageMeta, f *ast.File) {
+	needed := make(map[string]bool)
+	ast.Inspect(f, func(n ast.Node) bool {
+		if expr, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := expr.X.(*ast.Ident); ok {
+				needed[id.Name] = true
+			}
+		}
+		return true
+	})
+	f.Imports = nil
+	for _, decl := range f.Decls {
+		g, ok := decl.(*ast.GenDecl)
+		if !ok || g.Tok != token.IMPORT {
+			continue
+		}
+		selected := g.Specs[:0]
+		for _, s := range g.Specs {
+			imp := s.(*ast.ImportSpec)
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			name := path
+			if imp.Name != nil {
+				name = imp.Name.Name
+			} else if dep := l.meta[resolvedImportTarget(m, path)]; dep != nil {
+				name = dep.Name
+			}
+			if name == "." || needed[name] {
+				selected = append(selected, s)
+				f.Imports = append(f.Imports, imp)
+			}
+		}
+		g.Specs = selected
+	}
+	kept := f.Decls[:0]
+	for _, decl := range f.Decls {
+		if g, ok := decl.(*ast.GenDecl); ok && g.Tok == token.IMPORT && len(g.Specs) == 0 {
+			continue
+		}
+		kept = append(kept, decl)
+	}
+	f.Decls = kept
+}
+
+// selectPublic retains the transitive declarations required by exported package objects.
+func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File) {
+	index := map[string][]ast.Decl{}
+	todo := []ast.Decl{}
+	seen := map[ast.Decl]bool{}
+	add := func(decl ast.Decl) {
+		if !seen[decl] {
+			todo = append(todo, decl)
+			seen[decl] = true
+		}
+	}
+	catalog := func(name string, decl ast.Decl) {
+		if name != "_" {
+			index[name] = append(index[name], decl)
+			if ast.IsExported(name) {
+				add(decl)
+			}
+		}
+	}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				for _, sp := range d.Specs {
+					switch v := sp.(type) {
+					case *ast.ValueSpec:
+						for _, id := range v.Names {
+							catalog(id.Name, decl)
+						}
+					case *ast.TypeSpec:
+						catalog(v.Name.Name, decl)
+						// A method declared on a private alias belongs to its
+						// underlying receiver, even through an alias chain.
+						if v.Assign.IsValid() {
+							add(decl)
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					catalog(d.Name.Name, decl)
+					continue
+				}
+				if len(d.Recv.List) == 0 {
+					add(decl)
+					continue
+				}
+				x := d.Recv.List[0].Type
+			receiver:
+				for {
+					switch t := x.(type) {
+					case *ast.StarExpr:
+						x = t.X
+					case *ast.ParenExpr:
+						x = t.X
+					case *ast.IndexExpr:
+						x = t.X
+					case *ast.IndexListExpr:
+						x = t.X
+					case *ast.Ident:
+						catalog(t.Name, decl)
+						break receiver
+					default:
+						add(decl)
+						break receiver
+					}
+				}
+			default:
+				add(decl)
+			}
+		}
+	}
+	for i := 0; i < len(todo); i++ {
+		ast.Inspect(todo[i], func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name != "_" {
+				// A single receiver can have hundreds of methods. Each name
+				// needs to contribute its declarations only once.
+				decls := index[id.Name]
+				delete(index, id.Name)
+				for _, decl := range decls {
+					add(decl)
+				}
+			}
+			return true
+		})
+	}
+	for _, f := range files {
+		kept := f.Decls[:0]
+		for _, d := range f.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT || seen[d] {
+				kept = append(kept, d)
+			}
+		}
+		f.Decls = kept
+		l.pruneImports(m, f)
+	}
+}
+
+// outlineByteData skips large generated assets only for a single []byte
+// variable with literal byte values. Array lengths and other initializers
+// can affect types, so unrecognized source must go through the parser.
+func outlineByteData(src []byte) []byte {
+	if len(src) < 65536 || bytes.Contains(src, []byte("//go:")) || bytes.Contains(src, []byte("//line ")) || bytes.Contains(src, []byte("/*line ")) {
+		return src
+	}
+	file := token.NewFileSet().AddFile("", -1, len(src))
+	var s scanner.Scanner
+	s.Init(file, src, func(token.Position, string) {}, 0)
+	var start int
+	for i, want := range []token.Token{token.PACKAGE, token.IDENT, token.SEMICOLON, token.VAR, token.IDENT, token.ASSIGN, token.LBRACK, token.RBRACK, token.IDENT, token.LBRACE} {
+		pos, tok, name := s.Scan()
+		if tok != want || i == 8 && name != "byte" || i == 4 && name == "byte" {
+			return src
+		}
+		start = file.Offset(pos) + 1
+	}
+	if s.ErrorCount != 0 {
+		return src
+	}
+	skip := func(i int) int {
+		for i < len(src) {
+			switch src[i] {
+			case ' ', '\n', '\r', '\t':
+				i++
+			default:
+				return i
+			}
+		}
+		return i
+	}
+	hex := func(c byte) bool { return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' }
+	i := skip(start)
+	for i+5 <= len(src) && src[i] == '0' && src[i+1] == 'x' && hex(src[i+2]) && hex(src[i+3]) && src[i+4] == ',' {
+		i = skip(i + 5)
+	}
+	if i >= len(src) || src[i] != '}' || skip(i+1) != len(src) {
+		return src
+	}
+	return append(src[:start], src[i:]...)
+}
