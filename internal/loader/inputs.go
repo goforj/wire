@@ -77,16 +77,16 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		if m == nil || m.Error != nil {
 			return inputs, false
 		}
-		if m.DepOnly && localSourceModule(m.Module) == nil && !isLocalSourcePackage(root, m) {
+		if m.DepOnly && localSourceModule(m.Module) == nil && !isWorkspacePackage(root, m.Dir) {
 			continue
 		}
 		// Go resolves the package through its import directory. Watching only
 		// the resolved files misses a symlink that moves to another checkout.
-		if m.originalDir != "" {
+		if m.ImportDir != "" {
 			if inputs.Links == nil {
 				inputs.Links = make(map[string]string)
 			}
-			inputs.Links[m.originalDir] = m.Dir
+			inputs.Links[m.ImportDir] = m.Dir
 		}
 		// C headers and compiler flags can affect types without a Go edit.
 		if len(m.CgoFiles) > 0 {

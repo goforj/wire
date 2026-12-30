@@ -209,7 +209,7 @@ func Updated() int { return 2 }
 var Set = wire.NewSet(Original)
 `
 	edited := strings.Replace(providers, "NewSet(Original)", "NewSet(Updated)", 1)
-	for _, scenario := range []string{"save", "undo", "symlink", "replacement"} {
+	for _, scenario := range []string{"save", "undo", "symlink", "outside", "replacement"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			app := filepath.Join(root, "app")
@@ -258,10 +258,13 @@ func Build() int { wire.Build(dep.Set); return 0 }
 					t.Errorf("want %s (hit=%v), got hit=%v\n%s", want, hit, reused, results[0].Content)
 				}
 			}
-			if scenario == "symlink" || scenario == "replacement" {
+			if scenario == "symlink" || scenario == "outside" || scenario == "replacement" {
 				point := func(name, source string) {
 					t.Helper()
 					target := filepath.Join(filepath.Dir(dir), name)
+					if scenario == "outside" {
+						target = filepath.Join(root, name)
+					}
 					writeAppShapeFile(t, filepath.Join(target, "dep.go"), source)
 					if scenario == "replacement" {
 						writeAppShapeFile(t, filepath.Join(target, "go.mod"), "module example.org/app/dep\n\ngo 1.25.0\n")
@@ -279,6 +282,11 @@ func Build() int { wire.Build(dep.Set); return 0 }
 				point("second", edited)
 				check("Updated", false)
 				check("Updated", true)
+				// An edit through the link must retain the local package identity
+				// after Wire restores the cached package graph.
+				writeAppShapeFile(t, filepath.Join(dir, "dep.go"), providers)
+				check("Original", false)
+				check("Original", true)
 				return
 			}
 			file := filepath.Join(dir, "dep.go")

@@ -123,7 +123,7 @@ func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, er
 		}
 		canonicalizeStart := time.Now()
 		if dir := canonicalLoaderPath(meta.Dir); dir != meta.Dir {
-			meta.originalDir, meta.Dir = meta.Dir, dir
+			meta.ImportDir, meta.Dir = meta.Dir, dir
 		}
 		for i, name := range meta.GoFiles {
 			if !filepath.IsAbs(name) {

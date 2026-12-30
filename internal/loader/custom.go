@@ -42,7 +42,8 @@ func (e unsupportedError) Error() string { return e.reason }
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
 	sourceChanged bool
-	originalDir   string
+	// ImportDir preserves the path Go selected when Dir resolves through a symlink.
+	ImportDir string `json:"-"`
 	// Declarations holds the checked API of a direct import on a cached edit.
 	Declarations    []byte `json:"-"`
 	ImportPath      string
@@ -813,6 +814,9 @@ func isLocalSourcePackage(workspaceRoot string, meta *packageMeta) bool {
 	mod := localSourceModule(meta.Module)
 	if mod == nil {
 		return false
+	}
+	if meta.ImportDir != "" && isWorkspacePackage(mod.Dir, meta.ImportDir) {
+		return true
 	}
 	return isWorkspacePackage(canonicalLoaderPath(mod.Dir), meta.Dir)
 }
