@@ -110,14 +110,19 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	if err := validateGenerateCommand(opts.GenerateCommand); err != nil {
 		return nil, []error{err}
 	}
+	cacheCandidates, cached, discovery, ok := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
+	if ok {
+		return cached, nil
+	}
 	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
-		decls, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
-			WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
+		pkgs, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
+			Discovery: discovery, WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
 		})
 		if err == nil {
-			results := generatePackages(ctx, decls.Packages, opts, decls.Reserved)
+			results := generatePackages(ctx, pkgs, opts)
 			if completeInjectors(results) {
 				debugf(ctx, "generate.loader=declarations")
+				writeGenerateOutputCache(cacheCandidates, results)
 				return results, nil
 			}
 			debugf(ctx, "generate.declarations=incomplete")
@@ -128,33 +133,31 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 			return nil, []error{err}
 		}
 	}
-	cacheCandidates, cached, discovery, ok := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
-	if ok {
-		return cached, nil
-	}
 	loadStart := time.Now()
 	pkgs, errs := load(ctx, wd, env, opts.Tags, patterns, discovery)
 	logTiming(ctx, "generate.load", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
 	}
-	generated := generatePackages(ctx, pkgs, opts, nil)
+	generated := generatePackages(ctx, pkgs, opts)
 	writeGenerateOutputCache(cacheCandidates, generated)
 	return generated, nil
 }
 
 // completeInjectors defers diagnostics and empty targets to the full package graph.
 func completeInjectors(results []GenerateResult) bool {
+	hasContent := false
 	for _, result := range results {
-		if len(result.Errs) != 0 || len(result.Content) == 0 {
+		hasContent = hasContent || len(result.Content) > 0
+		if len(result.Errs) != 0 {
 			return false
 		}
 	}
-	return len(results) != 0
+	return hasContent
 }
 
 // generatePackages shares the solver and renderer between both loading paths.
-func generatePackages(ctx context.Context, pkgs []*packages.Package, opts *GenerateOptions, reserved map[string]map[string]bool) []GenerateResult {
+func generatePackages(ctx context.Context, pkgs []*packages.Package, opts *GenerateOptions) []GenerateResult {
 	generated := make([]GenerateResult, len(pkgs))
 	for i, pkg := range pkgs {
 		pkgStart := time.Now()
@@ -168,7 +171,6 @@ func generatePackages(ctx context.Context, pkgs []*packages.Package, opts *Gener
 		}
 		generated[i].OutputPath = filepath.Join(outDir, opts.PrefixOutputFile+"wire_gen.go")
 		g := newGen(pkg)
-		g.reserved = reserved[pkg.PkgPath]
 		oc := newObjectCache([]*packages.Package{pkg})
 		injectorStart := time.Now()
 		injectorFiles, genErrs := generateInjectors(oc, g, pkg)
@@ -321,7 +323,6 @@ type importInfo struct {
 
 // gen is the file-wide generator state.
 type gen struct {
-	reserved    map[string]bool
 	pkg         *packages.Package
 	buf         bytes.Buffer
 	imports     map[string]importInfo
@@ -620,9 +621,6 @@ func (g *gen) qualifyImport(name, path string) string {
 }
 
 func (g *gen) nameInFileScope(name string) bool {
-	if g.reserved[name] {
-		return true
-	}
 	for _, other := range g.imports {
 		if other.name == name {
 			return true

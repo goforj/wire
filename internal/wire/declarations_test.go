@@ -74,7 +74,7 @@ import (
 }
 `
 	write("app/wire.go", prefix+injector)
-	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=", "WIRE_LOADER_MODE=auto", "WIRE_CACHE_DIR="+filepath.Join(root, "cache"))
+	env := append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "WIRE_OUTPUT_CACHE=0", "WIRE_LOADER_MODE=auto", "WIRE_CACHE_DIR="+filepath.Join(root, "cache"))
 	generate := func(pattern, mode string, fast bool) []byte {
 		t.Helper()
 		used := false
@@ -96,10 +96,34 @@ import (
 	if _, err := os.Stat(filepath.Join(root, "cache")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected cache access: %v", err)
 	}
-	for _, other := range [][]byte{generate("./...", "auto", true), generate("example.com/di/app", "auto", true), generate("./app", "fallback", false)} {
+	for _, other := range [][]byte{generate("example.com/di/app", "auto", true), generate("./app", "fallback", false)} {
 		if !bytes.Equal(got, other) {
 			t.Fatalf("output mismatch:\n%s\n%s", got, other)
 		}
+	}
+	// Warm output and discovery separately before changing only a function body.
+	warm := append(env, "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+	for range 2 {
+		results, errs := Generate(t.Context(), root, warm, []string{"./app"}, nil)
+		if len(errs) != 0 || len(results) != 1 || !bytes.Equal(results[0].Content, got) {
+			t.Fatalf("warm generation failed: %v", errs)
+		}
+	}
+	write("app/other.go", `package app
+var server int
+type Handler interface {Serve()}
+func broken() int {return "wrong"}
+`)
+	if _, errs := Generate(t.Context(), root, warm, []string{"./app"}, nil); len(errs) == 0 || !strings.Contains(fmt.Sprint(errs), "wrong") {
+		t.Fatalf("cached discovery missed invalid body: %v", errs)
+	}
+	write("app/other.go", `package app
+var server int
+type Handler interface {Serve()}
+`)
+	write("bad/bad.go", "package bad\nvar Bad = missing\n")
+	if _, errs := Generate(t.Context(), root, env, []string{"./..."}, nil); len(errs) == 0 || !strings.Contains(fmt.Sprint(errs), "missing") {
+		t.Fatalf("wildcard missed invalid sibling: %v", errs)
 	}
 	for _, name := range []string{"NewServer", "ProvideServer"} {
 		write("service/service.go", strings.ReplaceAll(service, "NewServer", name))
@@ -139,7 +163,7 @@ import (
 	write("service/service.go", service)
 	write("app/wire.go", prefix+`func Init() *svc.Server {di.Build(di.Struct(new(svc.Server),"*"),di.Value(42));return nil}
 `)
-	if !bytes.Equal(generate("./app", "auto", false), generate("./app", "fallback", false)) {
+	if !bytes.Equal(generate("./app", "auto", true), generate("./app", "fallback", false)) {
 		t.Fatal("field-based generation mismatch")
 	}
 	write("app/wire.go", `//go:build wireinject
@@ -154,7 +178,7 @@ type Data struct { X int64 }
 const Size = layout.Sizeof(*new(Data))
 func Bytes() [Size]byte { return [Size]byte{} }
 `)
-	src := generate("./app", "auto", false)
+	src := generate("./app", "auto", true)
 	if !bytes.Equal(src, generate("./app", "fallback", false)) || !bytes.Contains(src, []byte("[8]byte")) {
 		t.Fatalf("incorrect layout:\n%s", src)
 	}
@@ -172,8 +196,8 @@ var server int
 type Handler interface {Serve()}
 func broken() int {return "wrong"}
 `)
-	if !bytes.Equal(got, generate("./app", "auto", true)) {
-		t.Fatal("unrelated body changed generated output")
+	if _, errs := Generate(t.Context(), root, env, []string{"./app"}, nil); len(errs) == 0 || !strings.Contains(fmt.Sprint(errs), "wrong") {
+		t.Fatalf("invalid function body passed generation: %v", errs)
 	}
 	if _, errs := Load(t.Context(), root, env, "", []string{"./app"}); len(errs) == 0 || !strings.Contains(fmt.Sprint(errs), "wrong") {
 		t.Fatalf("strict check missed invalid return: %v", errs)

@@ -44,7 +44,7 @@ func (e unsupportedError) Error() string { return e.reason }
 
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
-	syntax          []*ast.File
+	fromCache       bool
 	ImportPath      string
 	Name            string
 	Dir             string
@@ -82,6 +82,7 @@ type customValidator struct {
 }
 
 type customTypedGraphLoader struct {
+	source           map[string]bool
 	workspace        string
 	ctx              context.Context
 	env              []string
@@ -467,7 +468,16 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		pkg = packageStub(l.fset, meta)
 		l.packages[path] = pkg
 	}
-	needFullState := isTarget || isLocal || packageImportsWire(meta)
+	if l.source != nil && !l.source[path] {
+		// All imports share one importer so aliases, generics and method sets keep their identities.
+		typed, err := l.importer.Import(path)
+		if err != nil {
+			return nil, fmt.Errorf("import declarations for %s: %w", path, err)
+		}
+		pkg.Types = typed
+		return pkg, nil
+	}
+	needFullState := l.source != nil || isTarget || isLocal || packageImportsWire(meta)
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -488,11 +498,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 			needFullState = true
 		}
 	}
-	files := meta.syntax
-	var parseErrs []packages.Error
-	if files == nil {
-		files, parseErrs = l.parseFiles(metaFiles(meta), isLocal)
-	}
+	files, parseErrs := l.parseFiles(metaFiles(meta), isLocal)
 	pkg.Errors = append(pkg.Errors, parseErrs...)
 	if len(files) == 0 {
 		appendPackageMetaError(pkg, meta)
@@ -572,7 +578,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Types = tpkg
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
-	if meta.syntax != nil && len(typeErrors) > 0 {
+	if l.source != nil && len(pkg.Errors) > 0 {
 		return nil, unsupportedError{reason: "incomplete declaration graph"}
 	}
 	if needFullState && !isLocal {
@@ -585,7 +591,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 }
 
 func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isLocal bool) artifactPolicy {
-	if meta.syntax != nil || !loaderArtifactEnabled(l.env) || isTarget {
+	if l.source != nil || !loaderArtifactEnabled(l.env) || isTarget {
 		return artifactPolicy{}
 	}
 	if !isLocal && packageImportsWire(meta) {

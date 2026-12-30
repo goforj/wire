@@ -15,65 +15,69 @@
 package loader
 
 import (
-	"os"
-	"path/filepath"
-	"strings"
+	"reflect"
+	"runtime"
 	"testing"
 )
 
-// TestDeclarationBuildSupported verifies that file selection is delegated when Go controls it.
-func TestDeclarationBuildSupported(t *testing.T) {
+// TestDeclarationSources protects re-exported provider sets and local edits.
+func TestDeclarationSources(t *testing.T) {
 	root := t.TempDir()
-	for _, v := range []string{"GOFLAGS=-tags=other", "GOARCH=other", "GOOS=other", "CGO_ENABLED=other", "GO111MODULE=off", "GOWORK=custom.work"} {
-		if declarationBuildSupported(root, []string{v}) {
-			t.Errorf("accepted %s", v)
-		}
+	meta := map[string]*packageMeta{
+		"app":                    {Export: "app", Imports: []string{"sets", "lib", "ordinary"}},
+		"sets":                   {Export: "sets", Imports: []string{"definitions"}},
+		"definitions":            {Export: "definitions", Imports: []string{"github.com/goforj/wire"}},
+		"github.com/goforj/wire": {Export: "marker"},
+		"lib":                    {Export: "lib", Imports: []string{"mutable"}},
+		"mutable":                {Export: "mutable", Dir: root},
+		"ordinary":               {Export: "ordinary"},
+		"unsafe":                 {},
 	}
-	if err := os.WriteFile(filepath.Join(root, "go.work"), nil, 0644); err != nil {
-		t.Fatal(err)
+	want := map[string]bool{"app": true, "sets": true, "definitions": true}
+	got, err := sourcePackages(meta, root)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("live source: %v, %v", got, err)
 	}
-	if declarationBuildSupported(root, nil) {
-		t.Fatal("missed parent workspace")
-	}
-	if !declarationBuildSupported(root, []string{"GOWORK=off", "GOFLAGS=-p=4"}) {
-		t.Fatal("explicit single-module build rejected")
+	meta["mutable"].fromCache = true
+	want["lib"], want["mutable"] = true, true
+	got, err = sourcePackages(meta, root)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("cached source: %v, %v", got, err)
 	}
 }
 
-// TestDeclarationFallback checks that incomplete inputs never reach the solver.
+// TestDeclarationFallback requires authoritative metadata before using exports.
 func TestDeclarationFallback(t *testing.T) {
 	root := t.TempDir()
-	write := func(name, body string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("go.mod", "module example.org/app\n\ngo 1.25.0\n")
-	for _, tc := range []struct{ name, pattern, src, reason string }{
-		{"absolute", root, "", "nonlocal pattern"},
-		{"partial", "./app...", "", "partial wildcard"},
-		{"parent", "./../other", "", "outside module"},
-		{"empty", ".", "var unused int", "requires full declaration analysis"},
-		{"duplicate", ".", "var a int\nvar a int", "duplicate package declaration"},
-		{"cgo", ".", `import "C"`, "requires full imports"},
-		{"dot", ".", `import . "github.com/goforj/wire"`, "requires full imports"},
-		{"bad import", ".", `import "../other"`, "invalid import path"},
-		{"method", ".", "import \"github.com/goforj/wire\"\nfunc (a A) Inject(){wire.Build()}", "additional declarations"},
-		{"blank", ".", "import \"github.com/goforj/wire\"\nvar _ = 1\nfunc Inject(){wire.Build()}", "blank declaration"},
-		{"alignment", ".", `import (u "unsafe"; "github.com/goforj/wire")
-func Inject() [u.Alignof(*new(Data))]byte {wire.Build()}`, "requires full declaration analysis"},
-		{"offset", ".", `import ("unsafe"; "github.com/goforj/wire")
-func Inject() [unsafe.Offsetof(d.Field)]byte {wire.Build()}`, "requires full declaration analysis"},
-		{"legacy", ".", "import \"github.com/goforj/wire\"\nfunc Inject(){wire.Build((App{}))}", "requires full declaration analysis"},
-		{"fields", ".", "import \"github.com/goforj/wire\"\nfunc Inject(){wire.Build(wire.FieldsOf(new(App),\"*\"))}", "requires full declaration analysis"},
+	for name, m := range map[string]*packageMeta{
+		"nil entry":              nil,
+		"missing export":         {},
+		"compiler error":         {Export: "pkg", Error: &goListError{Err: "bad body"}},
+		"local cgo":              {Export: "pkg", Dir: root, CgoFiles: []string{"native.go"}},
+		"external cgo with sets": {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, CgoFiles: []string{"native.go"}},
+		"remapped":               {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, ImportMap: map[string]string{"foo": "vendor/foo"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			write("app.go", "package app\n"+tc.src+"\n")
-			_, err := LoadInjectorDeclarations(t.Context(), PackageLoadRequest{WD: root, Env: []string{"GOWORK=off"}, Patterns: []string{tc.pattern}})
-			if err == nil || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("got %v, want %s", err, tc.reason)
+		t.Run(name, func(t *testing.T) {
+			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root); err == nil {
+				t.Fatal("expected full loader")
 			}
 		})
+	}
+}
+
+// TestDeclarationTargetSizes prevents a cache miss from changing array lengths.
+func TestDeclarationTargetSizes(t *testing.T) {
+	for _, tc := range []struct {
+		env  []string
+		want bool
+	}{
+		{[]string{"GOENV=off"}, true},
+		{[]string{"GOENV=custom"}, false},
+		{[]string{"GOARCH=" + runtime.GOARCH}, true},
+		{[]string{"GOARCH=other", "GOENV=off"}, false},
+	} {
+		if got := nativeDeclarationSizes(tc.env); got != tc.want {
+			t.Errorf("%v: got %t, want %t", tc.env, got, tc.want)
+		}
 	}
 }

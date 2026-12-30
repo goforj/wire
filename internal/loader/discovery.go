@@ -27,6 +27,7 @@ import (
 )
 
 type goListRequest struct {
+	Fresh        bool
 	WD           string
 	Env          []string
 	Tags         string
@@ -38,14 +39,21 @@ type goListRequest struct {
 // runGoList preserves source classifications across live and cached package discovery.
 func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
 	cacheReadStart := time.Now()
-	if cached, ok := readDiscoveryCache(req); ok {
-		logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
-		logDuration(ctx, "loader.discovery.golist.wall", 0)
-		logDuration(ctx, "loader.discovery.decode.wall", 0)
-		logDuration(ctx, "loader.discovery.canonicalize.wall", 0)
-		logDuration(ctx, "loader.discovery.cache_build.wall", 0)
-		logDuration(ctx, "loader.discovery.cache_write.wall", 0)
-		return cached, nil
+	if !req.Fresh {
+		if cached, ok := readDiscoveryCache(req); ok {
+			for _, m := range cached {
+				if m != nil {
+					m.fromCache = true
+				}
+			}
+			logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
+			logDuration(ctx, "loader.discovery.golist.wall", 0)
+			logDuration(ctx, "loader.discovery.decode.wall", 0)
+			logDuration(ctx, "loader.discovery.canonicalize.wall", 0)
+			logDuration(ctx, "loader.discovery.cache_build.wall", 0)
+			logDuration(ctx, "loader.discovery.cache_write.wall", 0)
+			return cached, nil
+		}
 	}
 	logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
 	args := []string{"list", "-json", "-e", "-export"}
@@ -121,6 +129,10 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 		canonicalizeDuration += time.Since(canonicalizeStart)
 		copyMeta := meta
 		out[meta.ImportPath] = &copyMeta
+	}
+	if req.Fresh {
+		logDuration(ctx, "loader.declarations.golist.wall", goListDuration)
+		return out, nil
 	}
 	cacheBuildStart := time.Now()
 	entry, err := buildDiscoveryCacheEntry(req, out)

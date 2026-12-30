@@ -54,7 +54,7 @@ func FuzzDeclarationParity(f *testing.F) {
 					used = true
 				}
 			})
-			env := append(os.Environ(), "GOWORK=off", "GOFLAGS=", "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0")
+			env := append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0")
 			out, errs := Generate(ctx, root, env, []string{"."}, nil)
 			if len(errs) != 0 || len(out) != 1 || len(out[0].Errs) != 0 || len(out[0].Content) == 0 {
 				t.Fatalf("seed %d (%s): %v %+v", seed, mode, errs, out)
