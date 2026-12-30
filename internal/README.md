@@ -10,6 +10,8 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, and vendoring can require `go list -deps` to select packages. For generation, this step requests file and import metadata without asking Go to compile the dependencies.
 
+When Wire asks Go to select files, it sets `GODEBUG=goindex=0` for the child process. Go's directory index can reuse old build constraints if a checkout preserves file sizes and timestamps. Reading those constraints again can slow package selection. The setting leaves your shell and other Go commands unchanged.
+
 ## How Wire checks types
 
 [source.go](./loader/source.go) schedules each required package once and shares its types across importers. For example, if an injector imports `time` and a provider returns an alias of `time.Time`, both references must resolve to the same type.

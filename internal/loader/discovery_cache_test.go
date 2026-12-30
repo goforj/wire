@@ -2,8 +2,10 @@ package loader
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +189,111 @@ func TestRequestModuleReplacement(t *testing.T) {
 			}
 			if in.validate() != rediscover {
 				t.Fatal("reused the previous local replacement")
+			}
+		})
+	}
+}
+
+// TestPackageSelectionEnv keeps caller settings intact even when a library
+// client supplies a shared environment with spare capacity or repeated keys.
+func TestPackageSelectionEnv(t *testing.T) {
+	t.Setenv("GODEBUG", "gctrace=0")
+	if got := envValue(packageSelectionEnv(nil), "GODEBUG"); got != "gctrace=0,goindex=0" {
+		t.Fatalf("inherited GODEBUG = %q", got)
+	}
+	if got := packageSelectionEnv([]string{}); !slices.Equal(got, []string{"GODEBUG=goindex=0"}) {
+		t.Fatalf("empty environment became %q", got)
+	}
+	shared := []string{"GODEBUG=gctrace=1", "GOOS=linux", "GODEBUG=goindex=1,gctrace=0", "unrelated"}
+	before := slices.Clone(shared)
+	got := packageSelectionEnv(shared[:3])
+	want := []string{"GOOS=linux", "GODEBUG=goindex=1,gctrace=0,goindex=0"}
+	if !slices.Equal(got, want) || !slices.Equal(shared, before) || os.Getenv("GODEBUG") != "gctrace=0" {
+		t.Fatalf("child = %q, caller = %q, process = %q", got, shared, os.Getenv("GODEBUG"))
+	}
+}
+
+// TestRestoredBuildTags primes Go's directory index, then swaps the active
+// provider without changing either file's size or modification time.
+func TestRestoredBuildTags(t *testing.T) {
+	for _, scenario := range []string{"cached", "fresh", "driver", "wildcard", "workspace", "replacement", "legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			req := moduleRequest(t, "./providers")
+			req.sourceOnly = true
+			req.Env = append(req.Env, "GOFLAGS=-trimpath", "GODEBUG=goindex=1", "WIRE_CACHE_DIR="+t.TempDir())
+			path := "example.org/app/providers"
+			switch scenario {
+			case "wildcard":
+				req.Patterns = []string{"./..."}
+				writeTestFile(t, filepath.Join(req.WD, "root.go"), "package app\n")
+			case "workspace":
+				work := filepath.Join(req.WD, "go.work")
+				writeTestFile(t, work, "go 1.25.0\n\nuse .\n")
+				req.Env = append(req.Env, "GOFLAGS=", "GOWORK="+work)
+			case "replacement":
+				req.Patterns = []string{"."}
+				req.Env = append(req.Env, "GOFLAGS=")
+				path = "example.org/lib/providers"
+				writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\n\ngo 1.25.0\nrequire example.org/lib v0.0.0\nreplace example.org/lib => ./lib\n")
+				writeTestFile(t, filepath.Join(req.WD, "root.go"), "package app\nimport _ \"example.org/lib/providers\"\n")
+				writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\n\ngo 1.25.0\n")
+			}
+			dir := filepath.Join(req.WD, "providers")
+			if scenario == "replacement" {
+				dir = filepath.Join(req.WD, "lib/providers")
+			}
+			write := func(name, tag string) {
+				t.Helper()
+				file := filepath.Join(dir, name)
+				directive := "//go:build "
+				if scenario == "legacy" {
+					directive = "// +build "
+				}
+				writeTestFile(t, file, directive+tag+"wireinject\n\npackage providers\n")
+				stamp := time.Unix(1000000000, 0)
+				if err := os.Chtimes(file, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "wildcard" {
+				write("first.go", " ")
+			}
+			write("next.go", "!")
+			prime := exec.CommandContext(t.Context(), "go", "list", "-e", "-tags=wireinject", path)
+			prime.Dir, prime.Env = req.WD, req.Env
+			if out, err := prime.CombinedOutput(); err != nil {
+				t.Fatalf("prime file selection: %v\n%s", err, out)
+			}
+			if scenario == "cached" || scenario == "workspace" {
+				meta, err := runGoList(t.Context(), req)
+				if err != nil || meta[path] == nil || len(meta[path].GoFiles) != 1 || filepath.Base(meta[path].GoFiles[0]) != "first.go" {
+					t.Fatalf("initial file selection: %v, %v", meta, err)
+				}
+			}
+			if scenario != "wildcard" {
+				write("first.go", "!")
+			}
+			write("next.go", " ")
+			var files []string
+			if scenario == "driver" {
+				result, err := LoadPackages(t.Context(), PackageLoadRequest{
+					WD: req.WD, Env: req.Env, Patterns: req.Patterns,
+					LoaderMode: ModeFallback, Mode: packages.NeedName | packages.NeedFiles,
+				})
+				if err != nil || len(result.Packages) != 1 {
+					t.Fatalf("load providers: %v, %v", result, err)
+				}
+				files = result.Packages[0].GoFiles
+			} else {
+				req.Fresh = scenario == "fresh"
+				meta, err := runGoList(t.Context(), req)
+				if err != nil || meta[path] == nil {
+					t.Fatalf("discover providers: %v, %v", meta, err)
+				}
+				files = meta[path].GoFiles
+			}
+			if len(files) != 1 || filepath.Base(files[0]) != "next.go" {
+				t.Fatalf("stale provider selection after tag swap: %v", files)
 			}
 		})
 	}

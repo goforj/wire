@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -69,6 +70,28 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 	return goList(ctx, req)
 }
 
+// packageSelectionEnv asks Go to read build constraints from disk. Its
+// directory index can select stale files after a checkout preserves sizes
+// and timestamps. Limit the setting to the child process selecting packages.
+func packageSelectionEnv(env []string) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	out := make([]string, 0, len(env)+1)
+	var debug string
+	for _, setting := range env {
+		if value, ok := strings.CutPrefix(setting, "GODEBUG="); ok {
+			debug = value
+			continue
+		}
+		out = append(out, setting)
+	}
+	if debug != "" {
+		debug += ","
+	}
+	return append(out, "GODEBUG="+debug+"goindex=0")
+}
+
 // goList can resolve workspace, replacement and vendor layouts without
 // asking the compiler to build archives just to discover the selected files.
 func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
@@ -89,11 +112,10 @@ func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, er
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = req.WD
-	if len(req.Env) > 0 {
-		cmd.Env = req.Env
-	} else {
-		cmd.Env = os.Environ()
+	if len(req.Env) == 0 {
+		req.Env = os.Environ()
 	}
+	cmd.Env = packageSelectionEnv(req.Env)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout

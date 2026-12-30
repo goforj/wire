@@ -57,7 +57,7 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 		Context:    ctx,
 		Mode:       req.Mode,
 		Dir:        req.WD,
-		Env:        req.Env,
+		Env:        packageSelectionEnv(req.Env),
 		BuildFlags: []string{"-tags=wireinject"},
 		Fset:       req.Fset,
 	}
