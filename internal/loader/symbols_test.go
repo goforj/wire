@@ -39,18 +39,18 @@ func TestDeclarationSources(t *testing.T) {
 		"unsafe":                 {},
 	}
 	want := map[string]bool{"app": true, "sets": true, "definitions": true}
-	got, err := sourcePackages(meta, root, nil)
+	got, err := sourcePackages(meta, root, nil, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("live source: %v, %v", got, err)
 	}
 	meta["mutable"].sourceChanged = true
 	want["lib"], want["mutable"] = true, true
-	got, err = sourcePackages(meta, root, nil)
+	got, err = sourcePackages(meta, root, nil, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("cached source: %v, %v", got, err)
 	}
 	meta["mutable"] = &packageMeta{Dir: root, GoFiles: []string{"local.go"}}
-	got, err = sourcePackages(meta, root, nil)
+	got, err = sourcePackages(meta, root, nil, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("unbuilt dependency and its importers: %v, %v", got, err)
 	}
@@ -72,7 +72,7 @@ func TestDeclarationFallback(t *testing.T) {
 		"remapped":               {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, ImportMap: map[string]string{"foo": "vendor/foo"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root, nil); err == nil {
+			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root, nil, nil); err == nil {
 				t.Fatal("expected full loader")
 			}
 		})
@@ -81,12 +81,19 @@ func TestDeclarationFallback(t *testing.T) {
 
 // TestDeclarationTargetSizes prevents a cache miss from changing array lengths.
 func TestDeclarationTargetSizes(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "goenv")
+	writeTestFile(t, config, "GOPRIVATE=example.org\n")
+	override := config + ".arch"
+	writeTestFile(t, override, "GOPRIVATE=example.org\nGOARCH=386\n")
 	for _, tc := range []struct {
 		env  []string
 		want bool
 	}{
 		{[]string{"GOENV=off"}, true},
 		{[]string{"GOENV=custom"}, false},
+		{[]string{"GOENV=" + config}, true},
+		{[]string{"GOENV=" + override}, false},
+		{[]string{"GOENV=" + override, "GOARCH=" + runtime.GOARCH}, true},
 		{[]string{"GOARCH=" + runtime.GOARCH}, true},
 		{[]string{"GOARCH=other", "GOENV=off"}, false},
 	} {
@@ -142,9 +149,9 @@ func TestVersionedTargetBodies(t *testing.T) {
 	}
 }
 
-// TestDeclarationBuildPlan exercises Go's real build cache, including a stale
-// importer. A missing local export requires body checking, never a root stub.
-func TestDeclarationBuildPlan(t *testing.T) {
+// TestDeclarationModuleSources ensures a previous build cannot hide edits
+// in local package bodies, even when only one importer has changed.
+func TestDeclarationModuleSources(t *testing.T) {
 	dir := canonicalLoaderPath(t.TempDir())
 	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n\ngo 1.25.0\n")
 	const root = "example.org/app"
@@ -188,9 +195,9 @@ func TestDeclarationBuildPlan(t *testing.T) {
 	req.Env = append(env, "WIRE_LOADER_MODE=custom")
 	list(true, true)
 	req.Env = env
-	list(true, true)
+	list(false, false)
 	writeTestFile(t, main, "package app\nimport \"example.org/app/dep\"\nvar V = dep.New() + 1\n")
-	list(false, true)
+	list(false, false)
 	writeTestFile(t, src, "package dep\nfunc New() int { return \"wrong\" }\n")
 	if _, err := check(list(false, false)); err == nil {
 		t.Fatal("invalid dependency body accepted during declaration analysis")
@@ -220,13 +227,58 @@ func TestDeclarationMissingExternalExport(t *testing.T) {
 	}
 }
 
-// TestDeclarationCanceledPlan prevents a canceled request from retrying with
-// a real build when the plan cannot complete.
-func TestDeclarationCanceledPlan(t *testing.T) {
+// TestDeclarationCanceledDiscovery prevents a canceled source walk from
+// retrying the same request with the full Go loader.
+func TestDeclarationCanceledDiscovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	req := goListRequest{WD: t.TempDir(), Env: []string{"GOENV=off"}, Patterns: []string{"."}, SkipCompiled: true}
 	if _, err := listPackages(ctx, req); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
+
+// TestDeclarationInvalidBundle rejects unreadable types before a stale package
+// can appear in the graph, even if the surrounding request decoded correctly.
+func TestDeclarationInvalidBundle(t *testing.T) {
+	req := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nvar V = 1\n")
+	meta, err := listModule(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &DiscoverySnapshot{meta: meta, cacheTypes: true, localTypes: []byte{0xff}}
+	load := PackageLoadRequest{WD: req.WD, Env: req.Env, Discovery: d}
+	if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes != nil {
+		t.Fatalf("invalid bundle survived: %v", err)
+	}
+	if _, err := LoadInjectorDeclarations(t.Context(), load); err != nil || len(d.localTypes) == 0 {
+		t.Fatalf("could not reconstruct declarations: %v", err)
+	}
+}
+
+// TestDeclarationImports verifies compiler exports share one package identity
+// and that missing or unreadable declarations cannot mask a loading error.
+func TestDeclarationImports(t *testing.T) {
+	req := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport \"cmp\"\nvar Value = cmp.Or(0,1)\n")
+	meta, err := listModule(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}, meta)
+	first, err := l.importDeclarations("cmp")
+	if err != nil || first.Scope().Lookup("Or") == nil {
+		t.Fatalf("cannot read cmp.Or: %v", err)
+	}
+	if again, err := l.importDeclarations("cmp"); err != nil || again != first {
+		t.Fatalf("different type identity on repeated import: %v", err)
+	}
+	meta["removed"] = &packageMeta{Export: filepath.Join(req.WD, "missing")}
+	meta["invalid"] = &packageMeta{Export: filepath.Join(req.WD, "app.go")}
+	for _, path := range []string{"missing", "example.org/app", "removed", "invalid"} {
+		if _, err := l.importDeclarations(path); err == nil {
+			t.Fatalf("accepted invalid export for %q", path)
+		}
 	}
 }

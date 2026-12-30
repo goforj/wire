@@ -1,0 +1,236 @@
+// Copyright 2026 The Wire Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loader
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// moduleRequest creates a native module that can be selected independently
+// of the developer's workspace and build flags.
+func moduleRequest(t *testing.T, patterns ...string) goListRequest {
+	t.Helper()
+	dir := canonicalLoaderPath(t.TempDir())
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n\ngo 1.25.0\n")
+	return goListRequest{WD: dir, Patterns: patterns, SkipCompiled: true, Env: append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=", "WIRE_LOADER_MODE=auto")}
+}
+
+// TestDeclarationModuleSelection compares all selected packages and files
+// against Go, including the distinction between roots and dependencies.
+func TestDeclarationModuleSelection(t *testing.T) {
+	req := moduleRequest(t, "./app")
+	req.Tags = "extra"
+	files := map[string]string{
+		"app/wire.go":                    "//go:build wireinject\n\npackage app\nimport \"example.org/app/lib\"\nvar Value = lib.New()\n",
+		"app/wire_gen.go":                "//go:build !wireinject\n\npackage app\nvar Bad = nope\n",
+		"lib/lib.go":                     "package lib\nimport \"cmp\"\nfunc New() int { return cmp.Or(Feature, 1) }\n",
+		"lib/feature.go":                 "//go:build extra\n\npackage lib\nconst Feature=3\n",
+		"lib/other.go":                   "//go:build !extra\n\npackage lib\nconst Feature=0\n",
+		"lib/os_" + runtime.GOOS + ".go": "package lib\n",
+		"lib/lib_test.go":                "package lib_test\n",
+		"lib/_hidden.go":                 "package wrong\n",
+		"other/other.go":                 "package other\n",
+		"other/testdata/skip.go":         "package skip\n",
+		"other/_test/skip.go":            "package skip\n",
+		"other/.test/skip.go":            "package skip\n",
+		"nested/go.mod":                  "module example.org/nested\n",
+		"nested/skip.go":                 "package skip\n",
+	}
+	for name, src := range files {
+		writeTestFile(t, filepath.Join(req.WD, name), src)
+	}
+	for _, patterns := range [][]string{{"./app"}, {"./..."}, {"./app", "./lib"}, {"./other/..."}} {
+		req.Patterns = patterns
+		got, err := listModule(t.Context(), req)
+		if err != nil {
+			t.Fatalf("%v: %v", patterns, err)
+		}
+		want, err := goList(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%v: got %d packages, want %d", patterns, len(got), len(want))
+		}
+		for path, ref := range want {
+			m := got[path]
+			if m == nil || m.Name != ref.Name || m.Dir != ref.Dir || m.DepOnly != ref.DepOnly || !slices.Equal(m.GoFiles, ref.GoFiles) || !slices.Equal(m.Imports, ref.Imports) || !reflect.DeepEqual(m.Module, ref.Module) {
+				t.Fatalf("%v: package %q differs: got %+v, want %+v", patterns, path, m, ref)
+			}
+			if m.Module != nil && m.Module.Main {
+				if m.Export != "" {
+					t.Fatalf("loaded compiler export for local source %s", path)
+				}
+			} else if m.Export != ref.Export {
+				t.Fatalf("wrong compiler export for %s", path)
+			}
+		}
+	}
+}
+
+// TestDeclarationModuleFallback keeps unsupported file selection under the
+// Go command, even when a local directory would appear to match.
+func TestDeclarationModuleFallback(t *testing.T) {
+	for _, test := range []struct {
+		name, pattern, env, file, content string
+	}{
+		{"parent", "../...", "", "", ""},
+		{"import path", "example.org/app", "", "", ""},
+		{"partial wildcard", "./ap...", "", "", ""},
+		{"named file", "./app.go", "", "", ""},
+		{"missing directory", "./missing/...", "", "", ""},
+		{"empty wildcard", "./empty/...", "", "empty/empty.md", ""},
+		{"nested root", "./nested", "", "nested/go.mod", "module example.org/nested\n"},
+		{"vendor", ".", "", "vendor/modules.txt", ""},
+		{"nested vendor package", "./...", "", "lib/vendor/file.go", "package vendor\n"},
+		{"ignored directory", "./...", "", "go.mod", "module example.org/app\ngo 1.25.0\nignore ./hidden\n"},
+		{"overlapping target", "./lib", "", "go.mod", "module example.org/app\ngo 1.25.0\nrequire example.org/app/lib v0.1.0\n"},
+		{"private import", ".", "", "app.go", "package app\nimport _ \"example.org/app/lib/internal/a\"\n"},
+		{"standard internal", ".", "", "app.go", "package app\nimport _ \"internal/abi\"\n"},
+		{"vendored import", ".", "", "app.go", "package app\nimport _ \"example.org/app/lib/vendor/a\"\n"},
+		{"bad module", ".", "", "go.mod", "not a module\n"},
+		{"workspace", ".", "GOWORK=auto", "go.work", "go 1.25.0\nuse .\n"},
+		{"flag", ".", "GOFLAGS=-tags=other", "", ""},
+		{"different platform", ".", "GOOS=plan9", "", ""},
+		{"cgo", ".", "CGO_ENABLED=1", "app.go", "package app\nimport \"C\"\n"},
+		{"missing source", "./foo", "", "foo/other.txt", ""},
+		{"missing import", ".", "", "app.go", "package app\nimport _ \"notapackage\"\n"},
+		{"main dependency", ".", "", "cmd/main.go", "package main\nfunc main() {}\n"},
+		{"invalid local import", ".", "", "app.go", "package app\nimport _ \"./other\"\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := moduleRequest(t, test.pattern)
+			writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+			if test.name == "main dependency" {
+				writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/app/cmd\"\n")
+			}
+			if test.file != "" {
+				writeTestFile(t, filepath.Join(req.WD, test.file), test.content)
+			}
+			if test.env != "" {
+				req.Env = append(req.Env, test.env)
+			}
+			if _, err := listModule(t.Context(), req); err == nil {
+				t.Fatal("unsupported request bypassed Go selection")
+			}
+		})
+	}
+}
+
+// TestDeclarationModuleBoundary routes submodules through Go without treating
+// unrelated paths that share their first few letters as external imports.
+func TestDeclarationModuleBoundary(t *testing.T) {
+	req := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), `module example.org/app
+go 1.25.0
+require example.org/app/lib v0.1.0
+replace example.org/app/lib => ./external
+`)
+	writeTestFile(t, filepath.Join(req.WD, "external/go.mod"), "module example.org/app/lib\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(req.WD, "external/helper/h.go"), "package helper\n")
+	writeTestFile(t, filepath.Join(req.WD, "library/file.go"), "package library\n")
+	writeTestFile(t, filepath.Join(req.WD, "internal/a/lib.go"), "package a\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), `package app
+import (
+	_ "example.org/app/lib/helper"
+	_ "example.org/app/library"
+	_ "example.org/app/internal/a"
+)
+`)
+	meta, err := listModule(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"example.org/app", "example.org/app/library", "example.org/app/internal/a"} {
+		if m := meta[name]; m == nil || !m.Module.Main || m.Export != "" {
+			t.Fatalf("expected local source for %s, got %+v", name, m)
+		}
+	}
+	if m := meta["example.org/app/lib/helper"]; m == nil || !m.DepOnly || m.Export == "" || m.Module.Replace == nil {
+		t.Fatalf("unresolved module replacement: %+v", m)
+	}
+}
+
+// TestDeclarationModuleSymlink leaves package aliases to the Go command.
+func TestDeclarationModuleSymlink(t *testing.T) {
+	req := moduleRequest(t, "./dir/lib")
+	dest := t.TempDir()
+	writeTestFile(t, filepath.Join(dest, "lib/lib.go"), "package lib\n")
+	if err := os.Symlink(dest, filepath.Join(req.WD, "dir")); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	if _, err := listModule(t.Context(), req); err == nil {
+		t.Fatal("walked a package with a symlinked parent")
+	}
+}
+
+// TestDeclarationModuleCPU prevents go/build from silently using the host's
+// feature tags for a different target CPU requested by a library caller.
+func TestDeclarationModuleCPU(t *testing.T) {
+	req := moduleRequest(t, ".")
+	switch runtime.GOARCH {
+	case "amd64":
+		req.Env = append(req.Env, "GOAMD64=v3")
+	case "arm64":
+		req.Env = append(req.Env, "GOARM64=v8.3")
+	default:
+		t.Skip("no alternate CPU fixture for this architecture")
+	}
+	if _, err := newModuleGraph(t.Context(), req); err == nil {
+		t.Fatal("ignored custom architecture tags")
+	}
+}
+
+// TestDeclarationModuleTags keeps Go's diagnostic for mixed tag separators.
+func TestDeclarationModuleTags(t *testing.T) {
+	req := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	req.Tags = "first,second"
+	var fallback bool
+	ctx := WithTiming(t.Context(), func(key string, _ time.Duration) {
+		fallback = fallback || strings.HasPrefix(key, "loader.discovery.full=")
+	})
+	_, want := goList(t.Context(), req)
+	_, got := listPackages(ctx, req)
+	if !fallback || want == nil || got == nil || got.Error() != want.Error() {
+		t.Fatalf("fallback=%t, got %v, want %v", fallback, got, want)
+	}
+}
+
+// TestDeclarationModuleCancel ensures cancellation stops queued local work.
+func TestDeclarationModuleCancel(t *testing.T) {
+	req := moduleRequest(t, ".")
+	g, err := newModuleGraph(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.targets(req); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := g.walk(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want cancellation", err)
+	}
+}

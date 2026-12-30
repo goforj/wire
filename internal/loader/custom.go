@@ -79,7 +79,7 @@ type customTypedGraphLoader struct {
 	parseFile        ParseFileFunc
 	packages         map[string]*packages.Package
 	typesPkgs        map[string]*types.Package
-	importer         types.Importer
+	reusable         map[string]*types.Package
 	loading          map[string]bool
 	isLocalCache     map[string]bool
 	artifactPrefetch map[string]artifactPrefetchEntry
@@ -157,7 +157,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
-		if err := l.useCompilerDeclarations(req.SourcePackages); err != nil {
+		if err := l.useDeclarations(req); err != nil {
 			return nil, err
 		}
 	} else {
@@ -183,6 +183,9 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 			return nil, err
 		}
 		roots = append(roots, root)
+	}
+	if len(l.reusable) > 0 {
+		l.saveDeclarations(req.Discovery)
 	}
 	l.stats.rootLoad = time.Since(start)
 	logTypedLoadStats(ctx, stage, l.stats)
@@ -242,16 +245,16 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	}
 	if l.source != nil && !l.source[path] {
 		// All imports share one importer so aliases, generics and method sets keep their identities.
-		typed, err := l.importer.Import(path)
+		typed, err := l.importDeclarations(path)
 		if err != nil {
 			return nil, fmt.Errorf("import declarations for %s: %w", path, err)
 		}
 		pkg.Types = typed
 		return pkg, nil
 	}
-	// Checking an unbuilt dependency still validates its bodies. Only roots and
-	// Wire expressions need per-expression maps. Re-exported sets are handled below.
-	needFullState := isTarget || packageImportsWire(meta) || l.source == nil && isLocal
+	// Wildcards include ordinary roots. Check their bodies without retaining
+	// expression maps unless they define or re-export a Wire marker.
+	needFullState := packageImportsWire(meta) || isTarget && !isLocal || l.source == nil && isLocal
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -358,6 +361,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Errors = append(pkg.Errors, typeErrors...)
 	if l.source != nil && len(pkg.Errors) > 0 {
 		return nil, unsupportedError{reason: "incomplete declaration graph"}
+	}
+	if l.reusable != nil && !needFullState && meta.Export == "" && l.canReuseImports(meta) {
+		l.reusable[path] = tpkg
 	}
 	if needFullState && !isLocal {
 		artifact = artifactPolicy{}

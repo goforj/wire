@@ -22,15 +22,16 @@ import (
 // CachedRequest keeps one validated package selection per request. The caller
 // owns the result type, so the loader need not import the generator.
 type CachedRequest[T any] struct {
-	path    string
-	meta    map[string]*packageMeta
-	inputs  discoveryInputs
-	Results []T
+	path     string
+	snapshot DiscoverySnapshot
+	inputs   discoveryInputs
+	Results  []T
 }
 
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
-	return &DiscoverySnapshot{meta: c.meta}
+	c.snapshot.cacheTypes = c.path != ""
+	return &c.snapshot
 }
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
@@ -64,7 +65,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	if err != nil {
 		return nil, err
 	}
-	c = &CachedRequest[T]{meta: meta}
+	c = &CachedRequest[T]{}
+	c.snapshot.meta = meta
 	if path != "" {
 		start = time.Now()
 		if inputs, ok := captureInputs(req, meta); ok {
@@ -94,7 +96,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v2", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v3", generator, options, cachepolicy.ModeLabel(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
 	})
@@ -167,10 +169,13 @@ func readRequest[T any](path string) *CachedRequest[T] {
 	if state == unchanged && len(c.Results) > 0 {
 		return c
 	}
-	if dec.Decode(&c.meta) != nil || len(c.meta) == 0 {
+	if dec.Decode(&c.snapshot.meta) != nil || len(c.snapshot.meta) == 0 {
 		return nil
 	}
-	c.inputs.markChanges(c.meta)
+	if dec.Decode(&c.snapshot.localTypes) != nil {
+		return nil
+	}
+	c.inputs.markChanges(c.snapshot.meta)
 	switch state {
 	case regenerate:
 		c.Results = nil
@@ -211,7 +216,11 @@ func (c *CachedRequest[T]) Store(results []T) error {
 	defer os.Remove(f.Name())
 	sum := sha256.New()
 	enc := gob.NewEncoder(io.MultiWriter(f, sum))
-	for _, record := range []any{c.inputs, results, c.meta} {
+	bundle := c.snapshot.localTypes
+	if len(results) == 0 {
+		bundle = nil
+	}
+	for _, record := range []any{c.inputs, results, c.snapshot.meta, bundle} {
 		if err := enc.Encode(record); err != nil {
 			f.Close()
 			return err

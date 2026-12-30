@@ -127,7 +127,13 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 		in.Dirs = append(in.Dirs, dm)
 		for _, name := range dm.Entries {
 			path := filepath.Join(dir, name)
-			if strings.HasSuffix(name, "/") {
+			if name == "vendor/" {
+				// Go can match the package named vendor itself. Observe its
+				// files without walking the vendored dependencies below it.
+				if !dirs[path] {
+					dirs[path] = false
+				}
+			} else if strings.HasSuffix(name, "/") {
 				pending = append(pending, path)
 			} else if strings.HasSuffix(name, ".go") {
 				in.Files = append(in.Files, sourceInput{Path: path, Role: files[path]})
@@ -260,7 +266,7 @@ func (in *discoveryInputs) validate() cacheState {
 	return in.checkSources(true)
 }
 
-// markChanges remembers all edits since Go wrote the export data. A second
+// markChanges remembers all edits since the last package selection. A second
 // edit elsewhere must not resurrect an older declaration from the first file.
 func (in *discoveryInputs) markChanges(meta map[string]*packageMeta) {
 	dirs := make(map[string]bool)
@@ -375,7 +381,7 @@ func statDiscoveryDir(path string, recursive bool) (discoveryDirMeta, bool) {
 		}
 		switch {
 		case e.IsDir():
-			if recursive && name != "vendor" && name != "testdata" {
+			if recursive && name != "testdata" {
 				m.Entries = append(m.Entries, name+"/")
 			}
 		case name == "go.mod", strings.HasSuffix(name, ".go") && (recursive || !strings.HasSuffix(name, "_test.go")):

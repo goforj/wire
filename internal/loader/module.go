@@ -1,0 +1,341 @@
+// Copyright 2026 The Wire Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loader
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"go/build"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+)
+
+type moduleGraph struct {
+	main     *goListModule
+	nested   []string
+	build    build.Context
+	packages map[string]*packageMeta
+	pending  []*packageMeta
+	external map[string]bool
+}
+
+// listModule keeps local packages out of the Go build graph. The Go command
+// still resolves module versions and compiler exports for imports outside it.
+func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
+	start := time.Now()
+	graph, err := newModuleGraph(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := graph.targets(req); err != nil {
+		return nil, err
+	}
+	if err := graph.walk(ctx); err != nil {
+		return nil, err
+	}
+	logTiming(ctx, "loader.discovery.module.wall", start)
+	logInt(ctx, "loader.discovery.module.packages", len(graph.packages))
+	logInt(ctx, "loader.discovery.external.imports", len(graph.external))
+	if len(graph.external) > 0 {
+		req.Patterns = slices.Sorted(maps.Keys(graph.external))
+		deps, err := goList(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		for path, m := range deps {
+			if m.Error != nil || m.Module != nil && m.Module.Main || graph.packages[path] != nil || !m.DepOnly && m.Name == "main" {
+				return nil, fmt.Errorf("external import requires Go resolution: %s", path)
+			}
+			m.DepOnly = true
+			graph.packages[path] = m
+			delete(graph.external, path)
+		}
+		if len(graph.external) > 0 {
+			return nil, fmt.Errorf("unresolved external imports")
+		}
+	}
+	return graph.packages, nil
+}
+
+// newModuleGraph asks for the effective toolchain and build settings once.
+// A different toolchain can select different release and experiment tags.
+func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error) {
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOMOD", "GOWORK", "GOVERSION",
+		"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64")
+	cmd.Dir = req.WD
+	if len(req.Env) > 0 {
+		cmd.Env = req.Env
+	}
+	data, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	var env struct {
+		GOMOD, GOWORK, GOVERSION, GOOS, GOARCH               string
+		CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64 string
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, err
+	}
+	if env.GOMOD == "" || env.GOMOD == os.DevNull || env.GOWORK != "" && env.GOWORK != "off" {
+		return nil, fmt.Errorf("outside a single module")
+	}
+	if env.GOVERSION != runtime.Version() || env.GOOS != runtime.GOOS || env.GOARCH != runtime.GOARCH || env.GOEXPERIMENT != "" {
+		return nil, fmt.Errorf("non-native build")
+	}
+	// A library caller may pass a build environment distinct from the one
+	// go/build used at process startup. Delegate non-default CPU variants.
+	if env.GOAMD64 != "" && env.GOAMD64 != "v1" || env.GOARM64 != "" && env.GOARM64 != "v8.0" ||
+		slices.Contains(build.Default.ToolTags, "amd64.v2") || slices.Contains(build.Default.ToolTags, "arm64.v8.1") {
+		return nil, fmt.Errorf("custom architecture tags")
+	}
+	for _, opt := range strings.Fields(env.GOFLAGS) {
+		if !strings.HasPrefix(opt, "-p=") && opt != "-mod=mod" && opt != "-mod=readonly" {
+			return nil, fmt.Errorf("custom build flags")
+		}
+	}
+	root := canonicalLoaderPath(filepath.Dir(env.GOMOD))
+	if _, err := os.Stat(filepath.Join(root, "vendor")); !os.IsNotExist(err) {
+		return nil, fmt.Errorf("vendor directory")
+	}
+	data, err = os.ReadFile(env.GOMOD)
+	if err != nil {
+		return nil, err
+	}
+	file, err := modfile.Parse(env.GOMOD, data, nil)
+	if err != nil || file.Module == nil || module.CheckPath(file.Module.Mod.Path) != nil {
+		return nil, fmt.Errorf("unrecognized module")
+	}
+	if len(file.Ignore) != 0 {
+		return nil, fmt.Errorf("module ignore directives")
+	}
+	path := file.Module.Mod.Path
+	var nested []string
+	for _, dep := range file.Require {
+		if strings.HasPrefix(dep.Mod.Path, path+"/") {
+			nested = append(nested, dep.Mod.Path)
+		}
+	}
+	if strings.ContainsAny(req.Tags, ",\"'") {
+		return nil, fmt.Errorf("complex build tags")
+	}
+	bc := build.Default
+	bc.GOOS, bc.GOARCH, bc.CgoEnabled = env.GOOS, env.GOARCH, env.CGO_ENABLED == "1"
+	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(req.Tags)...)
+	return &moduleGraph{
+		main:     &goListModule{Path: path, Dir: root, Main: true, GoMod: filepath.Join(root, "go.mod")},
+		nested:   nested,
+		build:    bc,
+		packages: make(map[string]*packageMeta),
+		external: make(map[string]bool),
+	}, nil
+}
+
+// targets expands local directory patterns only. Go owns named files,
+// partial wildcards, and patterns that cross module boundaries.
+func (g *moduleGraph) targets(req goListRequest) error {
+	for _, pattern := range req.Patterns {
+		if pattern != "." && !strings.HasPrefix(pattern, "./") {
+			return fmt.Errorf("non-directory pattern")
+		}
+		pattern, wildcard := strings.CutSuffix(pattern, "/...")
+		if strings.Contains(pattern, "...") || strings.HasSuffix(pattern, ".go") {
+			return fmt.Errorf("complex package pattern")
+		}
+		dir := filepath.Join(canonicalLoaderPath(req.WD), pattern)
+		if !isWorkspacePackage(g.main.Dir, dir) {
+			return fmt.Errorf("outside module")
+		}
+		if !wildcard {
+			if err := g.target(dir); err != nil {
+				return err
+			}
+			continue
+		}
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			name := d.Name()
+			if path == dir {
+				return nil
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
+					return filepath.SkipDir
+				}
+				// A package named vendor can itself match a wildcard, even
+				// though vendored packages below it generally do not.
+				if name == "vendor" {
+					return fmt.Errorf("wildcard includes a vendor directory")
+				}
+				if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+					return filepath.SkipDir
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			} else if strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+				return g.target(filepath.Dir(path))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if len(g.pending) == 0 {
+		return fmt.Errorf("no local packages")
+	}
+	return nil
+}
+
+// target records all roots before following imports so wildcard siblings
+// keep their own result slots even when one imports another.
+func (g *moduleGraph) target(dir string) error {
+	rel, err := filepath.Rel(g.main.Dir, dir)
+	if err != nil {
+		return err
+	}
+	path := g.main.Path
+	if rel != "." {
+		path += "/" + filepath.ToSlash(rel)
+	}
+	return g.add(path, false)
+}
+
+// add queues each local package once. External paths become the arguments
+// to a single export request, regardless of how many files import them.
+func (g *moduleGraph) add(path string, dep bool) error {
+	if g.packages[path] != nil || g.external[path] {
+		return nil
+	}
+	if module.CheckImportPath(path) != nil || strings.Contains(path, "...") || path == "all" || path == "std" || path == "cmd" {
+		return fmt.Errorf("unsupported import %q", path)
+	}
+	if !g.local(path) {
+		if !dep {
+			return fmt.Errorf("target in another module: %s", path)
+		}
+		g.external[path] = true
+		return nil
+	}
+	dir := filepath.Join(g.main.Dir, filepath.FromSlash(strings.TrimPrefix(path, g.main.Path)))
+	m := &packageMeta{ImportPath: path, Dir: dir, Module: g.main, DepOnly: dep}
+	g.packages[path] = m
+	g.pending = append(g.pending, m)
+	return nil
+}
+
+// local leaves submodules to Go, even when their import paths share the
+// main module's prefix. Go can detect ambiguous imports and replacements.
+func (g *moduleGraph) local(path string) bool {
+	if path != g.main.Path && !strings.HasPrefix(path, g.main.Path+"/") {
+		return false
+	}
+	for _, mod := range g.nested {
+		if path == mod || strings.HasPrefix(path, mod+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// walk reads independent package directories concurrently. Only the calling
+// goroutine mutates the graph between levels of the import tree.
+func (g *moduleGraph) walk(ctx context.Context) error {
+	for len(g.pending) > 0 {
+		batch := g.pending
+		g.pending = nil
+		n := min(len(batch), runtime.GOMAXPROCS(0), 8)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				for j := i; j < len(batch); j += n {
+					if err := ctx.Err(); err != nil {
+						errs[i] = err
+						return
+					}
+					if err := g.selectFiles(batch[j]); err != nil {
+						errs[i] = err
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+		for _, m := range batch {
+			for _, imp := range m.Imports {
+				if err := g.add(imp, true); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// selectFiles uses Go's build constraints and filename rules. Native packages
+// and nested modules need extra information from the Go command.
+func (g *moduleGraph) selectFiles(m *packageMeta) error {
+	for dir := m.Dir; dir != g.main.Dir; dir = filepath.Dir(dir) {
+		if dir == filepath.Dir(dir) {
+			return fmt.Errorf("package outside module: %s", m.ImportPath)
+		}
+		if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unresolved package directory: %s", dir)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); !os.IsNotExist(err) {
+			return fmt.Errorf("nested module at %s", dir)
+		}
+	}
+	pkg, err := g.build.ImportDir(m.Dir, 0)
+	if err != nil {
+		return err
+	}
+	if len(pkg.CgoFiles)+len(pkg.SwigFiles)+len(pkg.SwigCXXFiles) > 0 || pkg.Name == "main" && m.DepOnly {
+		return fmt.Errorf("unsupported local package %s", m.ImportPath)
+	}
+	for _, imp := range pkg.Imports {
+		if i := strings.LastIndex("/"+imp+"/", "/internal/"); i >= 0 && (i == 0 || !strings.HasPrefix(m.ImportPath+"/", imp[:i])) {
+			return fmt.Errorf("restricted internal import: %s", imp)
+		}
+		if strings.Contains("/"+imp, "/vendor/") {
+			return fmt.Errorf("vendored import: %s", imp)
+		}
+	}
+	m.Name, m.Imports = pkg.Name, pkg.Imports
+	for _, name := range pkg.GoFiles {
+		m.GoFiles = append(m.GoFiles, filepath.Join(m.Dir, name))
+	}
+	return nil
+}

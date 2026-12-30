@@ -15,17 +15,21 @@
 package loader
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"go/importer"
-	"io"
+	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+
+	"golang.org/x/tools/go/gcexportdata"
 )
 
-// LoadInjectorDeclarations checks Wire expressions and unbuilt local packages
-// from source. Only current compiler exports can replace source checking.
+// LoadInjectorDeclarations checks Wire expressions and changed local dependencies
+// from source, sharing type identities with previously checked declarations.
 func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadResult, error) {
 	if !nativeDeclarationSizes(r.Env) {
 		return nil, unsupportedError{reason: "target sizes require the existing loader"}
@@ -33,31 +37,99 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*Packa
 	return loadPackagesCustom(ctx, r, true)
 }
 
-// useCompilerDeclarations keeps one importer for all ordinary dependencies
-// so aliases and method sets refer to the same type identities.
-func (l *customTypedGraphLoader) useCompilerDeclarations(required map[string]bool) error {
-	source, err := sourcePackages(l.meta, l.workspace, required)
+// useDeclarations shares one type identity per path. Cached declarations and
+// compiler exports follow the same invalidation rule for source edits.
+func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
+	var checked map[string]bool
+	if d := req.Discovery; d != nil && d.cacheTypes {
+		if len(d.localTypes) == 0 {
+			l.reusable = make(map[string]*types.Package)
+		} else {
+			pkgs, err := gcexportdata.ReadBundle(bytes.NewReader(d.localTypes), l.fset, l.typesPkgs)
+			if err != nil {
+				d.localTypes = nil
+				return fmt.Errorf("read local declarations: %w", err)
+			}
+			checked = make(map[string]bool, len(pkgs))
+			for _, pkg := range pkgs {
+				checked[pkg.Path()] = true
+			}
+		}
+	}
+	source, err := sourcePackages(l.meta, l.workspace, req.SourcePackages, checked)
 	if err != nil {
 		return err
 	}
+	for path := range source {
+		delete(l.typesPkgs, path)
+		delete(checked, path)
+	}
+	if len(checked) > 0 {
+		logInt(l.ctx, "loader.declarations.reused", len(checked))
+	}
 	l.source = source
-	l.importer = importer.ForCompiler(l.fset, "gc", func(path string) (io.ReadCloser, error) {
-		m := l.meta[path]
-		if m == nil || m.Export == "" || source[path] {
-			return nil, fmt.Errorf("missing compiler declarations for %s", path)
-		}
-		return os.Open(m.Export)
-	})
 	return nil
+}
+
+// saveDeclarations stores ordinary local packages once per package selection.
+// A shared bundle avoids duplicating named types across individual files.
+func (l *customTypedGraphLoader) saveDeclarations(d *DiscoverySnapshot) {
+	pkgs := make([]*types.Package, 0, len(l.reusable))
+	for _, path := range slices.Sorted(maps.Keys(l.reusable)) {
+		pkgs = append(pkgs, l.reusable[path])
+	}
+	var buf bytes.Buffer
+	if err := gcexportdata.WriteBundle(&buf, l.fset, pkgs); err != nil {
+		debugf(l.ctx, "loader.declarations.save_error=%q", err)
+		return
+	}
+	d.localTypes = buf.Bytes()
+}
+
+// importDeclarations shares one type map across compiler exports and local
+// declarations, including partially decoded packages mentioned by aliases.
+func (l *customTypedGraphLoader) importDeclarations(path string) (*types.Package, error) {
+	if p := l.typesPkgs[path]; p != nil && p.Complete() {
+		return p, nil
+	}
+	m := l.meta[path]
+	if m == nil || m.Export == "" || l.source[path] {
+		return nil, fmt.Errorf("missing compiler declarations for %s", path)
+	}
+	f, err := os.Open(m.Export)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := gcexportdata.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	return gcexportdata.Read(data, l.fset, l.typesPkgs, path)
+}
+
+// canReuseImports keeps source-only packages and their importers together.
+// An exported reference to a provider set cannot replace its Wire expression.
+func (l *customTypedGraphLoader) canReuseImports(m *packageMeta) bool {
+	for _, dep := range m.Imports {
+		if l.source[dep] && l.reusable[dep] == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // nativeDeclarationSizes avoids mixing target-specific compiler constants with
 // the host sizes used by the existing source checker after a cached edit.
 func nativeDeclarationSizes(env []string) bool {
+	if len(env) == 0 {
+		env = os.Environ()
+	}
 	if arch := envValue(env, "GOARCH"); arch != "" {
 		return arch == runtime.GOARCH
 	}
-	switch envValue(env, "GOENV") {
+	config := envValue(env, "GOENV")
+	switch config {
 	case "off":
 		return true
 	case "":
@@ -65,11 +137,16 @@ func nativeDeclarationSizes(env []string) bool {
 		if err != nil {
 			return false
 		}
-		_, err = os.Stat(filepath.Join(dir, "go", "env"))
-		return os.IsNotExist(err)
+		config = filepath.Join(dir, "go", "env")
 	default:
-		return false
+		if !filepath.IsAbs(config) {
+			return false
+		}
 	}
+	// Unrelated settings such as GOPRIVATE do not change type sizes. Let
+	// Go interpret architecture overrides rather than parsing its config.
+	data, err := os.ReadFile(config)
+	return os.IsNotExist(err) || err == nil && !bytes.Contains(data, []byte("GOARCH="))
 }
 
 // canCheckLocalSource requires a complete Go file set. External dependencies
@@ -81,7 +158,7 @@ func canCheckLocalSource(workspace string, m *packageMeta) bool {
 // sourcePackages keeps every path between an injector and a Wire marker.
 // Otherwise an imported package could re-export a provider set without its
 // defining expression, or expose a second type identity for a source package.
-func sourcePackages(meta map[string]*packageMeta, workspace string, required map[string]bool) (map[string]bool, error) {
+func sourcePackages(meta map[string]*packageMeta, workspace string, required, checked map[string]bool) (map[string]bool, error) {
 	parents := make(map[string][]string)
 	source := make(map[string]bool)
 	var queue []string
@@ -96,9 +173,9 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required map
 		if len(m.CgoFiles) != 0 && (!m.DepOnly || isLocalSourcePackage(workspace, m)) {
 			return nil, unsupportedError{reason: "local native package " + path}
 		}
-		// An export is stale after any local edit since the last Go listing.
+		// An export is stale after any local edit since the last selection.
 		// Parents of edited packages must share the new source type identities.
-		if unbuilt || packageImportsWire(m) || m.sourceChanged || required[path] {
+		if unbuilt && !checked[path] || packageImportsWire(m) || m.sourceChanged || required[path] {
 			source[path] = true
 			queue = append(queue, path)
 		}
