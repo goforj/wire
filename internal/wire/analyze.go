@@ -529,11 +529,11 @@ func cycleError(fset *token.FileSet, providerMap *typeutil.Map, path []types.Typ
 		t := providerMap.At(typ).(*ProvidedType)
 		if t.IsProvider() {
 			p := t.Provider()
-			issue.Steps = append(issue.Steps, GraphStep{Name: p.Pkg.Name() + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			issue.Steps = append(issue.Steps, GraphStep{Name: p.Pkg.Name() + "." + p.Name, Position: issue.providerPosition(p.Pkg, fset.Position(p.Pos))})
 			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Pkg.Path(), p.Name)
 		} else {
 			p := t.Field()
-			issue.Steps = append(issue.Steps, GraphStep{Name: shortType(p.Parent) + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			issue.Steps = append(issue.Steps, GraphStep{Name: shortType(p.Parent) + "." + p.Name, Position: issue.providerPosition(p.Pkg, fset.Position(p.Pos))})
 			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Parent, p.Name)
 		}
 	}
@@ -552,10 +552,11 @@ func bindingConflictError(fset *token.FileSet, typ types.Type, set *ProviderSet,
 	fmt.Fprintf(sb, "multiple bindings for %s\n", types.TypeString(typ, nil))
 	fmt.Fprintf(sb, "current:\n<- %s\n", strings.Join(cur.trace(fset, typ), "\n<- "))
 	fmt.Fprintf(sb, "previous:\n<- %s", strings.Join(prev.trace(fset, typ), "\n<- "))
-	return notePosition(fset.Position(set.Pos), &GraphError{
+	issue := &GraphError{
 		message: sb.String(), Title: "Multiple bindings", Subject: shortType(typ),
 		Position: fset.Position(set.Pos).String(),
-		Steps:    []GraphStep{bindingStep(fset, typ, prev), bindingStep(fset, typ, cur)},
 		Hint:     "Keep only one binding for this type in the injector graph.",
-	})
+	}
+	issue.Steps = []GraphStep{issue.bindingStep(fset, typ, prev), issue.bindingStep(fset, typ, cur)}
+	return notePosition(fset.Position(set.Pos), issue)
 }

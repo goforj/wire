@@ -2,7 +2,6 @@ package wire
 
 import (
 	"fmt"
-	"go/token"
 	"go/types"
 	"strings"
 
@@ -11,8 +10,7 @@ import (
 
 // MissingProviderError retains the dependency path for callers that need more than the original error text.
 type MissingProviderError struct {
-	// sourcePackages records the providers whose exported positions lack columns.
-	sourcePackages []string
+	providerPositions
 	// Expected and Available use package names for terminal output only.
 	Expected    string       `json:"-"`
 	Available   string       `json:"-"`
@@ -34,18 +32,6 @@ type Dependency struct {
 	Source      string `json:"source"`
 	Provider    string `json:"provider,omitempty"`
 	Position    string `json:"position,omitempty"`
-}
-
-// providerPosition keeps the source request separate from the public diagnostic.
-func (e *MissingProviderError) providerPosition(pkg *types.Package, pos token.Position) string {
-	if pos.Column <= 1 {
-		var path string
-		if pkg != nil {
-			path = pkg.Path()
-		}
-		e.sourcePackages = append(e.sourcePackages, path)
-	}
-	return pos.String()
 }
 
 // Error preserves the original solver text for existing consumers.

@@ -146,7 +146,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 				return results, nil
 			}
 			if roots.SourceInjector {
-				paths, ok := missingProviderSources(results[0].Errs)
+				paths, ok := diagnosticSources(results[0].Errs)
 				if ok && len(paths) == 0 {
 					debugf(ctx, "generate.diagnostics=declarations")
 					return results, nil
@@ -221,16 +221,16 @@ func mayDeclare(pkg *packages.Package, name string) bool {
 	return false
 }
 
-// missingProviderSources selects only providers whose positions must be
-// recovered from source. Mixed diagnostics still need the full loader.
-func missingProviderSources(errs []error) (map[string]bool, bool) {
+// diagnosticSources accepts a set of provider errors only when every
+// diagnostic can identify the source it needs. Other errors need full loading.
+func diagnosticSources(errs []error) (map[string]bool, bool) {
 	paths := make(map[string]bool)
 	for _, err := range errs {
-		var missing *MissingProviderError
-		if !errors.As(err, &missing) {
+		var issue interface{ requiredSources() []string }
+		if !errors.As(err, &issue) {
 			return nil, false
 		}
-		for _, path := range missing.sourcePackages {
+		for _, path := range issue.requiredSources() {
 			if path == "" {
 				return nil, false
 			}

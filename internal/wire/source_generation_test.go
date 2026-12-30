@@ -17,9 +17,11 @@ package wire
 import (
 	"bytes"
 	"errors"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +35,10 @@ func dependencySourceFixture(t *testing.T) (string, string, []string) {
 	t.Helper()
 	root, proxy := t.TempDir(), t.TempDir()
 	writeTestModuleProxy(t, proxy, "github.com/goforj/wire", "v1.0.0", map[string]string{
-		"wire.go": "package wire\nfunc Build(...any) string {return \"\"}\n",
+		"wire.go": `package wire
+func Build(...any) string { return "" }
+func FieldsOf(any, ...string) any { return nil }
+`,
 	})
 	writeTestModuleProxy(t, proxy, "example.org/dep", "v1.0.0", map[string]string{
 		"model/model.go": `package model
@@ -236,6 +241,33 @@ func testEditedInjectorDiagnostics(t *testing.T, root string, env []string, inje
 	if len(gens) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "wire.go:10:23: cannot use 123") {
 		t.Fatalf("alias errors: %v, %+v", errs, gens)
 	}
+	for _, tc := range []struct {
+		providers, extra string
+		cycle            bool
+		positions        []string
+	}{
+		{"service.New, service.Other, consumer.Use", "", false, []string{"provider.go:8:6", "provider.go:9:6"}},
+		{`service.New, consumer.Use, wire.FieldsOf(new(consumer.Target), "N")`, "", false, []string{"consumer.go:3:6", "consumer.go:4:22"}},
+		{"Make, consumer.Use", "func Make(n int) service.Value { return service.New() }\n", true, []string{"wire.go:10:6", "consumer.go:3:6"}},
+		{`Make, wire.FieldsOf(new(consumer.Target), "N")`, "func Make(n int) consumer.Target { return consumer.Target{} }\nvar _ = service.New\n", true, []string{"wire.go:10:6", "consumer.go:4:22"}},
+	} {
+		source := strings.Replace(src, "service.New, consumer.Use", tc.providers, 1) + tc.extra
+		for range 2 {
+			results, errs := run(source)
+			if len(errs) != 0 || len(results) != 1 || len(results[0].Errs) != 1 || len(results[0].Content) != 0 {
+				t.Fatalf("invalid graph: %v, %+v", errs, results)
+			}
+			var graph *GraphError
+			if !errors.As(results[0].Errs[0], &graph) || graph.Cycle != tc.cycle || len(graph.Steps) != len(tc.positions) {
+				t.Fatalf("unexpected diagnostic: %v", results[0].Errs)
+			}
+			for _, pos := range tc.positions {
+				if !slices.ContainsFunc(graph.Steps, func(step GraphStep) bool { return strings.HasSuffix(step.Position, pos) }) {
+					t.Fatalf("missing %q in %v", pos, graph.Steps)
+				}
+			}
+		}
+	}
 	for range 2 {
 		conflict := src + "type Local consumer.Target\nfunc (Local) N() {}\n"
 		gens, errs = run(conflict)
@@ -263,19 +295,22 @@ func testEditedInjectorDiagnostics(t *testing.T, root string, env []string, inje
 	}
 }
 
-// TestMissingProviderSources keeps mixed failures on the full diagnostic path.
-func TestMissingProviderSources(t *testing.T) {
-	issue := &MissingProviderError{sourcePackages: []string{"service", "service"}}
-	if paths, ok := missingProviderSources([]error{issue}); !ok || len(paths) != 1 || !paths["service"] {
+// TestDiagnosticSources allows only diagnostics with recoverable source locations.
+func TestDiagnosticSources(t *testing.T) {
+	issue := &MissingProviderError{providerPositions: providerPositions{"service", "service"}}
+	graph := &GraphError{providerPositions: providerPositions{"consumer", "service"}}
+	if paths, ok := diagnosticSources([]error{issue, graph}); !ok || len(paths) != 2 || !paths["service"] || !paths["consumer"] {
 		t.Fatalf("source request: %v, %v", paths, ok)
 	}
-	if _, ok := missingProviderSources([]error{issue, errors.New("unrelated failure")}); ok {
+	if _, ok := diagnosticSources([]error{issue, errors.New("unrelated failure")}); ok {
 		t.Fatal("accepted a partial diagnostic")
 	}
-	if _, ok := missingProviderSources([]error{&MissingProviderError{sourcePackages: []string{""}}}); ok {
+	unknown := new(GraphError)
+	unknown.providerPosition(nil, token.Position{})
+	if _, ok := diagnosticSources([]error{unknown}); ok {
 		t.Fatal("accepted an unknown provider package")
 	}
-	if _, ok := missingProviderSources(nil); ok {
+	if _, ok := diagnosticSources(nil); ok {
 		t.Fatal("accepted an empty target")
 	}
 }
