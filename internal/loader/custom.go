@@ -249,7 +249,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		pkg.Types = typed
 		return pkg, nil
 	}
-	needFullState := l.source != nil || isTarget || isLocal || packageImportsWire(meta)
+	// Checking an unbuilt dependency still validates its bodies. Only roots and
+	// Wire expressions need per-expression maps. Re-exported sets are handled below.
+	needFullState := isTarget || packageImportsWire(meta) || l.source == nil && isLocal
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -273,6 +275,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	files, parseErrs := l.parseFiles(metaFiles(meta), isLocal)
 	pkg.Errors = append(pkg.Errors, parseErrs...)
 	if len(files) == 0 {
+		if l.source != nil {
+			return nil, unsupportedError{reason: "no readable source for " + path}
+		}
 		appendPackageMetaError(pkg, meta)
 		return pkg, nil
 	}
@@ -885,11 +890,13 @@ func newTypesInfo() *types.Info {
 	}
 }
 
+// parseGoSourceFile leaves name resolution to go/types so the parser does not
+// allocate a second, incomplete object graph for each file.
 func parseGoSourceFile(fset *token.FileSet, parseFile ParseFileFunc, name string, src []byte) (*ast.File, error) {
 	if parseFile != nil {
 		return parseFile(fset, name, src)
 	}
-	return parser.ParseFile(fset, name, src, parser.AllErrors|parser.ParseComments)
+	return parser.ParseFile(fset, name, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
 }
 
 func appendParseErrors(errs []packages.Error, name string, err error) []packages.Error {

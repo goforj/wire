@@ -24,9 +24,8 @@ import (
 	"runtime"
 )
 
-// LoadInjectorDeclarations keeps source for Wire expressions and uses compiler
-// declarations for ordinary dependencies. Go selects and validates the files,
-// including bodies, before any syntax can be omitted.
+// LoadInjectorDeclarations checks Wire expressions and unbuilt local packages
+// from source. Only current compiler exports can replace source checking.
 func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadResult, error) {
 	if !nativeDeclarationSizes(r.Env) {
 		return nil, unsupportedError{reason: "target sizes require the existing loader"}
@@ -73,6 +72,12 @@ func nativeDeclarationSizes(env []string) bool {
 	}
 }
 
+// canCheckLocalSource requires a complete Go file set. External dependencies
+// can need compiler-specific imports, native code or target-specific constants.
+func canCheckLocalSource(workspace string, m *packageMeta) bool {
+	return len(m.GoFiles) > 0 && len(m.CgoFiles) == 0 && len(m.ImportMap) == 0 && isLocalSourcePackage(workspace, m)
+}
+
 // sourcePackages keeps every path between an injector and a Wire marker.
 // Otherwise an imported package could re-export a provider set without its
 // defining expression, or expose a second type identity for a source package.
@@ -81,15 +86,19 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required map
 	source := make(map[string]bool)
 	var queue []string
 	for path, m := range meta {
-		if m == nil || m.Error != nil || (m.Export == "" && path != "unsafe") {
+		if m == nil || m.Error != nil {
 			return nil, unsupportedError{reason: "compiler could not validate " + path}
+		}
+		unbuilt := m.Export == "" && path != "unsafe"
+		if unbuilt && !canCheckLocalSource(workspace, m) {
+			return nil, unsupportedError{reason: "missing compiler export for " + path}
 		}
 		if len(m.CgoFiles) != 0 && (!m.DepOnly || isLocalSourcePackage(workspace, m)) {
 			return nil, unsupportedError{reason: "local native package " + path}
 		}
 		// An export is stale after any local edit since the last Go listing.
 		// Parents of edited packages must share the new source type identities.
-		if packageImportsWire(m) || m.sourceChanged || required[path] {
+		if unbuilt || packageImportsWire(m) || m.sourceChanged || required[path] {
 			source[path] = true
 			queue = append(queue, path)
 		}

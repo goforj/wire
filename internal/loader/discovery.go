@@ -51,10 +51,31 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 	return cache.meta, nil
 }
 
-// listPackages leaves source selection and compiler validation to Go.
+// listPackages reuses Go's existing exports without compiling the application
+// just to inspect it. Go still owns file selection and native compilation.
 func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
+	if req.SkipCompiled && ModeFromEnv(req.Env) == ModeAuto && nativeDeclarationSizes(req.Env) {
+		meta, err := goList(ctx, req, true)
+		if err == nil {
+			return meta, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		debugf(ctx, "loader.discovery.build=%q", err)
+	}
+	return goList(ctx, req, false)
+}
+
+// goList uses -n to ask which packages already have current exports. A missing
+// dependency outside the workspace needs an ordinary listing before type checking.
+func goList(ctx context.Context, req goListRequest, plan bool) (map[string]*packageMeta, error) {
 	args := []string{"list", "-json=" + goListFields, "-e", "-export", "-deps"}
-	if !req.SkipCompiled {
+	var workspace string
+	if plan {
+		args = append(args, "-n")
+		workspace = detectModuleRoot(req.WD)
+	} else if !req.SkipCompiled {
 		args = append(args, "-compiled")
 	}
 	if req.Tags != "" {
@@ -75,7 +96,10 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Dry runs print the entire build script to stderr, even on success.
+	if !plan {
+		cmd.Stderr = &stderr
+	}
 	goListStart := time.Now()
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("go list: %w: %s", err, stderr.String())
@@ -101,6 +125,10 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 		}
 		canonicalizeStart := time.Now()
 		meta.Dir = canonicalLoaderPath(meta.Dir)
+		if plan && meta.Export == "" && meta.ImportPath != "unsafe" && !canCheckLocalSource(workspace, &meta) {
+			logTiming(ctx, "loader.discovery.plan.wall", goListStart)
+			return nil, fmt.Errorf("missing compiler export for %s", meta.ImportPath)
+		}
 		for i, name := range meta.GoFiles {
 			if !filepath.IsAbs(name) {
 				meta.GoFiles[i] = filepath.Join(meta.Dir, name)
