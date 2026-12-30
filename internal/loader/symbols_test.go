@@ -17,6 +17,7 @@ package loader
 import (
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +80,19 @@ func TestDeclarationTargetSizes(t *testing.T) {
 		if got := nativeDeclarationSizes(tc.env); got != tc.want {
 			t.Errorf("%v: got %t, want %t", tc.env, got, tc.want)
 		}
+	}
+}
+
+// TestGoListFields prevents a new packageMeta field from silently disappearing
+// when discovery requests only the JSON fields consumed by Wire.
+func TestGoListFields(t *testing.T) {
+	var names []string
+	for _, field := range reflect.VisibleFields(reflect.TypeOf(packageMeta{})) {
+		if field.IsExported() {
+			names = append(names, field.Name)
+		}
+	}
+	if got := strings.Join(names, ","); got != goListFields {
+		t.Fatalf("go list fields = %s, packageMeta uses %s", goListFields, got)
 	}
 }

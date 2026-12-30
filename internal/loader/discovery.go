@@ -26,6 +26,10 @@ import (
 	"time"
 )
 
+// goListFields excludes transitive dependency lists and other data that would
+// otherwise be encoded and discarded for every package in the graph.
+const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
+
 type goListRequest struct {
 	Fresh        bool
 	WD           string
@@ -56,7 +60,7 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 		}
 	}
 	logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
-	args := []string{"list", "-json", "-e", "-export"}
+	args := []string{"list", "-json=" + goListFields, "-e", "-export"}
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
 	}

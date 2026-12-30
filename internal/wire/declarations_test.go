@@ -121,6 +121,14 @@ func broken() int {return "wrong"}
 var server int
 type Handler interface {Serve()}
 `)
+	// An unexported slice changes comparability even when Wire never reads it.
+	write("service/service.go", strings.Replace(service, "Port int", "Port int; hidden []byte", 1))
+	write("app/wire.go", prefix+injector+"\nvar invalid map[svc.Server]int\n")
+	if _, errs := Generate(t.Context(), root, env, []string{"./app"}, nil); !strings.Contains(fmt.Sprint(errs), "invalid map key") {
+		t.Fatalf("missing map key diagnostic: %v", errs)
+	}
+	write("service/service.go", service)
+	write("app/wire.go", prefix+injector)
 	write("bad/bad.go", "package bad\nvar Bad = missing\n")
 	if _, errs := Generate(t.Context(), root, env, []string{"./..."}, nil); len(errs) == 0 || !strings.Contains(fmt.Sprint(errs), "missing") {
 		t.Fatalf("wildcard missed invalid sibling: %v", errs)
