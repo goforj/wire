@@ -195,6 +195,122 @@ func TestGeneratorVersionFallback(t *testing.T) {
 	}
 }
 
+// TestGenerateProviderSnapshot keeps a successful, compilable injector from
+// selecting the wrong constructor after an editor save or symlink retarget.
+func TestGenerateProviderSnapshot(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const providers = `package dep
+import "github.com/goforj/wire"
+func Original() int { return 1 }
+func Updated() int { return 2 }
+var Set = wire.NewSet(Original)
+`
+	edited := strings.Replace(providers, "NewSet(Original)", "NewSet(Updated)", 1)
+	for _, scenario := range []string{"save", "undo", "symlink", "replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			app := filepath.Join(root, "app")
+			dir := filepath.Join(app, "dep")
+			mod := fmt.Sprintf(`module example.org/app
+
+go 1.25.0
+
+require github.com/goforj/wire v0.0.0
+replace github.com/goforj/wire => %q
+`, filepath.ToSlash(repo))
+			if scenario == "replacement" {
+				dir = filepath.Join(root, "dep")
+				mod += "require example.org/app/dep v0.0.0\nreplace example.org/app/dep => ../dep\n"
+			}
+			writeAppShapeFile(t, filepath.Join(app, "go.mod"), mod)
+			writeAppShapeFile(t, filepath.Join(app, "wire.go"), `//go:build wireinject
+
+package app
+import (
+	"example.org/app/dep"
+	"github.com/goforj/wire"
+)
+func Build() int { wire.Build(dep.Set); return 0 }
+`)
+			env := append(os.Environ(),
+				"GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(),
+				"WIRE_LOADER_MODE=auto", "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+			var onEvent func(string)
+			check := func(want string, hit bool) {
+				t.Helper()
+				reused := false
+				ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+					if onEvent != nil {
+						onEvent(label)
+					}
+					if label == "generate.output_cache=hit" {
+						reused = true
+					}
+				})
+				results, errs := Generate(ctx, app, env, []string{"."}, nil)
+				if len(errs) != 0 || len(results) != 1 || len(results[0].Errs) != 0 {
+					t.Fatalf("generation failed: %v, %v", errs, results)
+				}
+				if !bytes.Contains(results[0].Content, []byte("dep."+want+"()")) || reused != hit {
+					t.Errorf("want %s (hit=%v), got hit=%v\n%s", want, hit, reused, results[0].Content)
+				}
+			}
+			if scenario == "symlink" || scenario == "replacement" {
+				point := func(name, source string) {
+					t.Helper()
+					target := filepath.Join(filepath.Dir(dir), name)
+					writeAppShapeFile(t, filepath.Join(target, "dep.go"), source)
+					if scenario == "replacement" {
+						writeAppShapeFile(t, filepath.Join(target, "go.mod"), "module example.org/app/dep\n\ngo 1.25.0\n")
+					}
+					if err := os.Symlink(target, dir); err != nil {
+						t.Skipf("symlinks unavailable: %v", err)
+					}
+				}
+				point("first", providers)
+				check("Original", false)
+				check("Original", true)
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+				point("second", edited)
+				check("Updated", false)
+				check("Updated", true)
+				return
+			}
+			file := filepath.Join(dir, "dep.go")
+			writeAppShapeFile(t, file, providers)
+			saved, undone := false, false
+			onEvent = func(label string) {
+				switch label {
+				case "generate.output_cache=miss":
+					writeAppShapeFile(t, file, edited)
+					saved = true
+				case "generate.loader=declarations":
+					if scenario == "undo" {
+						writeAppShapeFile(t, file, providers)
+						undone = true
+					}
+				}
+			}
+			check("Original", false)
+			onEvent = nil
+			if !saved || undone != (scenario == "undo") {
+				t.Fatal("did not interleave the edit with generation")
+			}
+			if !undone {
+				check("Updated", false)
+				writeAppShapeFile(t, file, providers)
+			}
+			check("Original", undone)
+			check("Original", true)
+		})
+	}
+}
+
 // TestGenerateConsecutiveEdits requires earlier edits to survive a later edit
 // in another package without re-listing an unchanged import graph.
 func TestGenerateConsecutiveEdits(t *testing.T) {

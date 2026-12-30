@@ -1,16 +1,21 @@
 package loader
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/mod/modfile"
 )
@@ -27,6 +32,7 @@ const (
 
 type discoveryInputs struct {
 	Config map[string]string
+	Links  map[string]string
 	Dirs   []discoveryDirMeta
 	Files  []sourceInput
 }
@@ -53,6 +59,10 @@ type sourceInput struct {
 	Role                          sourceRole
 	Changed                       bool
 	Content, Header, Declarations string
+	// Keep the bytes checked by this request in memory only. A second read
+	// could associate a later editor save with the earlier fingerprint.
+	source     []byte
+	checkBuild bool
 }
 
 // captureInputs records Go's active files and nearby candidates. Removing a
@@ -67,8 +77,16 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		if m == nil || m.Error != nil {
 			return inputs, false
 		}
-		if m.DepOnly && !isLocalSourcePackage(root, m) {
+		if m.DepOnly && localSourceModule(m.Module) == nil && !isLocalSourcePackage(root, m) {
 			continue
+		}
+		// Go resolves the package through its import directory. Watching only
+		// the resolved files misses a symlink that moves to another checkout.
+		if m.originalDir != "" {
+			if inputs.Links == nil {
+				inputs.Links = make(map[string]string)
+			}
+			inputs.Links[m.originalDir] = m.Dir
 		}
 		// C headers and compiler flags can affect types without a Go edit.
 		if len(m.CgoFiles) > 0 {
@@ -123,6 +141,7 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 		if !ok {
 			return false
 		}
+		_, selected := dirs[dir]
 		dirs[dir] = true
 		in.Dirs = append(in.Dirs, dm)
 		for _, name := range dm.Entries {
@@ -136,7 +155,10 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 			} else if strings.HasSuffix(name, "/") {
 				pending = append(pending, path)
 			} else if strings.HasSuffix(name, ".go") {
-				in.Files = append(in.Files, sourceInput{Path: path, Role: files[path]})
+				in.Files = append(in.Files, sourceInput{
+					Path: path, Role: files[path],
+					checkBuild: selected && !strings.HasSuffix(name, "_test.go"),
+				})
 				delete(files, path)
 			}
 		}
@@ -161,6 +183,9 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 // absent files that would change Go's search if they were created.
 func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
 	config := map[string]string{}
+	if !captureMainModule(config, detectModuleRoot(req.WD)) {
+		return false
+	}
 	for dir := range modules {
 		for _, name := range []string{"go.mod", "go.sum", "vendor/modules.txt"} {
 			config[filepath.Join(dir, name)] = ""
@@ -222,6 +247,43 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	return true
 }
 
+// captureMainModule includes local replacements before Go selects their
+// packages. A replacement can change the version of a transitive dependency.
+func captureMainModule(config map[string]string, dir string) bool {
+	path := filepath.Join(dir, "go.mod")
+	config[path] = ""
+	config[filepath.Join(dir, "go.sum")] = ""
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if !bytes.Contains(data, []byte("replace")) {
+		return true
+	}
+	file, err := modfile.Parse(path, data, nil)
+	if err != nil {
+		return false
+	}
+	captureReplacements(config, dir, file.Replace)
+	return true
+}
+
+// captureReplacements resolves relative paths from the file containing each
+// directive. Versioned replacements live in the module cache.
+func captureReplacements(config map[string]string, root string, replacements []*modfile.Replace) {
+	for _, r := range replacements {
+		if r.New.Version != "" {
+			continue
+		}
+		dir := r.New.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		config[filepath.Join(dir, "go.mod")] = ""
+		config[filepath.Join(dir, "go.sum")] = ""
+	}
+}
+
 // captureWorkspace includes modules outside the import graph because their
 // requirements and replacements can change which version Go selects.
 func captureWorkspace(config map[string]string, work string) bool {
@@ -235,6 +297,7 @@ func captureWorkspace(config map[string]string, work string) bool {
 		return false
 	}
 	root := filepath.Dir(work)
+	captureReplacements(config, root, file.Replace)
 	config[work+".sum"] = ""
 	config[filepath.Join(root, "vendor", "modules.txt")] = ""
 	for _, use := range file.Use {
@@ -242,8 +305,9 @@ func captureWorkspace(config map[string]string, work string) bool {
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(root, dir)
 		}
-		config[filepath.Join(dir, "go.mod")] = ""
-		config[filepath.Join(dir, "go.sum")] = ""
+		if !captureMainModule(config, dir) {
+			return false
+		}
 	}
 	return true
 }
@@ -255,13 +319,66 @@ func configDigest(path string) (string, bool) {
 	return digest, err == nil || os.IsNotExist(err)
 }
 
+// selectionChanged checks for saves during discovery. Build tags can switch
+// the selected files even when a tool restores their original timestamps.
+func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, before map[string]string) bool {
+	changed := func(path string) bool {
+		info, err := os.Stat(path)
+		return err != nil || !info.ModTime().Before(start)
+	}
+	for path, digest := range in.Config {
+		if digest != before[path] {
+			return true
+		}
+	}
+	for _, dir := range in.Dirs {
+		if changed(dir.Path) {
+			return true
+		}
+	}
+	bc := build.Default
+	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(strings.ReplaceAll(req.Tags, ",", " "))...)
+	if target := envValue(req.Env, "GOOS"); target != "" {
+		bc.GOOS = target
+	}
+	if arch := envValue(req.Env, "GOARCH"); arch != "" {
+		bc.GOARCH = arch
+	}
+	if cgo := envValue(req.Env, "CGO_ENABLED"); cgo != "" {
+		bc.CgoEnabled = cgo == "1"
+	}
+	for _, f := range in.Files {
+		if changed(f.Path) {
+			return true
+		}
+		if !f.checkBuild {
+			continue
+		}
+		bc.OpenFile = func(string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(f.source)), nil
+		}
+		if match, err := bc.MatchFile(filepath.Split(f.Path)); err != nil || match != (f.Role != ignored) {
+			return true
+		}
+	}
+	return false
+}
+
 // validate reuses Go's package selection only when build inputs and package
 // membership still agree with the listing that produced the cached bytes.
 func (in *discoveryInputs) validate() cacheState {
+	for path, resolved := range in.Links {
+		if current, err := filepath.EvalSymlinks(path); err != nil || current != resolved {
+			return rediscover
+		}
+	}
 	for path, digest := range in.Config {
 		if current, ok := configDigest(path); !ok || current != digest {
 			return rediscover
 		}
+	}
+	if len(in.Dirs) == 0 && len(in.Files) == 0 {
+		return unchanged
 	}
 	return in.checkSources(true)
 }
@@ -316,6 +433,9 @@ func (f *sourceInput) check() cacheState {
 	if err != nil {
 		return rediscover
 	}
+	if f.Role != ignored || f.checkBuild {
+		f.source = src
+	}
 	content := sha256.Sum256(src)
 	if f.Content == string(content[:]) {
 		return unchanged
@@ -336,8 +456,8 @@ func (f *sourceInput) check() cacheState {
 		if n := len(file.Imports); n > 0 {
 			end = file.Imports[n-1].End()
 		}
-		if f.Role == ignored {
-			end = file.Package
+		if f.checkBuild {
+			f.checkBuild = f.needsBuildCheck(file, src[:positions.Offset(file.Package)])
 		}
 		header = sha256.Sum256(src[:positions.Offset(end)])
 		if f.Role == dependency {
@@ -365,6 +485,20 @@ func (f *sourceInput) check() cacheState {
 	}
 	f.Header, f.Content, f.Declarations = string(header[:]), string(content[:]), decls
 	return state
+}
+
+// needsBuildCheck skips unconditional active files and files excluded by
+// importing C. MatchFile alone cannot tell whether Go enabled cgo.
+func (f *sourceInput) needsBuildCheck(file *ast.File, prefix []byte) bool {
+	if f.Role != ignored {
+		return bytes.Contains(prefix, []byte("go:build")) || bytes.Contains(prefix, []byte("+build"))
+	}
+	for _, imp := range file.Imports {
+		if path, _ := strconv.Unquote(imp.Path.Value); path == "C" {
+			return false
+		}
+	}
+	return true
 }
 
 // statDiscoveryDir tracks package candidates without reacting to editor files.

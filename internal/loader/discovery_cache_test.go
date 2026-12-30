@@ -6,6 +6,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/tools/go/packages"
 
 	"github.com/goforj/wire/internal/cachepolicy"
 )
@@ -104,6 +107,163 @@ func TestRequestModuleReplacement(t *testing.T) {
 	}
 }
 
+// TestDiscoveryDuringSave forces an edit between selection and fingerprinting.
+// Once writes settle, the cached file set must match a fresh selection.
+func TestDiscoveryDuringSave(t *testing.T) {
+	for _, scenario := range []string{"module", "golist", "continuous"} {
+		t.Run(scenario, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+			if scenario == "golist" {
+				req.Env = append(req.Env, "GOFLAGS=-trimpath")
+			}
+			selectFile := func(name string) {
+				t.Helper()
+				for _, file := range []string{"a.go", "b.go"} {
+					tag := "!wireinject"
+					if name == file {
+						tag = "wireinject"
+					}
+					path := filepath.Join(req.WD, file)
+					writeTestFile(t, path, "//go:build "+tag+"\n\npackage app\n")
+					stamp := time.Unix(1000000000, 0)
+					if err := os.Chtimes(path, stamp, stamp); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			selectFile("a.go")
+			listings := 0
+			ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+				if elapsed == 0 || label != "loader.discovery.module.wall" && label != "loader.discovery.golist.wall" {
+					return
+				}
+				listings++
+				if listings == 1 {
+					selectFile("b.go")
+				} else if scenario == "continuous" {
+					selectFile("a.go")
+				}
+			})
+			got, err := discover[string](ctx, req, "test", nil)
+			if err != nil || listings != 2 {
+				t.Fatalf("want one retry, got %d listings and %v", listings, err)
+			}
+			if scenario == "continuous" {
+				if got.path != "" {
+					t.Fatal("cached a selection while inputs were still changing")
+				}
+				return
+			}
+			files := got.snapshot.meta["example.org/app"].GoFiles
+			if len(files) != 1 || filepath.Base(files[0]) != "b.go" || got.path == "" {
+				t.Fatalf("want a cacheable selection of b.go, got %v, %q", files, got.path)
+			}
+		})
+	}
+}
+
+// TestDiscoveryDuringReplacement checks the module file before Go resolves a
+// local dependency. A same-size edit must not bind the new path to old files.
+func TestDiscoveryDuringReplacement(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	req.sourceOnly = true
+	const mod = "module example.org/app\n\ngo 1.25.0\n\nrequire example.org/lib v0.0.0\nreplace example.org/lib => ./first\n"
+	path := filepath.Join(req.WD, "go.mod")
+	writeTestFile(t, path, mod)
+	writeTestFile(t, filepath.Join(req.WD, "main.go"), "package app\nimport _ \"example.org/lib\"\n")
+	for _, name := range []string{"first", "other"} {
+		writeTestFile(t, filepath.Join(req.WD, name, "go.mod"), "module example.org/lib\n\ngo 1.25.0\n")
+		writeTestFile(t, filepath.Join(req.WD, name, "lib.go"), "package lib\n")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := false
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		if !saved && label == "loader.discovery.golist.wall" {
+			saved = true
+			writeTestFile(t, path, strings.Replace(mod, "first", "other", 1))
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	got, err := discover[string](ctx, req, "test", nil)
+	if err != nil || !saved {
+		t.Fatalf("discovery failed or missed the replacement: %v", err)
+	}
+	if m := got.snapshot.meta["example.org/lib"]; m == nil || filepath.Base(m.Dir) != "other" || got.path == "" {
+		t.Fatalf("expected the second module, got %+v", m)
+	}
+}
+
+// TestDiscoveryWithoutCgo checks both an initially excluded file and its
+// activation by removing the import of C without changing the build tags.
+func TestDiscoveryWithoutCgo(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir(), "CGO_ENABLED=0")
+	writeTestFile(t, filepath.Join(req.WD, "pure.go"), "package app\n")
+	native := filepath.Join(req.WD, "native.go")
+	writeTestFile(t, native, "package app\nimport \"C\"\nvar Native int\n")
+	listings := 0
+	ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+		if elapsed != 0 && (label == "loader.discovery.module.wall" || label == "loader.discovery.golist.wall") {
+			listings++
+		}
+	})
+	cache, err := discover[string](ctx, req, "test", nil)
+	if err != nil || listings != 1 {
+		t.Fatalf("want one selection, got %d and %v", listings, err)
+	}
+	if err := cache.Store([]string{"pure"}); err != nil || readRequest[string](cache.path) == nil {
+		t.Fatalf("did not cache the pure Go selection: %v", err)
+	}
+	writeTestFile(t, native, "package app\nvar Native int\n")
+	if readRequest[string](cache.path) != nil {
+		t.Fatal("reused the selection after native.go became a pure Go file")
+	}
+}
+
+// TestReselectedGeneration keeps a second loader's result out of the first
+// selection's cache, even if both loads succeed.
+func TestReselectedGeneration(t *testing.T) {
+	for _, mode := range []string{"diagnostic", "native", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			r := moduleRequest(t, ".")
+			writeTestFile(t, filepath.Join(r.WD, "main.go"), "package app\nimport \"cmp\"\nvar Value = cmp.Or(1, 2)\n")
+			req := PackageLoadRequest{
+				WD: r.WD, Env: append(r.Env, "WIRE_CACHE_DIR="+t.TempDir()),
+				Patterns: r.Patterns, Mode: packages.LoadAllSyntax,
+			}
+			cache, err := DiscoverGeneration[string](t.Context(), req, "test", nil)
+			if err != nil || cache.path == "" {
+				t.Fatalf("want a cacheable request, got %v", err)
+			}
+			req.Discovery = cache.Discovery()
+			if mode == "native" {
+				req.LoaderMode = ModeFallback
+			}
+			if mode == "retry" {
+				_, err = reloadSource(t.Context(), req)
+			} else {
+				_, err = LoadPackages(t.Context(), req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.Store([]string{"different selection"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(cache.path); !os.IsNotExist(err) {
+				t.Fatalf("unexpected cache after reselection: %v", err)
+			}
+		})
+	}
+}
+
 // TestRequestCachePath prevents tool upgrades and cross-target runs from
 // sharing a result, including explicit overrides of a GOENV default.
 func TestRequestCachePath(t *testing.T) {
@@ -145,7 +305,7 @@ func TestRequestConfig(t *testing.T) {
 	lib := filepath.Join(base, "lib")
 	goenv := filepath.Join(base, "goenv")
 	req := goListRequest{WD: app, Env: []string{"GOENV=" + goenv}}
-	writeTestFile(t, filepath.Join(app, "go.mod"), "module app\n")
+	writeTestFile(t, filepath.Join(app, "go.mod"), "module app\nreplace a.example/mod => ../local\nreplace b.example/mod => b.example/mod v1.0.0\n")
 	writeTestFile(t, filepath.Join(lib, "go.mod"), "module lib\n")
 	writeTestFile(t, goenv, "GOOS=linux\n")
 	if err := os.MkdirAll(filepath.Join(lib, "child", "pkg"), 0o755); err != nil {
@@ -160,8 +320,12 @@ func TestRequestConfig(t *testing.T) {
 		return in
 	}
 	for _, change := range []struct{ name, content string }{
-		{filepath.Join(base, "go.work"), "go 1.25\nuse (\n./app\n./other\n)\n"},
-		{filepath.Join(base, "other", "go.mod"), "module other\n"},
+		{filepath.Join(base, "local", "go.mod"), "module a.example/mod\nrequire x.example/lib v1.0.0\n"},
+		{filepath.Join(base, "local", "go.mod"), "module a.example/mod\nrequire x.example/lib v1.1.0\n"},
+		{filepath.Join(base, "go.work"), "go 1.25\nuse (\n./app\n./other\n)\nreplace c.example/mod => ./third\n"},
+		{filepath.Join(base, "third", "go.mod"), "module c.example/mod\n"},
+		{filepath.Join(base, "other", "go.mod"), "module other\nreplace d.example/mod => ../fourth\n"},
+		{filepath.Join(base, "fourth", "go.mod"), "module d.example/mod\n"},
 		{filepath.Join(base, "vendor", "modules.txt"), "# replaced\n"},
 		{filepath.Join(lib, "go.mod"), "module other\n"},
 		{filepath.Join(lib, "child", "go.mod"), "module split\n"},
@@ -174,6 +338,10 @@ func TestRequestConfig(t *testing.T) {
 			t.Errorf("missed change to %s", change.name)
 		}
 	}
+	writeTestFile(t, filepath.Join(base, "other", "go.mod"), "replace invalid\n")
+	if new(discoveryInputs).captureConfig(req, nil) {
+		t.Fatal("cached an invalid workspace member replacement")
+	}
 	writeTestFile(t, filepath.Join(base, "go.work"), "bad directive\n")
 	if new(discoveryInputs).captureConfig(req, nil) {
 		t.Fatal("cached an unsupported workspace")
@@ -184,6 +352,10 @@ func TestRequestConfig(t *testing.T) {
 		if in.captureConfig(req, nil) {
 			t.Errorf("cached indirect configuration %s", setting)
 		}
+	}
+	writeTestFile(t, filepath.Join(app, "go.mod"), "replace invalid\n")
+	if new(discoveryInputs).captureConfig(req, nil) {
+		t.Fatal("cached an invalid main module replacement")
 	}
 }
 

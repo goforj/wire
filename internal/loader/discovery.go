@@ -122,7 +122,9 @@ func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, er
 			continue
 		}
 		canonicalizeStart := time.Now()
-		meta.Dir = canonicalLoaderPath(meta.Dir)
+		if dir := canonicalLoaderPath(meta.Dir); dir != meta.Dir {
+			meta.originalDir, meta.Dir = meta.Dir, dir
+		}
 		for i, name := range meta.GoFiles {
 			if !filepath.IsAbs(name) {
 				meta.GoFiles[i] = filepath.Join(meta.Dir, name)

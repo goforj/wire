@@ -42,6 +42,7 @@ func (e unsupportedError) Error() string { return e.reason }
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
 	sourceChanged bool
+	originalDir   string
 	// Declarations holds the checked API of a direct import on a cached edit.
 	Declarations    []byte `json:"-"`
 	ImportPath      string
@@ -72,6 +73,7 @@ type goListError struct {
 }
 
 type customTypedGraphLoader struct {
+	discovery        *DiscoverySnapshot
 	source           map[string]bool
 	diagnosticRoot   string
 	requiredSource   map[string]bool
@@ -145,6 +147,8 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		// An outline omits imports used only in external function bodies.
 		// Diagnostics need those imports, even when generation did not.
 		if !declarations && req.Discovery.sourceOnly && hasExternalImports(meta, detectModuleRoot(req.WD)) {
+			req.Discovery.reselected = true
+			req.Discovery = nil
 			meta = nil
 		}
 	}
@@ -204,11 +208,14 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	l.stats.rootLoad = time.Since(start)
 	logTypedLoadStats(ctx, stage, l.stats)
+	if req.Discovery == nil {
+		req.Discovery = &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly}
+	}
 	return &PackageLoadResult{
 		Packages:       roots,
 		Backend:        ModeCustom,
 		SourceInjector: l.diagnosticRoot != "",
-		Discovery:      &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly},
+		Discovery:      req.Discovery,
 	}, nil
 }
 
@@ -630,7 +637,7 @@ func (l *customTypedGraphLoader) parseFiles(names []string, isLocal bool) ([]*as
 	var errs []packages.Error
 	for _, name := range names {
 		readStart := time.Now()
-		src, err := os.ReadFile(name)
+		src, err := l.discovery.readSource(name)
 		readDuration := time.Since(readStart)
 		l.stats.read += readDuration
 		l.stats.filesRead++
@@ -861,6 +868,7 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 		req.Fset = token.NewFileSet()
 	}
 	return &customTypedGraphLoader{
+		discovery:        req.Discovery,
 		workspace:        detectModuleRoot(req.WD),
 		requiredSource:   req.SourcePackages,
 		ctx:              ctx,

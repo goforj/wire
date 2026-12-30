@@ -32,7 +32,26 @@ type CachedRequest[T any] struct {
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 	c.snapshot.cacheTypes = c.path != ""
+	if c.snapshot.cacheTypes && c.snapshot.sources == nil {
+		c.snapshot.sources = make(map[string][]byte, len(c.inputs.Files))
+		for _, f := range c.inputs.Files {
+			if f.Role != ignored {
+				c.snapshot.sources[f.Path] = f.source
+			}
+		}
+	}
 	return &c.snapshot
+}
+
+// readSource gives type checking the exact local bytes that keyed generation.
+// External packages and uncached requests still load their source from disk.
+func (d *DiscoverySnapshot) readSource(path string) ([]byte, error) {
+	if d != nil {
+		if src, ok := d.sources[path]; ok {
+			return src, nil
+		}
+	}
+	return os.ReadFile(path)
 }
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
@@ -67,21 +86,40 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
 	}
-	meta, err := listPackages(ctx, req)
-	if err != nil {
-		return nil, err
+	// A replacement or workspace edit can change which files will be
+	// discovered. Record the configuration before asking Go to choose.
+	var before discoveryInputs
+	if path != "" && !before.captureConfig(req, map[string]bool{detectModuleRoot(req.WD): true}) {
+		path = ""
 	}
-	c = &CachedRequest[T]{}
-	c.snapshot.meta = meta
-	if path != "" {
-		start = time.Now()
-		if inputs, ok := captureInputs(req, meta); ok {
-			c.inputs, c.path = inputs, path
-			if generator == "" {
-				_ = c.Store(nil)
-			}
+	for attempt := range 2 {
+		since := time.Now()
+		meta, err := listPackages(ctx, req)
+		if err != nil {
+			return nil, err
 		}
+		c = &CachedRequest[T]{}
+		c.snapshot.meta = meta
+		if path == "" {
+			return c, nil
+		}
+		start = time.Now()
+		inputs, ok := captureInputs(req, meta)
 		logTiming(ctx, "loader.discovery.cache_build.wall", start)
+		if !ok {
+			return c, nil
+		}
+		// On a suspected edit, bracket a second listing with the full set of
+		// input hashes. If those also change, leave this request uncached.
+		if before.validate() != unchanged || attempt == 0 && inputs.selectionChanged(req, since, before.Config) {
+			before = inputs
+			continue
+		}
+		c.inputs, c.path = inputs, path
+		if generator == "" {
+			_ = c.Store(nil)
+		}
+		break
 	}
 	return c, nil
 }
@@ -113,7 +151,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v5", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v6", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
@@ -232,7 +270,7 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 // Store publishes all records atomically so concurrent readers cannot mix
 // output from one edit with package metadata from another.
 func (c *CachedRequest[T]) Store(results []T) error {
-	if c.path == "" || c.snapshot.sourceOnly && len(results) == 0 {
+	if c.path == "" || c.snapshot.reselected || c.snapshot.sourceOnly && len(results) == 0 {
 		return nil
 	}
 	dir := filepath.Dir(c.path)

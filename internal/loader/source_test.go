@@ -189,8 +189,12 @@ func TestOutlineByteData(t *testing.T) {
 	const header = "package asset\nvar Font = []byte{"
 	body := strings.Repeat("0xFe, 0x00,\n", 6000)
 	src := header + body + "}\n"
-	if got := string(outlineByteData([]byte(src))); got != header+"}\n" {
+	original := []byte(src)
+	if got := string(outlineByteData(original)); got != header+"}\n" {
 		t.Fatalf("asset reduced to %d bytes", len(got))
+	}
+	if string(original) != src {
+		t.Fatal("outlining an asset mutated the input snapshot")
 	}
 	for name, s := range map[string]string{
 		"short":          header + "0x00,}",

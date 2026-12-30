@@ -20,7 +20,6 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
-	"os"
 	"strconv"
 	"time"
 )
@@ -33,7 +32,7 @@ func (l *customTypedGraphLoader) readDeclarations(n *sourcePackage) ([]*ast.File
 	files := make([]*ast.File, 0, len(m.GoFiles))
 	for _, path := range m.GoFiles {
 		before := time.Now()
-		src, err := os.ReadFile(path)
+		src, err := l.discovery.readSource(path)
 		n.read += time.Since(before)
 		if err != nil {
 			return nil, err
@@ -245,5 +244,6 @@ func outlineByteData(src []byte) []byte {
 	if i >= len(src) || src[i] != '}' || skip(i+1) != len(src) {
 		return src
 	}
-	return append(src[:start], src[i:]...)
+	// The diagnostic loader may need the original bytes from this snapshot.
+	return append(src[:start:start], src[i:]...)
 }
