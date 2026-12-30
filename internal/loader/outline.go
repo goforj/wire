@@ -105,8 +105,10 @@ func (l *customTypedGraphLoader) pruneImports(m *packageMeta, f *ast.File) {
 	f.Decls = kept
 }
 
-// selectPublic retains the transitive declarations required by exported package objects.
+// selectPublic retains declarations reachable from exported package objects.
+// A diagnostic retry also needs the named package's private declarations.
 func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File) {
+	includePrivate := l.requiredSource[m.ImportPath]
 	index := map[string][]ast.Decl{}
 	todo := []ast.Decl{}
 	seen := map[ast.Decl]bool{}
@@ -119,7 +121,7 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 	catalog := func(name string, decl ast.Decl) {
 		if name != "_" {
 			index[name] = append(index[name], decl)
-			if ast.IsExported(name) {
+			if includePrivate || ast.IsExported(name) {
 				add(decl)
 			}
 		}

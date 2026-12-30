@@ -41,7 +41,9 @@ Wire checks the resolved path, size, and modification time of the Go executable.
 
 ## Diagnostics and loader modes
 
-When you generate a single injector package, Wire can report type errors and missing providers directly from checked source. If a saved type lacks the column of a local provider, Wire rereads that package and its importers. For an external provider or a secondary error in another package, Wire selects source files again to recover the exact location. Other failures, including incomplete imports and mixed diagnostics, go through the full loader.
+When you generate a single injector package, Wire can report type errors and missing providers directly from checked source. For example, if you type `db.NewPol` instead of `db.NewPool`, the exported declarations are enough to report the typo. For `db.newPool`, Wire may need to read the package again to distinguish an unexported function from a missing one.
+
+If a saved type lacks the column of a local provider, Wire rereads that package and its importers. For an external provider or a secondary error in another package, Wire selects source files again to recover the exact location. Other failures, including incomplete imports and mixed diagnostics, go through the full loader.
 
 `wire check` can use compiler declarations for a successful check. For provider errors, Wire runs the full analysis. `wire show` reads a provider's source when compiler data omits its column number. It uses the provider's declared return type even if a consumer refers to that type through an alias. [fallback.go](./loader/fallback.go) delegates unsupported graphs to `go/packages`.
 

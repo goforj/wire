@@ -121,7 +121,8 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	}
 	if loader.ModeFromEnv(env) == loader.ModeAuto {
 		req.FreshDiscovery = cache == nil
-		// Retry at most once for provider columns omitted from saved types.
+		// A single retry can recover private names or missing source columns.
+		// It can select different files, so it must never populate the original cache.
 		for {
 			roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), req)
 			if err != nil {
@@ -129,10 +130,11 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 				break
 			}
 			if errs := collectLoadErrors(roots.Packages); len(errs) > 0 {
-				if paths := unresolvedImports(roots.Packages[0]); len(paths) != 0 {
-					req.SourcePackages = paths
-					debugf(ctx, "generate.declarations=unresolved_selector")
-					break
+				if req.SourcePackages == nil {
+					if paths := privateImports(roots.Packages[0]); len(paths) != 0 {
+						req.SourcePackages, cache = paths, nil
+						continue
+					}
 				}
 				debugf(ctx, "generate.diagnostics=declarations")
 				return nil, errs
@@ -150,10 +152,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 					return results, nil
 				}
 				if ok && req.SourcePackages == nil {
-					req.SourcePackages = paths
-					// A diagnostic reload can select different files. It must
-					// never publish output against the original inputs.
-					cache = nil
+					req.SourcePackages, cache = paths, nil
 					continue
 				}
 			}
@@ -176,14 +175,14 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	return generated, nil
 }
 
-// unresolvedImports asks the full loader to distinguish an unknown name
-// from a private declaration omitted by a package's exported API.
-func unresolvedImports(pkg *packages.Package) map[string]bool {
-	paths := make(map[string]bool)
+// privateImports finds packages that need another check to distinguish a
+// private name from a typo. The exported API already covers public names.
+func privateImports(pkg *packages.Package) map[string]bool {
+	names := make(map[string][]string)
 	for _, file := range pkg.Syntax {
 		for node := range ast.Preorder(file) {
 			sel, ok := node.(*ast.SelectorExpr)
-			if !ok || sel.Sel.IsExported() && pkg.TypesInfo.Uses[sel.Sel] != nil {
+			if !ok || sel.Sel.IsExported() || pkg.TypesInfo.Uses[sel.Sel] != nil {
 				continue
 			}
 			id, ok := sel.X.(*ast.Ident)
@@ -191,11 +190,35 @@ func unresolvedImports(pkg *packages.Package) map[string]bool {
 				continue
 			}
 			if name, ok := pkg.TypesInfo.Uses[id].(*types.PkgName); ok {
-				paths[name.Imported().Path()] = true
+				path := name.Imported().Path()
+				names[path] = append(names[path], sel.Sel.Name)
 			}
 		}
 	}
+	paths := make(map[string]bool)
+	for path, selectors := range names {
+		// Check the scope directly instead of scanning the same files for each name.
+		if len(selectors) > 1 || mayDeclare(pkg.Imports[path], selectors[0]) {
+			paths[path] = true
+		}
+	}
 	return paths
+}
+
+// mayDeclare rules out a misspelling without loading the package graph.
+// Go identifiers appear literally in source. A match in a comment or string
+// only costs another check, and unreadable files require the same retry.
+func mayDeclare(pkg *packages.Package, name string) bool {
+	if pkg == nil || len(pkg.GoFiles) == 0 {
+		return true
+	}
+	for _, path := range pkg.GoFiles {
+		src, err := os.ReadFile(path)
+		if err != nil || bytes.Contains(src, []byte(name)) {
+			return true
+		}
+	}
+	return false
 }
 
 // missingProviderSources selects only providers whose positions must be

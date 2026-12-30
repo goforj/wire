@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/tools/go/packages"
 )
 
 // dependencySourceFixture uses a local proxy so an external provider and
@@ -51,6 +53,8 @@ func New() model.Value { return model.Value{Item: len(strconv.Itoa(1))} }
 func Other() model.Value { return model.Value{} }
 func Need(value model.Value) int { return value.Item }
 func hidden() int { return 1 }
+const über = 2
+// commentOnly is not a declaration.
 `,
 		"service.go": `package service
 
@@ -140,27 +144,67 @@ func TestGenerateFromDependencySource(t *testing.T) {
 	}
 }
 
-// TestGeneratePrivateSelector distinguishes inaccessible package members from
-// undefined names even after a different error has populated typed artifacts.
+// TestGeneratePrivateSelector keeps typos and inaccessible names distinct
+// without requesting compiler exports, even after reusing checked declarations.
 func TestGeneratePrivateSelector(t *testing.T) {
 	root, src, env := dependencySourceFixture(t)
-	env = append(env, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	buildCache := t.TempDir()
+	env = append(env, "GOCACHE="+buildCache, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
 	gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
 	if len(errs) > 0 || len(gens) != 1 || len(gens[0].Errs) > 0 {
 		t.Fatalf("initial generation: %v, %+v", errs, gens)
 	}
-	for _, tc := range []struct{ expr, want string }{
-		{"consumer.hidden", "name hidden not exported by package consumer"},
-		{"service.hidden", "name hidden not exported by package service"},
-		{"service.Unknown", "undefined: service.Unknown"},
+	for _, tc := range []struct {
+		expr string
+		want []string
+	}{
+		{"consumer.hidden", []string{"name hidden not exported by package consumer"}},
+		{"service.hidden", []string{"name hidden not exported by package service"}},
+		{"service.über", []string{"name über not exported by package service"}},
+		{"service.Unknown", []string{"undefined: service.Unknown"}},
+		{"service.new", []string{"undefined: service.new (but have New)"}},
+		{"service.commentOnly", []string{"undefined: service.commentOnly"}},
+		{"service.missing\nvar _ = service.hidden\nvar _ = consumer.hidden", []string{
+			"undefined: service.missing",
+			"name hidden not exported by package service",
+			"name hidden not exported by package consumer",
+		}},
 	} {
 		writeTestSourceFile(t, filepath.Join(root, "wire.go"), src+"var _ = "+tc.expr+"\n")
 		for _, cache := range []string{"1", "1", "0"} {
-			gens, errs := Generate(t.Context(), root, append(env, "WIRE_OUTPUT_CACHE="+cache), []string{"."}, nil)
-			if len(gens) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), tc.want) {
-				t.Fatalf("%s, cache=%s: got %v, %+v, want %q", tc.expr, cache, errs, gens, tc.want)
+			var fallback bool
+			ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+				fallback = fallback || label == "generate.load" || strings.HasSuffix(label, ".golist.wall") && elapsed > 0
+			})
+			gens, errs := Generate(ctx, root, append(env, "WIRE_OUTPUT_CACHE="+cache), []string{"."}, nil)
+			if fallback || len(gens) != 0 || len(errs) != len(tc.want) {
+				t.Fatalf("%s, cache=%s: fallback=%t, got %v, %+v, want %q", tc.expr, cache, fallback, errs, gens, tc.want)
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(errs[i].Error(), want) {
+					t.Fatalf("%s, cache=%s: got %v, want %q", tc.expr, cache, errs[i], want)
+				}
 			}
 		}
+	}
+	if entries, err := os.ReadDir(buildCache); err != nil || len(entries) > 0 {
+		t.Fatalf("diagnostics populated the Go build cache: %d entries, %v", len(entries), err)
+	}
+}
+
+// TestMayDeclare prevents an unavailable source file from hiding a private declaration.
+func TestMayDeclare(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "service.go")
+	writeTestSourceFile(t, file, "package service\nconst hidden = 1\n")
+	for _, pkg := range []*packages.Package{nil, {}, {GoFiles: []string{filepath.Join(dir, "removed.go")}}} {
+		if !mayDeclare(pkg, "missing") {
+			t.Fatalf("ruled out a name without its source: %+v", pkg)
+		}
+	}
+	pkg := &packages.Package{GoFiles: []string{file}}
+	if mayDeclare(pkg, "missing") || !mayDeclare(pkg, "hidden") {
+		t.Fatal("private name detection disagreed with the source")
 	}
 }
 
