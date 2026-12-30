@@ -45,7 +45,10 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*RootL
 	}
 	if len(meta) == 0 {
 		var err error
-		meta, err = runGoList(ctx, goListRequest{WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns, NeedDeps: true, Fresh: true})
+		meta, err = runGoList(ctx, goListRequest{
+			WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns,
+			NeedDeps: true, SkipCompiled: true, Fresh: r.FreshDiscovery,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -126,12 +129,12 @@ func sourcePackages(meta map[string]*packageMeta, workspace string) (map[string]
 		if m == nil || m.Error != nil || (m.Export == "" && path != "unsafe") {
 			return nil, unsupportedError{reason: "compiler could not validate " + path}
 		}
-		if len(m.CgoFiles) != 0 && isLocalSourcePackage(workspace, m) {
+		if len(m.CgoFiles) != 0 && (!m.DepOnly || isLocalSourcePackage(workspace, m)) {
 			return nil, unsupportedError{reason: "local native package " + path}
 		}
-		// Cached discovery covers imports but cannot certify an unchanged body.
-		// Type-check all mutable source when reusing the previous file selection.
-		if packageImportsWire(m) || (m.fromCache && isLocalSourcePackage(workspace, m)) {
+		// An export is stale after any local edit since the last Go listing.
+		// Parents of edited packages must share the new source type identities.
+		if packageImportsWire(m) || m.sourceChanged {
 			source[path] = true
 			queue = append(queue, path)
 		}

@@ -85,15 +85,17 @@ type RootLoadResult struct {
 }
 
 type PackageLoadRequest struct {
-	WD         string
-	Env        []string
-	Tags       string
-	Patterns   []string
-	Mode       packages.LoadMode
-	LoaderMode Mode
-	Fset       *token.FileSet
-	ParseFile  ParseFileFunc
-	Discovery  *DiscoverySnapshot
+	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
+	FreshDiscovery bool
+	WD             string
+	Env            []string
+	Tags           string
+	Patterns       []string
+	Mode           packages.LoadMode
+	LoaderMode     Mode
+	Fset           *token.FileSet
+	ParseFile      ParseFileFunc
+	Discovery      *DiscoverySnapshot
 }
 
 type PackageLoadResult struct {

@@ -257,12 +257,46 @@ type Field struct {
 // In case of duplicate environment variables, the last one in the list
 // takes precedence.
 func Load(ctx context.Context, wd string, env []string, tags string, patterns []string) (*Info, []error) {
+	return loadInfo(ctx, wd, env, tags, patterns, true)
+}
+
+// Check validates providers and injectors without requesting source positions
+// for successful results. Errors still go through the full source loader.
+func Check(ctx context.Context, wd string, env []string, tags string, patterns []string) []error {
+	_, errs := loadInfo(ctx, wd, env, tags, patterns, false)
+	return errs
+}
+
+// loadInfo uses source positions for named sets shown to the user because
+// compiler exports preserve lines but can lose the original column numbers.
+func loadInfo(ctx context.Context, wd string, env []string, tags string, patterns []string, positions bool) (*Info, []error) {
 	loadStart := time.Now()
-	pkgs, errs := load(ctx, wd, env, tags, patterns, nil)
+	var discovery *loader.DiscoverySnapshot
+	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
+		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
+			WD: wd, Env: env, Tags: tags, Patterns: patterns,
+		})
+		if err == nil {
+			info, errs := analyzePackages(ctx, roots.Packages)
+			if len(errs) == 0 && (!positions || len(info.Sets) == 0) {
+				debugf(ctx, "load.packages.backend=declarations")
+				logTiming(ctx, "load.packages", loadStart)
+				return info, nil
+			}
+			discovery = roots.Discovery
+		}
+	}
+	pkgs, errs := load(ctx, wd, env, tags, patterns, discovery)
 	logTiming(ctx, "load.packages", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
 	}
+	return analyzePackages(ctx, pkgs)
+}
+
+// analyzePackages gives check and show the same provider and injector analysis
+// regardless of which loader supplied the source.
+func analyzePackages(ctx context.Context, pkgs []*packages.Package) (*Info, []error) {
 	if len(pkgs) == 0 {
 		return new(Info), nil
 	}
@@ -274,8 +308,8 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 	oc := newObjectCache(pkgs)
 	ec := new(errorCollector)
 	for _, pkg := range pkgs {
-		if isWireImport(pkg.PkgPath) {
-			// The marker function package confuses analysis.
+		if len(pkg.Syntax) == 0 || isWireImport(pkg.PkgPath) {
+			// Neither an ordinary dependency stub nor Wire's own markers can define an injector.
 			continue
 		}
 		pkgStart := time.Now()

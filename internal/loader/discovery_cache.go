@@ -2,313 +2,212 @@ package loader
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
-	"go/parser"
-	"go/token"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"strings"
+	"time"
 
 	"github.com/goforj/wire/internal/cachepaths"
 	"github.com/goforj/wire/internal/cachepolicy"
 )
 
-type discoveryCacheEntry struct {
-	Version   int
-	Meta      map[string]*packageMeta
-	Global    []discoveryFileMeta
-	LocalPkgs []discoveryLocalPackage
+// CachedRequest keeps one validated package selection per request. The caller
+// owns the result type, so the loader need not import the generator.
+type CachedRequest[T any] struct {
+	path    string
+	meta    map[string]*packageMeta
+	inputs  discoveryInputs
+	Results []T
 }
 
-type discoveryLocalPackage struct {
-	ImportPath string
-	Dir        string
-	DirMeta    discoveryDirMeta
-	Files      []discoveryFileFingerprint
+// Discovery supplies the packages needed to regenerate or report diagnostics.
+func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
+	return discoverySnapshotForMeta(c.meta, true)
 }
 
-type discoveryFileMeta struct {
-	Path        string
-	Size        int64
-	ModTime     int64
-	ContentHash string // sha256 of file content
-	IsDir       bool
+// DiscoverGeneration includes every matched package, even those with no injectors.
+func DiscoverGeneration[T any](ctx context.Context, req RootLoadRequest, generator string, options any) (*CachedRequest[T], error) {
+	return discover[T](ctx, goListRequest{
+		WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
+		NeedDeps: true, SkipCompiled: true,
+	}, generator, options)
 }
 
-type discoveryDirMeta struct {
-	Path    string
-	Entries []string
-}
-
-type discoveryFileFingerprint struct {
-	Path string
-	Hash string
-}
-
-const discoveryCacheVersion = 6
-
-func readDiscoveryCache(req goListRequest) (map[string]*packageMeta, bool) {
-	entry, err := loadDiscoveryCacheEntry(req)
-	if err != nil || entry == nil {
-		return nil, false
+// discover asks Go for a new selection only when the inputs that determine
+// package membership or imports have changed.
+func discover[T any](ctx context.Context, req goListRequest, generator string, options any) (*CachedRequest[T], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if !validateDiscoveryCacheEntry(entry) {
-		return nil, false
+	start := time.Now()
+	wd, err := filepath.Abs(req.WD)
+	if err != nil {
+		return nil, err
 	}
-	return entry.Meta, true
+	req.WD = wd
+	path := requestCachePath(req, generator, options)
+	c := readRequest[T](path)
+	logTiming(ctx, "loader.discovery.cache_read.wall", start)
+	if c != nil {
+		logDuration(ctx, "loader.discovery.golist.wall", 0)
+		return c, nil
+	}
+	meta, err := listPackages(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	c = &CachedRequest[T]{meta: meta}
+	if path != "" {
+		start = time.Now()
+		if inputs, ok := captureInputs(req, meta); ok {
+			c.inputs, c.path = inputs, path
+			if generator == "" {
+				_ = c.Store(nil)
+			}
+		}
+		logTiming(ctx, "loader.discovery.cache_build.wall", start)
+	}
+	return c, nil
 }
 
-func buildDiscoveryCacheEntry(req goListRequest, meta map[string]*packageMeta) (*discoveryCacheEntry, error) {
-	workspace := detectModuleRoot(req.WD)
-	useFileContent := cachepolicy.UseFileContent()
-	entry := &discoveryCacheEntry{
-		Version: discoveryCacheVersion,
-		Meta:    meta,
+// requestCachePath separates tools, build targets and output options. Ordinary
+// edits replace the current entry instead of leaving an entry for each change.
+func requestCachePath(req goListRequest, generator string, options any) string {
+	dirEnv, subdir := cachepaths.DiscoveryCacheDirEnv, "discovery-cache"
+	if generator != "" {
+		dirEnv, subdir = cachepaths.OutputCacheDirEnv, "output-cache"
 	}
-	global := []string{
-		filepath.Join(workspace, "go.mod"),
-		filepath.Join(workspace, "go.sum"),
-		filepath.Join(workspace, "go.work"),
-		filepath.Join(workspace, "go.work.sum"),
+	dir, err := cachepaths.Dir(req.Env, dirEnv, subdir)
+	if err != nil {
+		return ""
 	}
-	for _, name := range global {
-		if fm, ok := statDiscoveryFile(name, useFileContent); ok {
-			entry.Global = append(entry.Global, fm)
+	build := buildEnvironment(req.Env)
+	if indirectFlags(build["GOFLAGS"]) {
+		return ""
+	}
+	data, err := json.Marshal([]any{
+		"wire-request-v2", generator, options, cachepolicy.ModeLabel(),
+		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
+		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.NeedDeps, req.SkipCompiled,
+	})
+	if err != nil {
+		return ""
+	}
+	digest := sha256.Sum256(data)
+	return filepath.Join(dir, hex.EncodeToString(digest[:])+".gob")
+}
+
+// indirectFlags identifies build inputs outside the listed source directories.
+func indirectFlags(flags string) bool {
+	for _, flag := range []string{"-overlay", "-modfile", "-pkgdir", "-toolexec"} {
+		if strings.Contains(flags, flag) {
+			return true
 		}
 	}
-	locals := make([]discoveryLocalPackage, 0)
-	for _, pkg := range meta {
-		if pkg == nil || !isLocalSourcePackage(workspace, pkg) {
+	return false
+}
+
+// buildEnvironment follows Go's last-value-wins rule even when a target is
+// explicitly set to the host default, overriding a value in GOENV.
+func buildEnvironment(env []string) map[string]string {
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	build := map[string]string{}
+	for _, item := range env {
+		key, value, ok := strings.Cut(item, "=")
+		if !ok {
 			continue
 		}
-		lp := discoveryLocalPackage{
-			ImportPath: pkg.ImportPath,
-			Dir:        pkg.Dir,
-		}
-		if fm, ok := statDiscoveryDir(pkg.Dir); ok {
-			lp.DirMeta = fm
-		}
-		for _, name := range metaFiles(pkg) {
-			if fm, ok := fingerprintDiscoveryFile(name); ok {
-				lp.Files = append(lp.Files, fm)
-			}
-		}
-		sort.Slice(lp.Files, func(i, j int) bool { return lp.Files[i].Path < lp.Files[j].Path })
-		locals = append(locals, lp)
-	}
-	sort.Slice(locals, func(i, j int) bool { return locals[i].ImportPath < locals[j].ImportPath })
-	entry.LocalPkgs = locals
-	return entry, nil
-}
-
-func validateDiscoveryCacheEntry(entry *discoveryCacheEntry) bool {
-	if entry == nil || entry.Version != discoveryCacheVersion {
-		return false
-	}
-	useFileContent := cachepolicy.UseFileContent()
-	for _, fm := range entry.Global {
-		if !matchesDiscoveryFile(fm, useFileContent) {
-			return false
-		}
-	}
-	for _, lp := range entry.LocalPkgs {
-		if !matchesDiscoveryDir(lp.DirMeta) {
-			return false
-		}
-		for _, fm := range lp.Files {
-			if !matchesDiscoveryFingerprint(fm) {
-				return false
+		switch key {
+		case "PATH", "CC", "CXX", "HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE",
+			ModeEnvVar, cachepaths.DiscoveryCacheDirEnv:
+			build[key] = value
+		default:
+			if strings.HasPrefix(key, "GO") || strings.HasPrefix(key, "CGO_") {
+				build[key] = value
 			}
 		}
 	}
-	return true
+	return build
 }
 
-const discoveryCacheDirEnv = cachepaths.DiscoveryCacheDirEnv
-
-func discoveryCachePath(req goListRequest) (string, error) {
-	dir, err := cachepaths.Dir(req.Env, discoveryCacheDirEnv, "discovery-cache")
-	if err != nil {
-		return "", err
+// readRequest checks the entire file for corruption but leaves the package
+// graph encoded on an unchanged hit. Nil results retain only Go's selection.
+func readRequest[T any](path string) *CachedRequest[T] {
+	if path == "" {
+		return nil
 	}
-	sumReq := struct {
-		Version      int
-		CacheMode    string
-		WD           string
-		Tags         string
-		Patterns     []string
-		NeedDeps     bool
-		SkipCompiled bool
-		Go           string
-	}{
-		Version:      discoveryCacheVersion,
-		CacheMode:    cachepolicy.ModeLabel(),
-		WD:           canonicalLoaderPath(req.WD),
-		Tags:         req.Tags,
-		Patterns:     append([]string(nil), req.Patterns...),
-		NeedDeps:     req.NeedDeps,
-		SkipCompiled: req.SkipCompiled,
-		Go:           runtime.Version(),
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) <= sha256.Size {
+		return nil
 	}
-	key, err := hashGob(sumReq)
-	if err != nil {
-		return "", err
+	payload := data[:len(data)-sha256.Size]
+	digest := sha256.Sum256(payload)
+	if !bytes.Equal(data[len(payload):], digest[:]) {
+		return nil
 	}
-	return filepath.Join(dir, key+".gob"), nil
+	c := &CachedRequest[T]{path: path}
+	dec := gob.NewDecoder(bytes.NewReader(payload))
+	if dec.Decode(&c.inputs) != nil {
+		return nil
+	}
+	state := c.inputs.validate()
+	if state == rediscover || dec.Decode(&c.Results) != nil {
+		return nil
+	}
+	if state == unchanged && len(c.Results) > 0 {
+		return c
+	}
+	if dec.Decode(&c.meta) != nil || len(c.meta) == 0 {
+		return nil
+	}
+	c.inputs.markChanges(c.meta)
+	switch state {
+	case regenerate:
+		c.Results = nil
+	case refresh:
+		_ = c.Store(c.Results)
+	}
+	return c
 }
 
-func loadDiscoveryCacheEntry(req goListRequest) (*discoveryCacheEntry, error) {
-	path, err := discoveryCachePath(req)
-	if err != nil {
-		return nil, err
+// Store publishes all records atomically so concurrent readers cannot mix
+// output from one edit with package metadata from another.
+func (c *CachedRequest[T]) Store(results []T) error {
+	if c.path == "" {
+		return nil
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
 	}
-	defer f.Close()
-	var entry discoveryCacheEntry
-	if err := gob.NewDecoder(f).Decode(&entry); err != nil {
-		return nil, err
-	}
-	return &entry, nil
-}
-
-func saveDiscoveryCacheEntry(req goListRequest, entry *discoveryCacheEntry) error {
-	path, err := discoveryCachePath(req)
+	f, err := os.CreateTemp(dir, ".wire-*")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return gob.NewEncoder(f).Encode(entry)
-}
-
-func statDiscoveryFile(path string, useFileContent bool) (discoveryFileMeta, bool) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return discoveryFileMeta{}, false
-	}
-	h := ""
-	if !info.IsDir() && useFileContent {
-		var err error
-		h, err = hashFileContent(path)
-		if err != nil {
-			return discoveryFileMeta{}, false
-		}
-	}
-	return discoveryFileMeta{
-		Path:        canonicalLoaderPath(path),
-		Size:        info.Size(),
-		ModTime:     info.ModTime().UnixNano(),
-		ContentHash: h,
-		IsDir:       info.IsDir(),
-	}, true
-}
-
-func matchesDiscoveryFile(fm discoveryFileMeta, useFileContent bool) bool {
-	cur, ok := statDiscoveryFile(fm.Path, useFileContent)
-	if !ok {
-		return false
-	}
-	if cur.IsDir != fm.IsDir {
-		return false
-	}
-	if useFileContent {
-		return cur.ContentHash == fm.ContentHash
-	}
-	return cur.Size == fm.Size && cur.ModTime == fm.ModTime
-}
-
-func statDiscoveryDir(path string) (discoveryDirMeta, bool) {
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return discoveryDirMeta{}, false
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	sort.Strings(names)
-	return discoveryDirMeta{
-		Path:    canonicalLoaderPath(path),
-		Entries: names,
-	}, true
-}
-
-func matchesDiscoveryDir(dm discoveryDirMeta) bool {
-	cur, ok := statDiscoveryDir(dm.Path)
-	if !ok {
-		return false
-	}
-	if len(cur.Entries) != len(dm.Entries) {
-		return false
-	}
-	for i := range cur.Entries {
-		if cur.Entries[i] != dm.Entries[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func fingerprintDiscoveryFile(path string) (discoveryFileFingerprint, bool) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return discoveryFileFingerprint{}, false
-	}
+	defer os.Remove(f.Name())
 	sum := sha256.New()
-	sum.Write([]byte(filepath.Base(path)))
-	sum.Write([]byte{0})
-	file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly|parser.ParseComments)
-	if err != nil {
-		sum.Write(src)
-		return discoveryFileFingerprint{
-			Path: canonicalLoaderPath(path),
-			Hash: hex.EncodeToString(sum.Sum(nil)),
-		}, true
-	}
-	if offset := int(file.Package) - 1; offset > 0 && offset <= len(src) {
-		sum.Write(src[:offset])
-	}
-	sum.Write([]byte(file.Name.Name))
-	sum.Write([]byte{0})
-	for _, imp := range file.Imports {
-		if imp.Name != nil {
-			sum.Write([]byte(imp.Name.Name))
+	enc := gob.NewEncoder(io.MultiWriter(f, sum))
+	for _, record := range []any{c.inputs, results, c.meta} {
+		if err := enc.Encode(record); err != nil {
+			f.Close()
+			return err
 		}
-		sum.Write([]byte{0})
-		sum.Write([]byte(imp.Path.Value))
-		sum.Write([]byte{0})
 	}
-	return discoveryFileFingerprint{
-		Path: canonicalLoaderPath(path),
-		Hash: hex.EncodeToString(sum.Sum(nil)),
-	}, true
-}
-
-func matchesDiscoveryFingerprint(fp discoveryFileFingerprint) bool {
-	cur, ok := fingerprintDiscoveryFile(fp.Path)
-	if !ok {
-		return false
+	if _, err := f.Write(sum.Sum(nil)); err != nil {
+		f.Close()
+		return err
 	}
-	return cur.Hash == fp.Hash
-}
-
-func hashGob(v interface{}) (string, error) {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
-		return "", err
+	if err := f.Close(); err != nil {
+		return err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	return hex.EncodeToString(sum[:]), nil
+	return os.Rename(f.Name(), c.path)
 }

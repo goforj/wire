@@ -2,6 +2,7 @@ package wire
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -63,17 +64,16 @@ func TestFrameGenerateCommand(t *testing.T) {
 
 // TestOutputCacheKeySeparatesGenerateCommands prevents one command's header leaking into another.
 func TestOutputCacheKeySeparatesGenerateCommands(t *testing.T) {
-	root := &packages.Package{PkgPath: "example.com/fixture"}
-	keys := make(map[string]string)
-	wd := t.TempDir()
-	for _, command := range []string{"", "go tool wire", "$WIRE_GO tool wire"} {
-		key, _, err := outputCacheKey(wd, &GenerateOptions{GenerateCommand: command}, root)
-		if err != nil {
-			t.Fatal(err)
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := createImportBenchFixture(t, 1, "github.com/goforj/wire", repo)
+	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+	for _, cmd := range []string{"go tool wire", "custom wire", "go tool wire"} {
+		results, errs := Generate(t.Context(), wd, env, []string{"."}, &GenerateOptions{GenerateCommand: cmd})
+		if len(errs) > 0 || len(results) != 1 || !strings.Contains(string(results[0].Content), "//go:generate "+cmd+" gen") {
+			t.Fatalf("generate command %q: %v, %v", cmd, results, errs)
 		}
-		if previous, exists := keys[key]; exists {
-			t.Fatalf("commands %q and %q share output cache key", previous, command)
-		}
-		keys[key] = command
 	}
 }

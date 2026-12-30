@@ -44,7 +44,7 @@ func (e unsupportedError) Error() string { return e.reason }
 
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
-	fromCache       bool
+	sourceChanged   bool
 	ImportPath      string
 	Name            string
 	Dir             string
@@ -517,8 +517,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
 		var typeErrors []packages.Error
 		cfg := &types.Config{
-			Sizes:            types.SizesFor("gc", runtime.GOARCH),
-			IgnoreFuncBodies: !isLocal,
+			Sizes: types.SizesFor("gc", runtime.GOARCH),
+			// Even an immutable module can be a target with wire.Build calls.
+			IgnoreFuncBodies: !isLocal && !isTarget,
 			Importer: importerFunc(func(importPath string) (*types.Package, error) {
 				if importPath == "unsafe" {
 					return types.Unsafe, nil
@@ -1191,26 +1192,18 @@ func isLocalSourcePackage(workspaceRoot string, meta *packageMeta) bool {
 	if mod == nil {
 		return false
 	}
-	if mod.Main {
-		return true
-	}
-	return canonicalLoaderPath(mod.Dir) == canonicalLoaderPath(meta.Dir) || isWorkspacePackage(canonicalLoaderPath(mod.Dir), meta.Dir)
+	return isWorkspacePackage(canonicalLoaderPath(mod.Dir), meta.Dir)
 }
 
 func localSourceModule(mod *goListModule) *goListModule {
 	if mod == nil {
 		return nil
 	}
-	if mod.Replace != nil {
-		if local := localSourceModule(mod.Replace); local != nil {
-			return local
-		}
+	if mod.Replace != nil && mod.Replace.Dir != "" && mod.Replace.Version == "" {
+		return mod.Replace
 	}
 	if mod.Main && mod.Dir != "" {
 		return mod
-	}
-	if mod.Replace != nil && mod.Replace.Dir != "" {
-		return mod.Replace
 	}
 	return nil
 }

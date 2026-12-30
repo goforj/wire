@@ -15,6 +15,8 @@
 package loader
 
 import (
+	"go/token"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -39,7 +41,7 @@ func TestDeclarationSources(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("live source: %v, %v", got, err)
 	}
-	meta["mutable"].fromCache = true
+	meta["mutable"].sourceChanged = true
 	want["lib"], want["mutable"] = true, true
 	got, err = sourcePackages(meta, root)
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -94,5 +96,37 @@ func TestGoListFields(t *testing.T) {
 	}
 	if got := strings.Join(names, ","); got != goListFields {
 		t.Fatalf("go list fields = %s, packageMeta uses %s", goListFields, got)
+	}
+}
+
+// TestVersionedTargetBodies exercises an injector outside the workspace.
+// A versioned replacement is immutable, but Wire still needs the target's calls.
+func TestVersionedTargetBodies(t *testing.T) {
+	wd := canonicalLoaderPath(t.TempDir())
+	dir := canonicalLoaderPath(t.TempDir())
+	path := filepath.Join(dir, "inject.go")
+	writeTestFile(t, path, "package app\nfunc Provide() int { return 1 }\nfunc Inject() int { return Provide() }\n")
+	const target = "example.org/original"
+	meta := map[string]*packageMeta{
+		target: {Name: "app", ImportPath: target, Dir: dir, GoFiles: []string{path}, Export: "unused",
+			Module: &goListModule{Replace: &goListModule{Dir: dir, Version: "v1.0.0"}}},
+	}
+	for _, declarations := range []bool{false, true} {
+		l := newCustomTypedGraphLoader(t.Context(), wd, nil, token.NewFileSet(), meta, map[string]struct{}{target: {}}, nil, 0)
+		if declarations {
+			l.source = map[string]bool{target: true}
+		}
+		pkg, err := l.loadPackage(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider := pkg.Types.Scope().Lookup("Provide")
+		found := false
+		for _, obj := range pkg.TypesInfo.Uses {
+			found = found || obj == provider
+		}
+		if provider == nil || !found {
+			t.Fatalf("target call missing with declarations=%t", declarations)
+		}
 	}
 }

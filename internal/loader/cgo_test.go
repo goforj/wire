@@ -49,12 +49,8 @@ func TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors(t *testing.T) {
 			t.Fatal("native constructor was lost")
 		}
 	}
-	entry, err := buildDiscoveryCacheEntry(goListRequest{WD: root, Env: os.Environ()}, discovery.Discovery.meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, bridge, "package native\n\nimport _ \"strings\"\n\nfunc New() *Value { return &Value{Number: 8} }\n")
-	if validateDiscoveryCacheEntry(entry) {
-		t.Fatal("native source edit retained stale discovery")
+	// Native declarations can depend on headers absent from the Go file set.
+	if _, ok := captureInputs(goListRequest{WD: root, Env: os.Environ()}, discovery.Discovery.meta); ok {
+		t.Fatal("native graph reused a Go-only input manifest")
 	}
 }

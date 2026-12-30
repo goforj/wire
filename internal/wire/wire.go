@@ -110,19 +110,24 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	if err := validateGenerateCommand(opts.GenerateCommand); err != nil {
 		return nil, []error{err}
 	}
-	cacheCandidates, cached, discovery, ok := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
-	if ok {
-		return cached, nil
+	cache := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
+	var discovery *loader.DiscoverySnapshot
+	if cache != nil {
+		if len(cache.Results) > 0 {
+			return cache.Results, nil
+		}
+		discovery = cache.Discovery()
 	}
 	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
 		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
-			Discovery: discovery, WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
+			Discovery: discovery, FreshDiscovery: cache == nil,
+			WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
 		})
 		if err == nil {
 			results := generatePackages(ctx, roots.Packages, opts)
 			if completeInjectors(results) {
 				debugf(ctx, "generate.loader=declarations")
-				writeGenerateOutputCache(cacheCandidates, results)
+				cacheGeneration(ctx, cache, results)
 				return results, nil
 			}
 			// The full checker needs the same files to report provider errors.
@@ -142,7 +147,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		return nil, errs
 	}
 	generated := generatePackages(ctx, pkgs, opts)
-	writeGenerateOutputCache(cacheCandidates, generated)
+	cacheGeneration(ctx, cache, generated)
 	return generated, nil
 }
 

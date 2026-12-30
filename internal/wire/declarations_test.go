@@ -228,3 +228,52 @@ func broken() int {return "wrong"}
 		t.Fatalf("cancellation: %v", errs)
 	}
 }
+
+// TestCheckAndShowPositions requires exact source locations when showing
+// named sets. A successful check can use compiler exports for the same input.
+func TestCheckAndShowPositions(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, err := filepath.EvalSymlinks(createImportBenchFixture(t, 1, "github.com/goforj/wire", repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAppShapeFile(t, filepath.Join(wd, "set.go"), `package app
+import (
+	"github.com/goforj/wire"
+	"example.com/importbench/dep0000"
+)
+var Set = wire.NewSet(dep0000.Provide)
+`)
+	env := append(os.Environ(), "GOFLAGS=-mod=mod", "GOENV=off", "GOWORK=off", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto")
+	patterns := []string{"."}
+	for range 2 {
+		used := false
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			used = used || label == "load.packages.backend=declarations"
+		})
+		if errs := Check(ctx, wd, env, "", patterns); len(errs) > 0 || !used {
+			t.Fatalf("check declarations=%t, errors=%v", used, errs)
+		}
+		info, errs := Load(t.Context(), wd, env, "", patterns)
+		if len(errs) > 0 || len(info.Injectors) != 1 {
+			t.Fatalf("show: %v, %v", info, errs)
+		}
+		set := info.Sets[ProviderSetID{ImportPath: "example.com/importbench/app", VarName: "Set"}]
+		if set == nil || len(set.Providers) != 1 {
+			t.Fatalf("missing provider: %v", set)
+		}
+		pos := info.Fset.Position(set.Providers[0].Pos)
+		if filepath.Base(pos.Filename) != "dep.go" || pos.Line != 5 || pos.Column != 6 {
+			t.Fatalf("show position = %s, want dep.go:5:6", pos)
+		}
+	}
+	writeAppShapeFile(t, filepath.Join(filepath.Dir(wd), "dep0000/dep.go"), strings.Replace(importBenchDepFile(0, "base"), "Provide()", "Provide(string)", 1))
+	got := fmt.Sprint(Check(t.Context(), wd, env, "", patterns))
+	want := fmt.Sprint(Check(t.Context(), wd, append(env, "WIRE_LOADER_MODE=fallback"), "", patterns))
+	if got != want || !strings.Contains(got, "no provider found for string") {
+		t.Fatalf("check lost diagnostic details:\n%s\nwant:\n%s", got, want)
+	}
+}

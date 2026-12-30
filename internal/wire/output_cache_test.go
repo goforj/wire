@@ -3,57 +3,29 @@ package wire
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goforj/wire/internal/cachepolicy"
-	"golang.org/x/tools/go/packages"
 )
 
-// TestIsLocalWirePackage distinguishes mutable local sources from versioned dependencies.
-func TestIsLocalWirePackage(t *testing.T) {
-	root := t.TempDir()
-	tooling, sibling := filepath.Join(root, "tooling"), filepath.Join(root, "sibling")
-	for _, dir := range []string{tooling, sibling} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tests := []struct {
-		name string
-		pkg  *packages.Package
-		want bool
-	}{
-		{"nil", nil, false},
-		{"no files", &packages.Package{}, false},
-		{"current module", &packages.Package{GoFiles: []string{filepath.Join(tooling, "p.go")}}, true},
-		{"workspace sibling", &packages.Package{GoFiles: []string{filepath.Join(sibling, "p.go")}, Module: &packages.Module{Main: true, Dir: sibling}}, true},
-		{"filesystem replacement", &packages.Package{GoFiles: []string{filepath.Join(sibling, "p.go")}, Module: &packages.Module{Replace: &packages.Module{Dir: sibling}}}, true},
-		{"versioned replacement", &packages.Package{GoFiles: []string{filepath.Join(sibling, "p.go")}, Module: &packages.Module{Replace: &packages.Module{Dir: sibling, Version: "v1.2.3"}}}, false},
-		{"versioned dependency", &packages.Package{GoFiles: []string{filepath.Join(sibling, "p.go")}, Module: &packages.Module{Dir: sibling, Version: "v1.2.3"}}, false},
-		{"outside module directory", &packages.Package{GoFiles: []string{filepath.Join(root, "sibling-other", "p.go")}, Module: &packages.Module{Main: true, Dir: sibling}}, false},
-		{"incomplete module metadata", &packages.Package{GoFiles: []string{filepath.Join(sibling, "p.go")}, Module: &packages.Module{Main: true}}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isLocalWirePackage(tooling, tt.pkg); got != tt.want {
-				t.Fatalf("isLocalWirePackage = %t, want %t", got, tt.want)
-			}
-		})
-	}
-}
-
+// TestOutputCacheEnabled protects both cache opt-outs and explicit loader modes.
 func TestOutputCacheEnabled(t *testing.T) {
-	ctx := context.Background()
 	tests := []struct {
 		name string
 		env  []string
 		want bool
 	}{
+		{
+			name: "forced fallback",
+			env:  []string{"WIRE_LOADER_MODE=fallback"},
+			want: false,
+		},
 		{
 			name: "enabled with artifacts",
 			env:  []string{"WIRE_LOADER_ARTIFACTS=1"},
@@ -72,95 +44,10 @@ func TestOutputCacheEnabled(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := outputCacheEnabled(ctx, t.TempDir(), tt.env); got != tt.want {
+			if got := outputCacheEnabled(tt.env); got != tt.want {
 				t.Fatalf("outputCacheEnabled(..., %v) = %v, want %v", tt.env, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestOutputCacheKeyDefaultModTimeIgnoresContentOnlyChangeWithSameMetadata(t *testing.T) {
-	restore := cachepolicy.SetForTest(cachepolicy.ModeMTime)
-	defer restore()
-
-	wd := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wd, "go.mod"), []byte("module example.com/app\n\ngo 1.19\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goFile := filepath.Join(wd, "wire.go")
-	if err := os.WriteFile(goFile, []byte("package app\n\nfunc Init() string { return \"one\" }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(goFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := &packages.Package{
-		PkgPath: "example.com/app",
-		GoFiles: []string{goFile},
-	}
-
-	first, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
-	if err != nil {
-		t.Fatalf("outputCacheKey(first) error = %v", err)
-	}
-
-	if err := os.WriteFile(goFile, []byte("package app\n\nfunc Init() string { return \"two\" }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(goFile, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-
-	second, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
-	if err != nil {
-		t.Fatalf("outputCacheKey(second) error = %v", err)
-	}
-
-	if first != second {
-		t.Fatalf("default mod-time output cache key changed: %q != %q", first, second)
-	}
-}
-
-func TestOutputCacheKeyContentModeDetectsContentOnlyChangeWithSameMetadata(t *testing.T) {
-	wd := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wd, "go.mod"), []byte("module example.com/app\n\ngo 1.19\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goFile := filepath.Join(wd, "wire.go")
-	if err := os.WriteFile(goFile, []byte("package app\n\nfunc Init() string { return \"one\" }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(goFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := &packages.Package{
-		PkgPath: "example.com/app",
-		GoFiles: []string{goFile},
-	}
-	restore := cachepolicy.SetForTest(cachepolicy.ModeContent)
-	defer restore()
-
-	first, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
-	if err != nil {
-		t.Fatalf("outputCacheKey(first) error = %v", err)
-	}
-
-	if err := os.WriteFile(goFile, []byte("package app\n\nfunc Init() string { return \"two\" }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(goFile, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-
-	second, _, err := outputCacheKey(wd, &GenerateOptions{}, root)
-	if err != nil {
-		t.Fatalf("outputCacheKey(second) error = %v", err)
-	}
-
-	if first == second {
-		t.Fatalf("content-based output cache key did not change")
 	}
 }
 
@@ -174,7 +61,8 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	const module = "github.com/goforj/wire"
 	wd := createImportBenchFixture(t, 1, module, repo)
 	// Let Go align the benchmark fixture's minimum version with the local module.
-	env := append(os.Environ(), "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
+	dir := t.TempDir()
+	env := append(os.Environ(), "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+dir, "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
 	patterns := []string{"."}
 	generate := func(env []string) []byte {
 		t.Helper()
@@ -186,7 +74,8 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	}
 	check := func(wantHit bool) {
 		t.Helper()
-		_, _, _, hit := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+		cache := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+		hit := cache != nil && len(cache.Results) == 1
 		if hit != wantHit {
 			t.Fatalf("cache hit = %t, want %t", hit, wantHit)
 		}
@@ -199,18 +88,12 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	generate(env)
 	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "body")
 	check(true)
-	candidates, _, _, hit := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
-	if !hit || len(candidates) != 1 {
-		t.Fatal("expected one cached injector after the body edit")
+	entries, err := filepath.Glob(filepath.Join(dir, "output-cache", "*.gob"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("want one cached request, got %v, %v", entries, err)
 	}
-	for _, candidate := range candidates {
-		entry, ok := readOutputCache(candidate.path)
-		if !ok || len(entry.Dependencies) == 0 || !slices.Equal(entry.Dependencies, candidate.dependencies) {
-			t.Fatal("a subsequent build would reparse the edited dependency")
-		}
-		if err := os.Truncate(candidate.path, 8); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Truncate(entries[0], 8); err != nil {
+		t.Fatal(err)
 	}
 	check(false)
 	check(true)
@@ -224,75 +107,46 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	check(true)
 }
 
-// TestDependencyFingerprint checks that only named function and method bodies are elided.
-func TestDependencyFingerprint(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "provider.go")
-	files := []string{path}
-	const src = `package p
-type T int
-// M provides a method body that Wire never copies.
-func (t T) M() int { return 1 }
-var Set = NewSet(A)
-var F = func() int { return 2 }
-`
-	write := func(s string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, _, err := fingerprintDependencies(files, nil); !os.IsNotExist(err) {
-		t.Fatalf("missing dependency: %v", err)
-	}
-	write(src)
-	prev, hit, err := fingerprintDependencies(files, nil)
-	if err != nil || hit {
-		t.Fatalf("initial fingerprint: hit %t, err %v", hit, err)
-	}
-	for _, tc := range []struct {
-		from, to string
-		hit      bool
-	}{
-		{"return 1", "return 1", true},
-		{"return 1", "f := func() int { return 3 }; return f()", true},
-		{"M()", "M(x int)", false},
-		{"NewSet(A)", "NewSet(B)", false},
-		{"return 2", "return 3", false},
-		{"type T int", "type T int64", false},
-	} {
-		write(strings.Replace(src, tc.from, tc.to, 1))
-		if _, hit, err := fingerprintDependencies(files, prev); err != nil || hit != tc.hit {
-			t.Errorf("%s: hit %t, err %v", tc.to, hit, err)
-		}
-	}
-	write(src + "func broken(")
-	if _, _, err := fingerprintDependencies(files, prev); err == nil {
-		t.Error("accepted malformed dependency")
-	}
-}
-
-// TestOutputCacheGeneratorUpgrade prevents a previously successful generation from hiding new validation errors.
-func TestOutputCacheGeneratorUpgrade(t *testing.T) {
-	wd := t.TempDir()
-	root := &packages.Package{PkgPath: "example.com/app"}
-	key := func(version string) string {
-		t.Helper()
-		info := &debug.BuildInfo{Main: debug.Module{Path: "github.com/goforj/wire", Version: version}}
-		k, _, err := outputCacheKeyForGenerator(wd, &GenerateOptions{}, root, generatorVersion(info))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return filepath.Join(wd, k)
-	}
-	old := key("v1.4.0")
-	if err := writeOutputCache(old, &outputCacheEntry{Version: outputCacheVersion, Content: []byte("func Init() {}")}); err != nil {
+// TestGenerateSameMetadataEdit prevents an editor that preserves timestamps
+// from leaving an old injector body in either cache mode.
+func TestGenerateSameMetadataEdit(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, hit := readOutputCache(key("v1.4.0")); !hit {
-		t.Fatal("unchanged generator missed cached output")
-	}
-	if _, hit := readOutputCache(key("v1.4.1")); hit {
-		t.Fatal("new generator reused stale output")
+	const module = "github.com/goforj/wire"
+	for _, mode := range []string{cachepolicy.ModeMTime, cachepolicy.ModeContent} {
+		t.Run(mode, func(t *testing.T) {
+			defer cachepolicy.SetForTest(mode)()
+			wd := createImportBenchFixture(t, 1, module, repo)
+			path := filepath.Join(wd, "wire.go")
+			env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+			gen := func() []byte {
+				results, errs := Generate(t.Context(), wd, env, []string{"."}, nil)
+				if len(errs) > 0 || len(results) != 1 || len(results[0].Errs) > 0 {
+					t.Fatalf("generation failed: %v, %v", errs, results)
+				}
+				return results[0].Content
+			}
+			before := gen()
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bytes.ReplaceAll(src, []byte("provideApp"), []byte("provideAPI")), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if after := gen(); bytes.Equal(before, after) || !bytes.Contains(after, []byte("provideAPI")) {
+				t.Fatalf("returned stale output: %s", after)
+			}
+		})
 	}
 }
 
@@ -329,4 +183,109 @@ func TestGeneratorVersionFallback(t *testing.T) {
 			t.Fatalf("version %q should use the executable", version)
 		}
 	}
+}
+
+// TestGenerateConsecutiveEdits requires earlier edits to survive a later edit
+// in another package without re-listing an unchanged import graph.
+func TestGenerateConsecutiveEdits(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const module = "github.com/goforj/wire"
+	wd := createImportBenchFixture(t, 2, module, repo)
+	dir := t.TempDir()
+	env := append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+dir, "WIRE_LOADER_MODE=auto", "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
+	check := func(want string, list, hit bool) {
+		t.Helper()
+		var listed, reused, declarations bool
+		ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+			switch label {
+			case "loader.discovery.golist.wall":
+				listed = elapsed != 0
+			case "generate.output_cache=hit":
+				reused = true
+			case "generate.loader=declarations":
+				declarations = true
+			}
+		})
+		results, errs := Generate(ctx, wd, env, []string{"."}, nil)
+		if len(errs) > 0 || len(results) != 1 || len(results[0].Errs) > 0 || !strings.Contains(string(results[0].Content), want) {
+			t.Fatalf("expected %q after edit: %v, %v", want, results, errs)
+		}
+		if listed != list || hit != reused || declarations == hit {
+			t.Fatalf("listed=%t, hit=%t, declarations=%t, want list=%t and hit=%t", listed, reused, declarations, list, hit)
+		}
+	}
+	check("dep0000.Provide()", true, false)
+	check("dep0000.Provide()", false, true)
+	src := strings.ReplaceAll(importBenchDepFile(0, "base"), "Provide", "Updated")
+	writeAppShapeFile(t, filepath.Join(filepath.Dir(wd), "dep0000/dep.go"), src)
+	wire := strings.ReplaceAll(importBenchWireFile(2, module), "dep0000.Provide", "dep0000.Updated")
+	writeAppShapeFile(t, filepath.Join(wd, "wire.go"), wire)
+	check("dep0000.Updated()", false, false)
+	writeImportBenchDepFile(t, filepath.Dir(wd), 1, "shape")
+	check("dep0000.Updated()", false, false)
+	check("dep0000.Updated()", false, true)
+	entries, err := filepath.Glob(filepath.Join(dir, "output-cache", "*.gob"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("edits should replace the original entry: %v, %v", entries, err)
+	}
+}
+
+// TestGenerateWildcardInputs protects cached empty results and file selection
+// when an initially inactive file or a newly created package joins the graph.
+func TestGenerateWildcardInputs(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := createImportBenchFixture(t, 1, "github.com/goforj/wire", repo)
+	root := filepath.Dir(app)
+	env := append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto", "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+	check := func(count int, hit bool, problem string) {
+		t.Helper()
+		reused := false
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			reused = reused || label == "generate.output_cache=hit"
+		})
+		results, errs := Generate(ctx, root, env, []string{"./..."}, nil)
+		if hit != reused {
+			t.Fatalf("cache hit=%t, want %t", reused, hit)
+		}
+		if problem != "" {
+			if !strings.Contains(fmt.Sprint(errs), problem) {
+				t.Fatalf("missing diagnostic %s: %v", problem, errs)
+			}
+			return
+		}
+		if len(errs) != 0 || len(results) != count {
+			t.Fatalf("expected %d packages: %v, %v", count, results, errs)
+		}
+		for _, gen := range results {
+			if len(gen.Errs) > 0 || (len(gen.Content) > 0) != strings.HasSuffix(gen.PkgPath, "/app") {
+				t.Fatalf("wrong wildcard result for %s: %v", gen.PkgPath, gen.Errs)
+			}
+		}
+	}
+	inactive := filepath.Join(app, "inactive.go")
+	const disabled = "//go:build disabled\n\npackage app\nvar Bad = missing\n"
+	writeAppShapeFile(t, inactive, disabled)
+	check(2, false, "")
+	check(2, true, "")
+	writeAppShapeFile(t, inactive, "package app\nvar Bad = missing\n")
+	check(0, false, "missing")
+	writeAppShapeFile(t, inactive, disabled)
+	newFile := filepath.Join(root, "other/other.go")
+	writeAppShapeFile(t, newFile, "package other\nvar Value = 3\n")
+	check(3, false, "")
+	check(3, true, "")
+	writeAppShapeFile(t, newFile, "package other\nvar Value = unknown\n")
+	check(0, false, "unknown")
+	writeAppShapeFile(t, newFile, "package other\nvar Value = 4\n")
+	check(3, false, "")
+	if err := os.Remove(newFile); err != nil {
+		t.Fatal(err)
+	}
+	check(2, false, "")
 }

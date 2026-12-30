@@ -40,26 +40,20 @@ type goListRequest struct {
 	SkipCompiled bool
 }
 
-// runGoList preserves source classifications across live and cached package discovery.
+// runGoList shares input validation with generation for callers that only need metadata.
 func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
-	cacheReadStart := time.Now()
-	if !req.Fresh {
-		if cached, ok := readDiscoveryCache(req); ok {
-			for _, m := range cached {
-				if m != nil {
-					m.fromCache = true
-				}
-			}
-			logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
-			logDuration(ctx, "loader.discovery.golist.wall", 0)
-			logDuration(ctx, "loader.discovery.decode.wall", 0)
-			logDuration(ctx, "loader.discovery.canonicalize.wall", 0)
-			logDuration(ctx, "loader.discovery.cache_build.wall", 0)
-			logDuration(ctx, "loader.discovery.cache_write.wall", 0)
-			return cached, nil
-		}
+	if req.Fresh {
+		return listPackages(ctx, req)
 	}
-	logDuration(ctx, "loader.discovery.cache_read.wall", time.Since(cacheReadStart))
+	cache, err := discover[struct{}](ctx, req, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	return cache.meta, nil
+}
+
+// listPackages leaves source selection and compiler validation to Go.
+func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
 	args := []string{"list", "-json=" + goListFields, "-e", "-export"}
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
@@ -138,19 +132,8 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 		logDuration(ctx, "loader.declarations.golist.wall", goListDuration)
 		return out, nil
 	}
-	cacheBuildStart := time.Now()
-	entry, err := buildDiscoveryCacheEntry(req, out)
-	cacheBuildDuration := time.Since(cacheBuildStart)
-	if err == nil && entry != nil {
-		cacheWriteStart := time.Now()
-		_ = saveDiscoveryCacheEntry(req, entry)
-		logDuration(ctx, "loader.discovery.cache_write.wall", time.Since(cacheWriteStart))
-	} else {
-		logDuration(ctx, "loader.discovery.cache_write.wall", 0)
-	}
 	logDuration(ctx, "loader.discovery.golist.wall", goListDuration)
 	logDuration(ctx, "loader.discovery.decode.wall", decodeDuration)
 	logDuration(ctx, "loader.discovery.canonicalize.wall", canonicalizeDuration)
-	logDuration(ctx, "loader.discovery.cache_build.wall", cacheBuildDuration)
 	return out, nil
 }
