@@ -247,13 +247,20 @@ func TestDeclarationInvalidBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &DiscoverySnapshot{meta: meta, cacheTypes: true, localTypes: []byte{0xff}}
+	d := &DiscoverySnapshot{meta: meta, cacheTypes: true, localTypes: declarationBundle{Data: []byte{0xff}}}
 	load := PackageLoadRequest{WD: req.WD, Env: req.Env, Discovery: d}
-	if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes != nil {
+	if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
 		t.Fatalf("invalid bundle survived: %v", err)
 	}
-	if _, err := LoadInjectorDeclarations(t.Context(), load); err != nil || len(d.localTypes) == 0 {
+	if _, err := LoadInjectorDeclarations(t.Context(), load); err != nil || len(d.localTypes.Data) == 0 {
 		t.Fatalf("could not reconstruct declarations: %v", err)
+	}
+	valid := d.localTypes
+	for _, paths := range [][]string{nil, {"example.org/other"}} {
+		d.localTypes = declarationBundle{Paths: paths, Data: valid.Data}
+		if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
+			t.Fatalf("accepted mismatched package list %v: %v", paths, err)
+		}
 	}
 }
 
@@ -267,6 +274,9 @@ func TestDeclarationImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}, meta)
+	if err := l.useDeclarations(PackageLoadRequest{}); err != nil {
+		t.Fatal(err)
+	}
 	first, err := l.importDeclarations("cmp")
 	if err != nil || first.Scope().Lookup("Or") == nil {
 		t.Fatalf("cannot read cmp.Or: %v", err)

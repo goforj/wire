@@ -96,7 +96,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v3", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v4", generator, options, cachepolicy.ModeLabel(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
 	})
@@ -218,7 +218,7 @@ func (c *CachedRequest[T]) Store(results []T) error {
 	enc := gob.NewEncoder(io.MultiWriter(f, sum))
 	bundle := c.snapshot.localTypes
 	if len(results) == 0 {
-		bundle = nil
+		bundle = declarationBundle{}
 	}
 	for _, record := range []any{c.inputs, results, c.snapshot.meta, bundle} {
 		if err := enc.Encode(record); err != nil {

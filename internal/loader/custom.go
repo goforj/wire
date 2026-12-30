@@ -79,6 +79,7 @@ type customTypedGraphLoader struct {
 	parseFile        ParseFileFunc
 	packages         map[string]*packages.Package
 	typesPkgs        map[string]*types.Package
+	compiler         types.Importer
 	reusable         map[string]*types.Package
 	loading          map[string]bool
 	isLocalCache     map[string]bool

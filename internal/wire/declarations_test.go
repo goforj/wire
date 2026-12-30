@@ -325,7 +325,7 @@ func checkDeclarationEdit(t *testing.T, root string, env []string, pattern, name
 		}
 		return
 	}
-	if errs != "[]" || !declarations || !bytes.Contains(got, []byte(name+"()")) {
+	if errs != "[]" || !declarations || !bytes.Contains(got, []byte(name+"(")) {
 		t.Fatalf("%s: declarations=%t, errors=%s, output=%s", name, declarations, errs, got)
 	}
 }
@@ -388,6 +388,19 @@ func Init() lib.Box[time.Time] { wire.Build(relay.Set, Now); return lib.Box[time
 	write("lib/extra.go", "package lib\n")
 	check("Rediscover", "", "")
 	check("Reused", "1", "")
+	// The compiler can also supply time.Time indirectly through context.
+	// The injector must agree with lib.Stamp even without importing time.
+	const deadline = `//go:build wireinject
+
+package app
+import ("github.com/goforj/wire"; "example.com/di/relay"; "example.com/di/lib"; "context")
+func Now(ctx context.Context) lib.Stamp { t, _ := ctx.Deadline(); return t }
+func Init(ctx context.Context) lib.Box[lib.Stamp] { wire.Build(relay.Set, Now); return lib.Box[lib.Stamp]{} }
+`
+	write("app/wire.go", deadline)
+	checkDeclarationEdit(t, root, env, "./app", "Now", "", "")
+	write("app/wire.go", strings.ReplaceAll(deadline, "Now", "Deadline"))
+	checkDeclarationEdit(t, root, env, "./app", "Deadline", "1", "")
 }
 
 // TestDeclarationCachedImporters checks that editing a method invalidates all

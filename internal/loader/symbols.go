@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/importer"
 	"go/types"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -37,22 +39,25 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*Packa
 	return loadPackagesCustom(ctx, r, true)
 }
 
-// useDeclarations shares one type identity per path. Cached declarations and
-// compiler exports follow the same invalidation rule for source edits.
+// declarationBundle records package membership separately so Wire can decide
+// which imports need fresh compiler types before decoding the saved references.
+type declarationBundle struct {
+	Paths []string
+	Data  []byte
+}
+
+// useDeclarations uses the toolchain's importer for its own compiler format.
+// Only the local bundle is written and read by the same version of x/tools.
 func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
+	d := req.Discovery
 	var checked map[string]bool
-	if d := req.Discovery; d != nil && d.cacheTypes {
-		if len(d.localTypes) == 0 {
+	if d != nil && d.cacheTypes {
+		if len(d.localTypes.Data) == 0 {
 			l.reusable = make(map[string]*types.Package)
 		} else {
-			pkgs, err := gcexportdata.ReadBundle(bytes.NewReader(d.localTypes), l.fset, l.typesPkgs)
-			if err != nil {
-				d.localTypes = nil
-				return fmt.Errorf("read local declarations: %w", err)
-			}
-			checked = make(map[string]bool, len(pkgs))
-			for _, pkg := range pkgs {
-				checked[pkg.Path()] = true
+			checked = make(map[string]bool, len(d.localTypes.Paths))
+			for _, path := range d.localTypes.Paths {
+				checked[path] = true
 			}
 		}
 	}
@@ -60,22 +65,70 @@ func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
 	if err != nil {
 		return err
 	}
-	for path := range source {
+	l.source = source
+	l.compiler = importer.ForCompiler(l.fset, "gc", func(path string) (io.ReadCloser, error) {
+		m := l.meta[path]
+		if m == nil || m.Export == "" || source[path] {
+			return nil, fmt.Errorf("missing compiler declarations for %s", path)
+		}
+		return os.Open(m.Export)
+	})
+	if checked != nil {
+		if err := l.restoreDeclarations(d.localTypes, checked); err != nil {
+			d.localTypes = declarationBundle{}
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreDeclarations seeds the bundle with the type identities used by the
+// remaining source files. For example, a local alias of time.Time must point
+// at exactly the same type as a direct import of time by the injector.
+func (l *customTypedGraphLoader) restoreDeclarations(saved declarationBundle, checked map[string]bool) error {
+	for path := range l.source {
+		for _, dep := range l.meta[path].Imports {
+			if l.source[dep] || checked[dep] || dep == "unsafe" {
+				continue
+			}
+			pkg, err := l.importDeclarations(dep)
+			if err != nil {
+				return err
+			}
+			l.typesPkgs[dep] = pkg
+			for _, ref := range pkg.Imports() {
+				l.typesPkgs[ref.Path()] = ref
+			}
+		}
+	}
+	pkgs, err := gcexportdata.ReadBundle(bytes.NewReader(saved.Data), l.fset, l.typesPkgs)
+	if err != nil {
+		return fmt.Errorf("read local declarations: %w", err)
+	}
+	if len(pkgs) != len(checked) {
+		return fmt.Errorf("incomplete local declarations")
+	}
+	for _, pkg := range pkgs {
+		if !checked[pkg.Path()] {
+			return fmt.Errorf("unexpected local declarations for %s", pkg.Path())
+		}
+	}
+	for path := range l.source {
 		delete(l.typesPkgs, path)
 		delete(checked, path)
 	}
 	if len(checked) > 0 {
 		logInt(l.ctx, "loader.declarations.reused", len(checked))
 	}
-	l.source = source
 	return nil
 }
 
 // saveDeclarations stores ordinary local packages once per package selection.
 // A shared bundle avoids duplicating named types across individual files.
 func (l *customTypedGraphLoader) saveDeclarations(d *DiscoverySnapshot) {
-	pkgs := make([]*types.Package, 0, len(l.reusable))
-	for _, path := range slices.Sorted(maps.Keys(l.reusable)) {
+	paths := slices.Sorted(maps.Keys(l.reusable))
+	pkgs := make([]*types.Package, 0, len(paths))
+	for _, path := range paths {
 		pkgs = append(pkgs, l.reusable[path])
 	}
 	var buf bytes.Buffer
@@ -83,29 +136,16 @@ func (l *customTypedGraphLoader) saveDeclarations(d *DiscoverySnapshot) {
 		debugf(l.ctx, "loader.declarations.save_error=%q", err)
 		return
 	}
-	d.localTypes = buf.Bytes()
+	d.localTypes = declarationBundle{Paths: paths, Data: buf.Bytes()}
 }
 
-// importDeclarations shares one type map across compiler exports and local
-// declarations, including partially decoded packages mentioned by aliases.
+// importDeclarations preserves the type identities already shared with local
+// packages. A transitive reference can be incomplete until imported directly.
 func (l *customTypedGraphLoader) importDeclarations(path string) (*types.Package, error) {
 	if p := l.typesPkgs[path]; p != nil && p.Complete() {
 		return p, nil
 	}
-	m := l.meta[path]
-	if m == nil || m.Export == "" || l.source[path] {
-		return nil, fmt.Errorf("missing compiler declarations for %s", path)
-	}
-	f, err := os.Open(m.Export)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := gcexportdata.NewReader(f)
-	if err != nil {
-		return nil, err
-	}
-	return gcexportdata.Read(data, l.fset, l.typesPkgs, path)
+	return l.compiler.Import(path)
 }
 
 // canReuseImports keeps source-only packages and their importers together.
