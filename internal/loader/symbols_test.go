@@ -61,6 +61,10 @@ func TestDeclarationFallback(t *testing.T) {
 		{"bad import", ".", `import "../other"`, "invalid import path"},
 		{"method", ".", "import \"github.com/goforj/wire\"\nfunc (a A) Inject(){wire.Build()}", "additional declarations"},
 		{"blank", ".", "import \"github.com/goforj/wire\"\nvar _ = 1\nfunc Inject(){wire.Build()}", "blank declaration"},
+		{"alignment", ".", `import (u "unsafe"; "github.com/goforj/wire")
+func Inject() [u.Alignof(*new(Data))]byte {wire.Build()}`, "requires full declaration analysis"},
+		{"offset", ".", `import ("unsafe"; "github.com/goforj/wire")
+func Inject() [unsafe.Offsetof(d.Field)]byte {wire.Build()}`, "requires full declaration analysis"},
 		{"legacy", ".", "import \"github.com/goforj/wire\"\nfunc Inject(){wire.Build((App{}))}", "requires full declaration analysis"},
 		{"fields", ".", "import \"github.com/goforj/wire\"\nfunc Inject(){wire.Build(wire.FieldsOf(new(App),\"*\"))}", "requires full declaration analysis"},
 	} {

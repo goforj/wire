@@ -120,6 +120,7 @@ import (
 	for _, edit := range []struct{ before, after, want string }{
 		{"NewServer()", "NewServer(port int)", "no provider found for int"},
 		{"Serve()", "Changed()", "does not implement"},
+		{"NewServer()", "NewServer(self *Server)", "cycle"},
 	} {
 		write("service/service.go", strings.ReplaceAll(service, edit.before, edit.after))
 		diagnostic := func(mode string) string {
@@ -141,7 +142,31 @@ import (
 	if !bytes.Equal(generate("./app", "auto", false), generate("./app", "fallback", false)) {
 		t.Fatal("field-based generation mismatch")
 	}
+	write("app/wire.go", `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() [Size]byte { wire.Build(Bytes); return [Size]byte{} }
+`)
+	write("app/layout.go", `package app
+import layout "unsafe"
+type Data struct { X int64 }
+const Size = layout.Sizeof(*new(Data))
+func Bytes() [Size]byte { return [Size]byte{} }
+`)
+	src := generate("./app", "auto", false)
+	if !bytes.Equal(src, generate("./app", "fallback", false)) || !bytes.Contains(src, []byte("[8]byte")) {
+		t.Fatalf("incorrect layout:\n%s", src)
+	}
+	write("app/wire_gen.go", string(src))
+	cmd := exec.CommandContext(t.Context(), "go", "build", "./app")
+	cmd.Dir = root
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("layout build: %v\n%s", err, out)
+	}
 	write("app/wire.go", prefix+injector)
+	write("app/layout.go", "package app\n")
 	write("app/other.go", `package app
 var server int
 type Handler interface {Serve()}

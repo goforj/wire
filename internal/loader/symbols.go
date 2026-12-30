@@ -392,6 +392,14 @@ func (g *declarationGraph) follow(p *symbolPackage, d declaration) {
 				g.broad = true
 			}
 			path := d.file.names[id.Name]
+			// Layout constants in signatures depend on fields omitted from opaque structs.
+			if path == "unsafe" {
+				switch x.Sel.Name {
+				case "Sizeof", "Alignof", "Offsetof":
+					g.broad = true
+					return false
+				}
+			}
 			d.file.used[path] = true
 			g.request(path, x.Sel.Name)
 			return false
