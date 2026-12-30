@@ -164,7 +164,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v8", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v9", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
@@ -246,6 +246,11 @@ func readRequest[T any](path string) *CachedRequest[T] {
 	}
 	c.inputs.markChanges(c.snapshot.meta)
 	switch state {
+	case checkImports:
+		if !c.sameImports() {
+			return nil
+		}
+		fallthrough
 	case regenerate:
 		c.Results = nil
 	case refresh:

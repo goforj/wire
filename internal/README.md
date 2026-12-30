@@ -10,7 +10,9 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, and vendoring can require `go list -deps` to select packages. For generation, this step requests file and import metadata without asking Go to compile the dependencies.
 
-When Wire asks Go to select files, it sets `GODEBUG=goindex=0` for the child process. Go's directory index can reuse old build constraints if a checkout preserves file sizes and timestamps. Reading those constraints again can slow package selection. The setting leaves your shell and other Go commands unchanged.
+Go's directory index can reuse old build constraints if a checkout preserves file sizes and timestamps. When Go selects the project's files, Wire sets `GODEBUG=goindex=0` for that child process. Reading constraints again can slow selection. The setting leaves your shell and other Go commands unchanged.
+
+After selecting local files itself, Wire can use Go's index to resolve exact dependency paths. It treats installed Go toolchains and downloaded modules as read-only. For each local replacement, Wire independently checks the package name, files and imports against the source on disk. If they disagree, Wire asks Go to select the entire graph with indexing disabled.
 
 ## How Wire checks types
 
@@ -39,7 +41,8 @@ Wire only stores complete results. If a fallback loader selects files again, Wir
 | No inputs changed | Return all results without decoding the package graph or starting Go. |
 | Only a local dependency function body changed | Reuse the output if the dependency's declarations stayed the same. |
 | A target file or another package's declaration changed | Check the edited packages and their importers against the same package selection. |
-| A file joined or left a package, an import or build constraint changed, a module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
+| A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
+| A file joined or left a package, a package gained or lost an import, a build constraint or module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
 
 Wire tracks edits since the last package selection. A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Unrelated packages can still reuse their checked types. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo packages bypass this cache because a C header can change a Go type.
 

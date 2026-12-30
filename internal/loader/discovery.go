@@ -95,6 +95,16 @@ func packageSelectionEnv(env []string) []string {
 // goList can resolve workspace, replacement and vendor layouts without
 // asking the compiler to build archives just to discover the selected files.
 func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
+	if len(req.Env) == 0 {
+		req.Env = os.Environ()
+	}
+	req.Env = packageSelectionEnv(req.Env)
+	return queryGoList(ctx, req)
+}
+
+// queryGoList uses the caller's index policy. Only a dependency query that
+// independently checks local replacements can use Go's directory index.
+func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
 	args := []string{"list", "-json=" + goListFields, "-e", "-deps"}
 	if !req.sourceOnly {
 		args = append(args, "-export")
@@ -112,10 +122,9 @@ func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, er
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = req.WD
-	if len(req.Env) == 0 {
-		req.Env = os.Environ()
+	if len(req.Env) > 0 {
+		cmd.Env = req.Env
 	}
-	cmd.Env = packageSelectionEnv(req.Env)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout

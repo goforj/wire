@@ -78,13 +78,22 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 	}
 	if len(graph.external) > 0 {
 		req.Patterns = slices.Sorted(maps.Keys(graph.external))
-		deps, err := goList(ctx, req)
+		// Only exact dependency queries can use the index. Local roots were
+		// selected above, and we check mutable replacements below.
+		list := goList
+		if req.sourceOnly {
+			list = queryGoList
+		}
+		deps, err := list(ctx, req)
 		if err != nil {
 			return nil, err
 		}
 		for path, m := range deps {
 			if m.Error != nil || m.Module != nil && m.Module.Main || graph.packages[path] != nil || !m.DepOnly && m.Name == "main" {
 				return nil, fmt.Errorf("external import requires Go resolution: %s", path)
+			}
+			if req.sourceOnly && localSourceModule(m.Module) != nil && !graph.matchesReplacement(m) {
+				return nil, fmt.Errorf("local dependency %s requires fresh selection", path)
 			}
 			m.DepOnly = true
 			graph.packages[path] = m
@@ -95,6 +104,18 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 		}
 	}
 	return graph.packages, nil
+}
+
+// matchesReplacement checks local source independently of Go's directory
+// index. A preserved timestamp can hide a change to the entire import graph.
+func (g *moduleGraph) matchesReplacement(m *packageMeta) bool {
+	if len(m.ImportMap) != 0 || len(m.CgoFiles) != 0 {
+		return false
+	}
+	fresh := &packageMeta{ImportPath: m.ImportPath, Dir: m.Dir, Module: m.Module}
+	return g.dependencyFiles(fresh) == nil && len(fresh.CgoFiles) == 0 &&
+		fresh.Name == m.Name && slices.Equal(fresh.GoFiles, m.GoFiles) &&
+		slices.Equal(fresh.Imports, m.Imports)
 }
 
 // newModuleGraph asks for the effective toolchain and build settings once.

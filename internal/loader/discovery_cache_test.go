@@ -45,7 +45,7 @@ var F = func() int { return 2 }
 	}{
 		{"linux", "darwin", rediscover},
 		{"example", "renamed", rediscover},
-		{"fmt", "strings", rediscover},
+		{"fmt", "strings", checkImports},
 		{"before", "after", refresh},
 		{"M()", "M(x int)", regenerate},
 		{"NewSet(A)", "NewSet(B)", regenerate},
@@ -61,6 +61,66 @@ var F = func() int { return 2 }
 		if tc.want != rediscover && current.check() != unchanged {
 			t.Errorf("%s: repeated change", tc.to)
 		}
+	}
+}
+
+// TestPackageImports requires the complete selected package to agree with
+// the original graph before a file can borrow an import from a sibling.
+func TestPackageImports(t *testing.T) {
+	const src = "package p\nimport _ \"fmt\"\n"
+	for _, tc := range []struct {
+		name string
+		edit string
+		want bool
+	}{
+		{"second use", src, true},
+		{"aliased", "package p\nimport f \"fmt\"\n", true},
+		{"last use removed", "package p\n", false},
+		{"different import", "package p\nimport _ \"log\"\n", false},
+		{"malformed", "package p\nimport (", false},
+		{"native import", "package p\nimport \"C\"\n", false},
+		{"remapped", src, false},
+		{"cgo", src, false},
+		{"untracked", src, false},
+		{"late edit", src, false},
+		{"removed", src, false},
+		{"missing package", src, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "p.go")
+			peer := filepath.Join(dir, "other.go")
+			writeTestFile(t, peer, src)
+			old := sourceInput{Path: peer, Role: dependency}
+			if old.check() != regenerate || old.check() != unchanged {
+				t.Fatal("sibling was not fingerprinted")
+			}
+			m := &packageMeta{Dir: dir, GoFiles: []string{file, peer}, Imports: []string{"fmt"}}
+			changed := sourceInput{Path: file, Role: dependency, source: []byte(tc.edit)}
+			c := CachedRequest[string]{path: "test", inputs: discoveryInputs{Files: []sourceInput{old, changed}}}
+			c.snapshot.meta = map[string]*packageMeta{"example.org/p": m}
+			switch tc.name {
+			case "last use removed", "different import":
+				m.GoFiles = []string{file}
+			case "remapped":
+				m.ImportMap = map[string]string{"fmt": "vendor/fmt"}
+			case "cgo":
+				m.CgoFiles = []string{"native.go"}
+			case "untracked":
+				c.inputs.Files = c.inputs.Files[1:]
+			case "late edit":
+				writeTestFile(t, peer, src+"// saved during validation\n")
+			case "removed":
+				if err := os.Remove(peer); err != nil {
+					t.Fatal(err)
+				}
+			case "missing package":
+				c.snapshot.meta = nil
+			}
+			if got := c.sameImports(); got != tc.want {
+				t.Fatalf("same imports = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -296,6 +356,39 @@ func TestRestoredBuildTags(t *testing.T) {
 				t.Fatalf("stale provider selection after tag swap: %v", files)
 			}
 		})
+	}
+}
+
+// TestRestoredReplacementImports changes a transitive import without changing
+// the package name, selected filenames, file size or modification time.
+func TestRestoredReplacementImports(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly, req.Fresh = true, true
+	req.Env = append(req.Env, "GODEBUG=goindex=1")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\n\ngo 1.25.0\nrequire example.org/lib v0.0.0\nreplace example.org/lib => ./lib\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+	lib := filepath.Join(req.WD, "lib")
+	writeTestFile(t, filepath.Join(lib, "go.mod"), "module example.org/lib\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(lib, "lib.go"), "package lib\nimport _ \"example.org/lib/sub\"\n")
+	for _, name := range []string{"red", "blu"} {
+		writeTestFile(t, filepath.Join(lib, name, "value.go"), "package value\n")
+	}
+	file := filepath.Join(lib, "sub/sub.go")
+	for _, name := range []string{"red", "blu"} {
+		want := "example.org/lib/" + name
+		writeTestFile(t, file, "package sub\nimport _ \""+want+"\"\n")
+		stamp := time.Unix(1000000000, 0)
+		if err := os.Chtimes(file, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := runGoList(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := meta["example.org/lib/sub"]
+		if sub == nil || !slices.Equal(sub.Imports, []string{want}) || meta[want] == nil {
+			t.Fatalf("missing transitive import %s in %+v", want, sub)
+		}
 	}
 }
 

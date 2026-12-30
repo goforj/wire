@@ -383,6 +383,21 @@ func TestGenerateConsecutiveEdits(t *testing.T) {
 	writeImportBenchDepFile(t, filepath.Dir(wd), 1, "shape")
 	check("dep0000.Updated()", false, false)
 	check("dep0000.Updated()", false, true)
+	// Only the first and last use of an import change package membership.
+	dir0 := filepath.Join(filepath.Dir(wd), "dep0000")
+	const extra = "package dep0000\n\nimport \"example.com/importbench/dep0001\"\n\nvar _ *dep0001.T\n"
+	writeAppShapeFile(t, filepath.Join(dir0, "other.go"), extra)
+	check("dep0000.Updated()", true, false)
+	updated := strings.Replace(src, "type T", "import \"example.com/importbench/dep0001\"\n\ntype T", 1)
+	updated = strings.Replace(updated, "Updated()", "Updated(other *dep0001.T)", 1)
+	writeAppShapeFile(t, filepath.Join(dir0, "dep.go"), updated)
+	check("dep0000.Updated(t)", false, false)
+	check("dep0000.Updated(t)", false, true)
+	writeAppShapeFile(t, filepath.Join(dir0, "other.go"), "package dep0000\n")
+	check("dep0000.Updated(t)", false, false)
+	writeAppShapeFile(t, filepath.Join(dir0, "dep.go"), src)
+	check("dep0000.Updated()", true, false)
+	check("dep0000.Updated()", false, true)
 	entries, err := filepath.Glob(filepath.Join(dir, "output-cache", "*.gob"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("edits should replace the original entry: %v, %v", entries, err)

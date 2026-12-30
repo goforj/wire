@@ -126,6 +126,42 @@ func TestDependencySelection(t *testing.T) {
 	}
 }
 
+// TestReplacementSelection rejects an indexed graph even when a stale
+// replacement directory still contains files with the expected names.
+func TestReplacementSelection(t *testing.T) {
+	req := moduleRequest(t, ".")
+	g, err := newModuleGraph(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(req.WD, "lib")
+	path := filepath.Join(dir, "lib.go")
+	writeTestFile(t, path, "package lib\nimport _ \"fmt\"\n")
+	old := packageMeta{Dir: dir, Name: "lib", ImportPath: "example.org/lib", Module: &goListModule{Path: "example.org/lib"}, GoFiles: []string{path}, Imports: []string{"fmt"}}
+	if !g.matchesReplacement(&old) {
+		t.Fatal("ordinary replacement required another selection")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*packageMeta)
+	}{
+		{"name", func(m *packageMeta) { m.Name = "old" }},
+		{"files", func(m *packageMeta) { m.GoFiles = nil }},
+		{"imports", func(m *packageMeta) { m.Imports = []string{"log"} }},
+		{"remapped", func(m *packageMeta) { m.ImportMap = map[string]string{"fmt": "vendor/fmt"} }},
+		{"native", func(m *packageMeta) { m.CgoFiles = []string{"native.go"} }},
+		{"missing", func(m *packageMeta) { m.Dir = filepath.Join(dir, "absent") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := old
+			tc.edit(&m)
+			if g.matchesReplacement(&m) {
+				t.Fatalf("accepted stale replacement %+v", m)
+			}
+		})
+	}
+}
+
 // TestReplacementMetadata verifies Go selects the replacement while Wire
 // obtains the declarations without requesting a compiled archive.
 func TestReplacementMetadata(t *testing.T) {

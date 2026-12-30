@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,7 @@ type cacheState int
 
 const (
 	rediscover cacheState = iota
+	checkImports
 	regenerate
 	refresh
 	unchanged
@@ -56,10 +58,10 @@ const (
 )
 
 type sourceInput struct {
-	Path                          string
-	Role                          sourceRole
-	Changed                       bool
-	Content, Header, Declarations string
+	Path                                   string
+	Role                                   sourceRole
+	Changed                                bool
+	Content, Header, Imports, Declarations string
 	// New and modified inputs can be parsed directly from the checked bytes.
 	// Unchanged hits need only the fingerprint, even for large generated files.
 	source     []byte
@@ -415,6 +417,63 @@ func (in *discoveryInputs) markChanges(meta map[string]*packageMeta) {
 	}
 }
 
+// sameImports checks only packages with edited files. Adding an import to a
+// second file in a package need not select the entire dependency graph again.
+func (c *CachedRequest[T]) sameImports() bool {
+	dirs := make(map[string]bool)
+	for _, f := range c.inputs.Files {
+		if f.Role != ignored && f.source != nil {
+			dirs[filepath.Dir(f.Path)] = true
+		}
+	}
+	d := c.Discovery()
+	for _, m := range d.meta {
+		if _, edited := dirs[m.Dir]; !edited {
+			continue
+		}
+		if !d.matchesImports(m) {
+			return false
+		}
+		dirs[m.Dir] = false
+	}
+	for _, missing := range dirs {
+		if missing {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesImports reads the selected files through the same snapshot used for
+// generation. Losing the last use of an import requires fresh discovery too.
+func (d *DiscoverySnapshot) matchesImports(m *packageMeta) bool {
+	if len(m.GoFiles) == 0 || len(m.ImportMap) != 0 || len(m.CgoFiles) != 0 {
+		return false
+	}
+	imports := make(map[string]bool)
+	for _, path := range m.GoFiles {
+		if _, ok := d.sources[path]; !ok {
+			return false
+		}
+		src, err := d.readSource(path)
+		if err != nil || d.stale.Load() {
+			return false
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
+		if err != nil {
+			return false
+		}
+		for _, imp := range file.Imports {
+			name, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || name == "C" {
+				return false
+			}
+			imports[name] = true
+		}
+	}
+	return slices.Equal(slices.Sorted(maps.Keys(imports)), m.Imports)
+}
+
 // checkSources reads each file once. Static partitions bound open files
 // without scheduling one goroutine per input in a large workspace.
 func (in *discoveryInputs) checkSources(checkDirs bool) cacheState {
@@ -468,17 +527,18 @@ func (f *sourceInput) check() cacheState {
 	if err != nil && f.Role != ignored {
 		return rediscover
 	}
-	header, decls := content, string(content[:])
+	header, imports, decls := content, "", string(content[:])
 	if err == nil {
 		positions := fs.File(file.Pos())
-		end := file.Name.End()
+		end := positions.Offset(file.Name.End())
 		if n := len(file.Imports); n > 0 {
-			end = file.Imports[n-1].End()
+			digest := sha256.Sum256(src[end:positions.Offset(file.Imports[n-1].End())])
+			imports = string(digest[:])
 		}
 		if f.checkBuild {
 			f.checkBuild = f.needsBuildCheck(file, src[:positions.Offset(file.Package)])
 		}
-		header = sha256.Sum256(src[:positions.Offset(end)])
+		header = sha256.Sum256(src[:end])
 		if f.Role == dependency {
 			sum := sha256.New()
 			start := 0
@@ -502,7 +562,13 @@ func (f *sourceInput) check() cacheState {
 			state = regenerate
 		}
 	}
-	f.Header, f.Content, f.Declarations = string(header[:]), string(content[:]), decls
+	if f.Header != "" && f.Imports != imports {
+		if f.Role == ignored {
+			return rediscover
+		}
+		state = checkImports
+	}
+	f.Header, f.Imports, f.Content, f.Declarations = string(header[:]), imports, string(content[:]), decls
 	return state
 }
 
