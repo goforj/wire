@@ -127,7 +127,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 			results := generatePackages(ctx, roots.Packages, opts)
 			if completeInjectors(results) {
 				debugf(ctx, "generate.loader=declarations")
-				cacheGeneration(ctx, cache, results)
+				cacheGeneration(ctx, cache, opts, results)
 				return results, nil
 			}
 			// The full checker needs the same files to report provider errors.
@@ -147,7 +147,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		return nil, errs
 	}
 	generated := generatePackages(ctx, pkgs, opts)
-	cacheGeneration(ctx, cache, generated)
+	cacheGeneration(ctx, cache, opts, generated)
 	return generated, nil
 }
 

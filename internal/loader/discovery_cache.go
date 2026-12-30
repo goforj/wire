@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -177,6 +178,20 @@ func readRequest[T any](path string) *CachedRequest[T] {
 		_ = c.Store(c.Results)
 	}
 	return c
+}
+
+// ExpectOutput records the file Generate may write after the snapshot is
+// stored. A diff can leave it absent, so both states must remain valid.
+func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
+	dir, name := filepath.Dir(path), filepath.Base(path)
+	for i := range c.inputs.Dirs {
+		d := &c.inputs.Dirs[i]
+		if d.Path == dir && !slices.Contains(d.Entries, name) {
+			digest := sha256.Sum256(content)
+			d.Output, d.Digest = name, hex.EncodeToString(digest[:])
+			return
+		}
+	}
 }
 
 // Store publishes all records atomically so concurrent readers cannot mix

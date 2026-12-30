@@ -45,12 +45,19 @@ func prepareGenerateOutputCache(ctx context.Context, wd string, env, patterns []
 
 // cacheGeneration never publishes a partial result. One missing package would
 // otherwise make a warm wildcard request silently skip diagnostics.
-func cacheGeneration(ctx context.Context, cache *loader.CachedRequest[GenerateResult], results []GenerateResult) {
+func cacheGeneration(ctx context.Context, cache *loader.CachedRequest[GenerateResult], opts *GenerateOptions, results []GenerateResult) {
 	if cache == nil || ctx.Err() != nil {
 		return
 	}
 	if !completeInjectors(results) {
 		results = nil
+	} else if len(opts.Header) == 0 && !strings.ContainsAny(opts.Tags, "\r\n") {
+		// A custom preamble could override the generated !wireinject constraint.
+		for _, result := range results {
+			if len(result.Content) != 0 {
+				cache.ExpectOutput(result.OutputPath, result.Content)
+			}
+		}
 	}
 	if err := cache.Store(results); err != nil {
 		debugf(ctx, "generate.output_cache.write_error=%q", err)

@@ -299,3 +299,89 @@ func TestGenerateWildcardInputs(t *testing.T) {
 	}
 	check(2, false, "")
 }
+
+// TestGenerationCreatesOutput exercises the boundary between Generate and
+// Commit. Only the expected output can appear without another Go listing.
+func TestGenerationCreatesOutput(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{".", "./..."} {
+		t.Run(pattern, func(t *testing.T) {
+			wd := createImportBenchFixture(t, 1, "github.com/goforj/wire", repo)
+			opts := &GenerateOptions{}
+			if pattern == "./..." {
+				wd = filepath.Dir(wd)
+				opts.PrefixOutputFile = "custom_"
+			}
+			env := append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto", "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+			generate := func(hit bool) GenerateResult {
+				t.Helper()
+				var listed, reused bool
+				ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+					listed = listed || label == "loader.discovery.golist.wall" && elapsed > 0
+					reused = reused || label == "generate.output_cache=hit"
+				})
+				results, errs := Generate(ctx, wd, env, []string{pattern}, opts)
+				if len(errs) != 0 || reused != hit || listed == hit {
+					t.Fatalf("expected hit=%t, got hit=%t listed=%t errors=%v", hit, reused, listed, errs)
+				}
+				for _, result := range results {
+					if len(result.Content) > 0 {
+						return result
+					}
+				}
+				t.Fatal("missing injector")
+				return GenerateResult{}
+			}
+			first := generate(false)
+			generate(true) // diff leaves the output absent.
+			if err := first.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if next := generate(true); !bytes.Equal(first.Content, next.Content) {
+				t.Fatal("generation changed after writing its own output")
+			}
+			extra := filepath.Join(filepath.Dir(first.OutputPath), "extra.go")
+			writeAppShapeFile(t, extra, "package app\nconst Added = 1\n")
+			generate(false)
+			generate(true)
+			if err := os.Remove(extra); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(first.OutputPath); err != nil {
+				t.Fatal(err)
+			}
+			generate(false)
+			writeAppShapeFile(t, first.OutputPath, "package app\nvar Bad = doesNotExist\n")
+			_, errs := Generate(t.Context(), wd, env, []string{pattern}, opts)
+			if !strings.Contains(fmt.Sprint(errs), "doesNotExist") {
+				t.Fatalf("accepted a new active file at the output path: %v", errs)
+			}
+		})
+	}
+}
+
+// TestGeneratedBuildConstraint protects diagnostics when a custom header
+// makes the generated injector active alongside the original declaration.
+func TestGeneratedBuildConstraint(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := createImportBenchFixture(t, 1, "github.com/goforj/wire", repo)
+	env := append(os.Environ(), "GOWORK=off", "GOENV=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto", "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_ARTIFACTS=1")
+	opts := &GenerateOptions{Header: []byte("//go:build wireinject\n\n")}
+	results, errs := Generate(t.Context(), wd, env, []string{"."}, opts)
+	if len(errs) != 0 || len(results) != 1 || len(results[0].Content) == 0 {
+		t.Fatalf("initial generation: %v, %v", errs, results)
+	}
+	if err := results[0].Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_, errs = Generate(t.Context(), wd, env, []string{"."}, opts)
+	if !strings.Contains(fmt.Sprint(errs), "redeclared") {
+		t.Fatalf("expected duplicate declaration after the custom header activated the output: %v", errs)
+	}
+}

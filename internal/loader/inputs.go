@@ -35,6 +35,8 @@ type discoveryDirMeta struct {
 	Path      string
 	Recursive bool
 	Entries   []string
+	Output    string
+	Digest    string
 }
 
 type sourceRole uint8
@@ -382,8 +384,24 @@ func statDiscoveryDir(path string, recursive bool) (discoveryDirMeta, bool) {
 	return m, true
 }
 
-// matchesDiscoveryDir uses the sorted order provided by os.ReadDir.
+// matchesDiscoveryDir permits a newly written injector only when it is the
+// sole addition and its contents match the output excluded by !wireinject.
 func matchesDiscoveryDir(m discoveryDirMeta) bool {
 	current, ok := statDiscoveryDir(m.Path, m.Recursive)
-	return ok && slices.Equal(current.Entries, m.Entries)
+	if !ok {
+		return false
+	}
+	names := current.Entries
+	if slices.Equal(names, m.Entries) {
+		return true
+	}
+	if m.Output == "" || len(names) != len(m.Entries)+1 {
+		return false
+	}
+	i := slices.Index(names, m.Output)
+	if i < 0 || !slices.Equal(slices.Delete(names, i, i+1), m.Entries) {
+		return false
+	}
+	digest, err := hashFileContent(filepath.Join(m.Path, m.Output))
+	return err == nil && digest == m.Digest
 }

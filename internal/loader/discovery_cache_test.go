@@ -210,3 +210,38 @@ func TestLocalSourcePackage(t *testing.T) {
 		}
 	}
 }
+
+// TestExpectedOutputIsOnlyAddition distinguishes an initial write from other
+// edits, including renames that leave the directory size unchanged.
+func TestExpectedOutputIsOnlyAddition(t *testing.T) {
+	dir := t.TempDir()
+	src := "package example\n"
+	writeTestFile(t, filepath.Join(dir, "a.go"), src)
+	before, ok := statDiscoveryDir(dir, false)
+	if !ok {
+		t.Fatal("failed to read directory")
+	}
+	cache := CachedRequest[struct{}]{inputs: discoveryInputs{Dirs: []discoveryDirMeta{before}}}
+	expected := filepath.Join(dir, "wire_gen.go")
+	cache.ExpectOutput(expected, []byte(src))
+	check := func(want bool) {
+		t.Helper()
+		if got := matchesDiscoveryDir(cache.inputs.Dirs[0]); got != want {
+			t.Fatalf("matchesDiscoveryDir = %t, want %t", got, want)
+		}
+	}
+	check(true)
+	other := filepath.Join(dir, "b.go")
+	writeTestFile(t, other, src)
+	check(false)
+	writeTestFile(t, expected, src)
+	check(false)
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Rename(filepath.Join(dir, "a.go"), other); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
