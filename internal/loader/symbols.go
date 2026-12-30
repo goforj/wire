@@ -31,7 +31,7 @@ import (
 // LoadInjectorDeclarations keeps source for Wire expressions and uses compiler
 // declarations for ordinary dependencies. Go selects and validates the files,
 // including bodies, before any syntax can be omitted.
-func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) ([]*packages.Package, error) {
+func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) (*RootLoadResult, error) {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -45,7 +45,7 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) ([]*pac
 	}
 	if len(meta) == 0 {
 		var err error
-		meta, err = runGoList(ctx, goListRequest{WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns, NeedDeps: true, SkipCompiled: true, Fresh: true})
+		meta, err = runGoList(ctx, goListRequest{WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns, NeedDeps: true, Fresh: true})
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +91,7 @@ func LoadInjectorDeclarations(ctx context.Context, r PackageLoadRequest) ([]*pac
 	}
 	l.stats.rootLoad = time.Since(loadStart)
 	logTypedLoadStats(ctx, "declarations", l.stats)
-	return pkgs, nil
+	return &RootLoadResult{Packages: pkgs, Backend: ModeCustom, Discovery: discoverySnapshotForMeta(meta, true)}, nil
 }
 
 // nativeDeclarationSizes avoids mixing target-specific compiler constants with

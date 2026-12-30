@@ -149,7 +149,19 @@ type Handler interface {Serve()}
 		write("service/service.go", strings.ReplaceAll(service, edit.before, edit.after))
 		diagnostic := func(mode string) string {
 			t.Helper()
-			results, errs := Generate(t.Context(), root, append(env, "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0"), []string{"./app"}, nil)
+			var fresh, repeated bool
+			ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+				switch label {
+				case "loader.declarations.golist.wall":
+					fresh = true
+				case "loader.discovery.golist.wall":
+					repeated = true
+				}
+			})
+			results, errs := Generate(ctx, root, append(env, "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0"), []string{"./app"}, nil)
+			if mode == "auto" && (!fresh || repeated) {
+				t.Fatalf("provider error should reuse discovery: fresh=%v repeated=%v", fresh, repeated)
+			}
 			for _, r := range results {
 				errs = append(errs, r.Errs...)
 			}

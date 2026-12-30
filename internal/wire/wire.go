@@ -115,19 +115,21 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		return cached, nil
 	}
 	if effectiveLoaderMode(ctx, wd, env) == loader.ModeAuto {
-		pkgs, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
+		roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), loader.PackageLoadRequest{
 			Discovery: discovery, WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Fset: token.NewFileSet(),
 		})
 		if err == nil {
-			results := generatePackages(ctx, pkgs, opts)
+			results := generatePackages(ctx, roots.Packages, opts)
 			if completeInjectors(results) {
 				debugf(ctx, "generate.loader=declarations")
 				writeGenerateOutputCache(cacheCandidates, results)
 				return results, nil
 			}
+			// The full checker needs the same files to report provider errors.
+			discovery = roots.Discovery
 			debugf(ctx, "generate.declarations=incomplete")
 		} else {
-			debugf(ctx, "generate.declarations=%v", err)
+			debugf(ctx, "generate.declarations=%q", err)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, []error{err}
