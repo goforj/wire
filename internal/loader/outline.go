@@ -105,21 +105,21 @@ func (l *customTypedGraphLoader) pruneImports(m *packageMeta, f *ast.File) {
 	f.Decls = kept
 }
 
-// receiverName finds the local type that can acquire methods through an alias.
-// An imported type such as C.int cannot have methods declared in this package.
-func receiverName(expr ast.Expr) string {
+// receiverName returns the local base type and whether it has type arguments.
+// Box[T] can declare a method, but an alias of Box[int] cannot.
+func receiverName(expr ast.Expr) (name string, indexed bool) {
 	for {
 		switch t := ast.Unparen(expr).(type) {
 		case *ast.Ident:
-			return t.Name
+			return t.Name, indexed
 		case *ast.StarExpr:
 			expr = t.X
 		case *ast.IndexExpr:
-			expr = t.X
+			expr, indexed = t.X, true
 		case *ast.IndexListExpr:
-			expr = t.X
+			expr, indexed = t.X, true
 		default:
-			return ""
+			return "", false
 		}
 	}
 }
@@ -159,8 +159,8 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 						catalog(v.Name.Name, decl)
 						// A reachable receiver needs its aliases too. Keeping
 						// every private alias would pull in net's C bindings.
-						if v.Assign.IsValid() {
-							if name := receiverName(v.Type); name != "" {
+						if v.Assign.IsValid() && v.TypeParams == nil {
+							if name, indexed := receiverName(v.Type); name != "" && !indexed {
 								index[name] = append(index[name], decl)
 							}
 						}
@@ -172,7 +172,7 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 					continue
 				}
 				if len(d.Recv.List) > 0 {
-					if name := receiverName(d.Recv.List[0].Type); name != "" {
+					if name, _ := receiverName(d.Recv.List[0].Type); name != "" {
 						catalog(name, decl)
 						continue
 					}

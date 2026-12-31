@@ -103,20 +103,24 @@ func TestCheckedTypeErrors(t *testing.T) {
 
 // TestReceiverName keeps aliases and methods indexed by the same base type.
 func TestReceiverName(t *testing.T) {
-	for expr, want := range map[string]string{
-		"(Value)":          "Value",
-		"*Box[T]":          "Box",
-		"(*Pair[K, V])":    "Pair",
-		"C.int":            "",
-		"*other.Box[Item]": "",
-		"[]Item":           "",
+	for _, tc := range []struct {
+		expr, name string
+		indexed    bool
+	}{
+		{"(Value)", "Value", false},
+		{"(*Entry)", "Entry", false},
+		{"*Box[T]", "Box", true},
+		{"(*Pair[K, V])", "Pair", true},
+		{"C.int", "", false},
+		{"*other.Box[Item]", "", false},
+		{"[]Item", "", false},
 	} {
-		x, err := parser.ParseExpr(expr)
+		x, err := parser.ParseExpr(tc.expr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := receiverName(x); got != want {
-			t.Errorf("receiverName(%s) = %q, want %q", expr, got, want)
+		if name, indexed := receiverName(x); name != tc.name || indexed != tc.indexed {
+			t.Errorf("receiverName(%s) = (%q, %t), want (%q, %t)", tc.expr, name, indexed, tc.name, tc.indexed)
 		}
 	}
 }
@@ -169,6 +173,10 @@ func TestExternalCgoDeclarations(t *testing.T) {
 		{"unreachable type", "type unused C.int", false},
 		{"private aliases", "type (count = C.int\n size = C.size_t)", false},
 		{"private alias chain", "type count = C.int\ntype value = count", false},
+		{"private instance", "type Box[T any] struct{ Value T }\ntype unused = Box[C.int]", false},
+		{"private pointer to instance", "type Pair[K, V any] struct{}\ntype unused = *Pair[int, C.int]", false},
+		{"exported instance", "type Box[T any] struct{ Value T }\ntype Count = Box[C.int]", true},
+		{"instance in signature", "type Box[T any] struct{ Value T }\ntype count = Box[C.int]\nfunc Total() count", true},
 		{"exported alias", "type Count = C.int", true},
 		{"exported alias chain", "type count = C.int\ntype Count = count", true},
 		{"alias in signature", "type count = C.int\nfunc Total() count", true},
