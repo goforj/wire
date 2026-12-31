@@ -36,6 +36,10 @@ import (
 	"golang.org/x/mod/module"
 )
 
+// startupExperiments tracks the environment go/build used to initialize
+// ToolTags. A caller may change the process environment before invoking Wire.
+var startupExperiments = os.Getenv("GOEXPERIMENT")
+
 type moduleGraph struct {
 	manifest    *modfile.File
 	moduleCache string
@@ -144,10 +148,14 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if env.GOVERSION != runtime.Version() || env.GOOS != runtime.GOOS || env.GOARCH != runtime.GOARCH || env.GOEXPERIMENT != "" {
 		return nil, fmt.Errorf("non-native build")
 	}
-	// A library caller may pass a build environment distinct from the one
-	// go/build used at process startup. Delegate non-default CPU variants.
+	// ToolTags are fixed at startup. Changing GOARCH on a copied context
+	// would still select the original architecture's feature files.
+	bc := build.Default
+	if bc.GOOS != env.GOOS || bc.GOARCH != env.GOARCH || startupExperiments != env.GOEXPERIMENT {
+		return nil, fmt.Errorf("different startup build tags")
+	}
 	if env.GOAMD64 != "" && env.GOAMD64 != "v1" || env.GOARM64 != "" && env.GOARM64 != "v8.0" ||
-		slices.Contains(build.Default.ToolTags, "amd64.v2") || slices.Contains(build.Default.ToolTags, "arm64.v8.1") {
+		slices.Contains(bc.ToolTags, "amd64.v2") || slices.Contains(bc.ToolTags, "arm64.v8.1") {
 		return nil, fmt.Errorf("custom architecture tags")
 	}
 	for _, opt := range strings.Fields(env.GOFLAGS) {
@@ -187,9 +195,8 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if strings.ContainsAny(req.Tags, ",\"'") {
 		return nil, fmt.Errorf("complex build tags")
 	}
-	bc := build.Default
 	bc.GOROOT = env.GOROOT
-	bc.GOOS, bc.GOARCH, bc.CgoEnabled = env.GOOS, env.GOARCH, env.CGO_ENABLED == "1"
+	bc.CgoEnabled = env.CGO_ENABLED == "1"
 	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(req.Tags)...)
 	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,
 		main:     &goListModule{Path: path, Dir: root, Main: true, GoMod: filepath.Join(root, "go.mod")},

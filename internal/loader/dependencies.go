@@ -99,6 +99,11 @@ func (d *moduleImports) add(path string) error {
 	} else {
 		for prefix := path; ; {
 			if mod := d.selected[prefix]; mod != nil {
+				// A missing subdirectory rules out an overlapping import
+				// only after the parent module has finished extracting.
+				if err := d.verify(mod); err != nil {
+					return err
+				}
 				dir := filepath.Join(mod.Dir, filepath.FromSlash(strings.TrimPrefix(path, prefix)))
 				if m.Module == nil {
 					m.Module, m.Dir = mod, dir
@@ -114,9 +119,6 @@ func (d *moduleImports) add(path string) error {
 		}
 		if m.Module == nil {
 			return fmt.Errorf("missing requirement for %s", path)
-		}
-		if err := d.verify(m.Module); err != nil {
-			return err
 		}
 	}
 	g.packages[path] = m
@@ -152,6 +154,9 @@ func (d *moduleImports) verify(m *goListModule) error {
 	prefix := strings.TrimSuffix(m.GoMod, ".mod")
 	if _, err := os.Stat(prefix + ".partial"); !os.IsNotExist(err) {
 		return fmt.Errorf("incomplete download for %s", key)
+	}
+	if info, err := os.Stat(m.Dir); err != nil || !info.IsDir() {
+		return fmt.Errorf("missing module directory for %s", key)
 	}
 	archive, err := os.ReadFile(prefix + ".ziphash")
 	if err != nil || d.sums[key] == "" || d.sums[key] != strings.TrimSpace(string(archive)) {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -205,6 +206,42 @@ func TestDeclarationModuleCPU(t *testing.T) {
 	}
 	if _, err := newModuleGraph(t.Context(), req); err == nil {
 		t.Fatal("ignored custom architecture tags")
+	}
+}
+
+// TestDeclarationModuleStartupTags starts a fresh process because go/build
+// chooses CPU and experiment tags before the caller supplies its environment.
+func TestDeclarationModuleStartupTags(t *testing.T) {
+	const key = "WIRE_TEST_STARTUP_TAG"
+	tag := os.Getenv(key)
+	if tag == "" {
+		arch, feature := "amd64", "amd64.v1"
+		if runtime.GOARCH == "amd64" {
+			arch, feature = "arm64", "arm64.v8.0"
+		}
+		for _, tc := range []struct{ setting, tag string }{
+			{"GOARCH=" + arch, feature},
+			{"GOEXPERIMENT=fieldtrack", "goexperiment.fieldtrack"},
+		} {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDeclarationModuleStartupTags$")
+			cmd.Env = append(os.Environ(), tc.setting, key+"="+tc.tag)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%s: %v\n%s", tc.setting, err, output)
+			}
+		}
+		return
+	}
+	t.Setenv("GOEXPERIMENT", "")
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "GOARCH="+runtime.GOARCH)
+	writeTestFile(t, filepath.Join(req.WD, "host.go"), "//go:build !"+tag+"\n\npackage app\n")
+	writeTestFile(t, filepath.Join(req.WD, "other.go"), "//go:build "+tag+"\n\npackage app\n")
+	meta, err := listPackages(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := meta["example.org/app"]; got == nil || !slices.Equal(got.GoFiles, []string{filepath.Join(req.WD, "host.go")}) {
+		t.Fatalf("startup tag %s leaked into selected files: %+v", tag, got)
 	}
 }
 

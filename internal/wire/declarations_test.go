@@ -293,6 +293,43 @@ func declarationCacheEnv(t *testing.T) []string {
 		"WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
 }
 
+// TestCheckDuringProviderEdit catches a compiler export that predates the
+// source Wire fingerprints, even when the editor preserves the timestamp.
+func TestCheckDuringProviderEdit(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", `//go:build wireinject
+
+package app
+import ("example.com/di/dep"; "github.com/goforj/wire")
+func Init() int { wire.Build(dep.New); return 0 }
+`)
+	const file = "dep/dep.go"
+	write(file, "package dep\nfunc New() int     { return 1 }\n")
+	path := filepath.Join(root, file)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(declarationCacheEnv(t), "GOFLAGS=-trimpath")
+	edited := false
+	ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+		if edited || label != "loader.discovery.golist.wall" || elapsed == 0 {
+			return
+		}
+		edited = true
+		write(file, "package dep\nfunc New() string { return \"\" }\n")
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for i := range 3 {
+		errs := Check(ctx, root, env, "", []string{"."})
+		if !edited || !strings.Contains(fmt.Sprint(errs), "no provider found for int") {
+			t.Errorf("check %d after edit=%t returned %v", i+1, edited, errs)
+		}
+	}
+}
+
 // checkDeclarationEdit compares cached bytes and diagnostics to a fresh run.
 // Counting restored packages rules out a passing test that always takes the slow path.
 func checkDeclarationEdit(t *testing.T, root string, env []string, pattern, name, reuse, want string) {

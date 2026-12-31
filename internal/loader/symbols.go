@@ -253,16 +253,16 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required, ch
 		if m == nil || m.Error != nil {
 			return nil, unsupportedError{reason: "compiler could not validate " + path}
 		}
-		unbuilt := m.Export == "" && len(m.Declarations) == 0 && path != "unsafe"
-		if unbuilt && !canCheckLocalSource(workspace, m) {
+		local := canCheckLocalSource(workspace, m)
+		if !local && m.Export == "" && len(m.Declarations) == 0 && path != "unsafe" {
 			return nil, unsupportedError{reason: "missing compiler export for " + path}
 		}
 		if len(m.CgoFiles) != 0 && (!m.DepOnly || isLocalSourcePackage(workspace, m)) {
 			return nil, unsupportedError{reason: "local native package " + path}
 		}
-		// An export is stale after any local edit since the last selection.
-		// Parents of edited packages must share the new source type identities.
-		if unbuilt && !checked[path] || packageImportsWire(m) || m.sourceChanged || required[path] {
+		// Go can finish compiling before Wire reads the local files. Only
+		// Wire's own checked declarations belong to the same input snapshot.
+		if local && !checked[path] || packageImportsWire(m) || m.sourceChanged || required[path] {
 			source[path] = true
 			queue = append(queue, path)
 		}

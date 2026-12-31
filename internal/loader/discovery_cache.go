@@ -124,7 +124,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
-		if before.validate() != unchanged || attempt == 0 && inputs.selectionChanged(req, since, before.Config) {
+		if !inputs.matchesModules(meta) || before.validate() != unchanged ||
+			(attempt == 0 && inputs.selectionChanged(req, since, before.Config)) {
 			before = inputs
 			continue
 		}
@@ -164,7 +165,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v9", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v10", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,

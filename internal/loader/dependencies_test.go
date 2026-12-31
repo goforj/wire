@@ -39,24 +39,36 @@ func dependencyFixture(t *testing.T, manifest string) (*moduleGraph, *goListModu
 	}
 	g.moduleCache = cache
 	g.external["example.org/lib"] = true
-	if err := g.manifest.AddRequire("example.org/lib", "v1.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	m := &goListModule{Path: "example.org/lib", Version: "v1.0.0",
-		Dir:   filepath.Join(cache, "example.org/lib@v1.0.0"),
-		GoMod: filepath.Join(cache, "cache/download/example.org/lib/@v/v1.0.0.mod")}
-	writeTestFile(t, m.GoMod, manifest)
-	writeTestFile(t, strings.TrimSuffix(m.GoMod, ".mod")+".ziphash", "h1:fixture")
+	m := recordDownload(t, g, "example.org/lib", manifest)
 	writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package lib\nconst X = 42\n")
 	writeTestFile(t, filepath.Join(m.Dir, "lib_test.go"), "package lib_test\nimport _ \"ignored.example/pkg\"\n")
+	return g, m
+}
+
+// recordDownload keeps the cached archive metadata independent of extraction.
+func recordDownload(t *testing.T, g *moduleGraph, path, manifest string) *goListModule {
+	t.Helper()
+	if err := g.manifest.AddRequire(path, "v1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	m := &goListModule{Path: path, Version: "v1.0.0",
+		Dir:   filepath.Join(g.moduleCache, path+"@v1.0.0"),
+		GoMod: filepath.Join(g.moduleCache, "cache/download", path, "@v/v1.0.0.mod")}
+	writeTestFile(t, m.GoMod, manifest)
+	writeTestFile(t, strings.TrimSuffix(m.GoMod, ".mod")+".ziphash", "h1:fixture")
 	hash, err := dirhash.Hash1([]string{"go.mod"}, func(string) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewBufferString(manifest)), nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(req.WD, "go.sum"), fmt.Sprintf("example.org/lib v1.0.0 h1:fixture\nexample.org/lib v1.0.0/go.mod %s\n", hash))
-	return g, m
+	sums := filepath.Join(g.main.Dir, "go.sum")
+	data, err := os.ReadFile(sums)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	writeTestFile(t, sums, string(data)+fmt.Sprintf("%s v1.0.0 h1:fixture\n%s v1.0.0/go.mod %s\n", path, path, hash))
+	return m
 }
 
 // TestDependencySelection requires Go to resolve every ambiguous selection.
@@ -86,7 +98,6 @@ func TestDependencySelection(t *testing.T) {
 		{"unknown module", manifest, "missing requirement"},
 		{"local cycle", manifest, "dependency imports local"},
 		{"main package", manifest, "unsupported dependency"},
-		{"overlap", manifest, "overlapping module roots"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			g, m := dependencyFixture(t, test.contents)
@@ -111,16 +122,36 @@ func TestDependencySelection(t *testing.T) {
 				writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package lib\nimport _ \"example.org/app\"\n")
 			case "main package":
 				writeTestFile(t, filepath.Join(m.Dir, "lib.go"), "package main\n")
-			case "overlap":
-				if err := g.manifest.AddRequire("example.org", "v1.0.0"); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(filepath.Join(g.moduleCache, "example.org@v1.0.0/lib"), 0755); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if err := g.loadDependencies(t.Context()); err == nil || !strings.Contains(err.Error(), test.message) {
 				t.Fatalf("wanted %q, got %v", test.message, err)
+			}
+		})
+	}
+}
+
+// TestSplitModuleSelection keeps the direct path for an installed parent
+// only when its contents rule out an ambiguous import.
+func TestSplitModuleSelection(t *testing.T) {
+	for _, state := range []string{"absent", "unextracted", "partial", "overlap", "distinct"} {
+		t.Run(state, func(t *testing.T) {
+			g, _ := dependencyFixture(t, "module example.org/lib\ngo 1.25.0\n")
+			parent := recordDownload(t, g, "example.org", "module example.org\ngo 1.25.0\n")
+			switch state {
+			case "absent":
+				if err := os.Remove(parent.GoMod); err != nil {
+					t.Fatal(err)
+				}
+			case "partial", "distinct":
+				writeTestFile(t, filepath.Join(parent.Dir, "other.go"), "package other\n")
+				if state == "partial" {
+					writeTestFile(t, strings.TrimSuffix(parent.GoMod, ".mod")+".partial", "")
+				}
+			case "overlap":
+				writeTestFile(t, filepath.Join(parent.Dir, "lib/lib.go"), "package lib\n")
+			}
+			if err := g.loadDependencies(t.Context()); (err == nil) != (state == "distinct") {
+				t.Fatalf("parent %s: %v", state, err)
 			}
 		})
 	}

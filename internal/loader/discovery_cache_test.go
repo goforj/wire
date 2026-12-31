@@ -485,6 +485,112 @@ func TestDiscoveryDuringReplacement(t *testing.T) {
 	}
 }
 
+// TestDiscoveryReplacementUndo changes the selected module only while Go
+// resolves imports. Hashing go.mod before and after sees identical bytes.
+func TestDiscoveryReplacementUndo(t *testing.T) {
+	const version = "require example.org/lib v1.0.0\n"
+	const manifest = "module example.org/app\ngo 1.25.0\n" + version
+	const dirs = "replace example.org/lib => ./first\nreplace example.org/unused => ./other\n"
+	for _, tc := range []struct{ name, file, original, from, to string }{
+		{"version", "go.mod", manifest + "replace example.org/lib v1.0.0 => ./first\nreplace example.org/lib v1.0.1 => ./other\n", version, "require example.org/lib v1.0.1\n"},
+		{"directory", "go.mod", manifest + dirs, "./first", "./other"},
+		{"workspace", "go.work", "go 1.25.0\nuse .\n" + dirs, "./first", "./other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+			req.sourceOnly = true
+			mod := filepath.Join(req.WD, tc.file)
+			if tc.file == "go.work" {
+				req.Env = append(req.Env, "GOWORK="+mod)
+				writeTestFile(t, filepath.Join(req.WD, "go.mod"), manifest)
+			}
+			writeTestFile(t, mod, tc.original)
+			writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+			for _, dir := range []string{"first", "other"} {
+				writeTestFile(t, filepath.Join(req.WD, dir, "go.mod"), "module example.org/lib\ngo 1.25.0\n")
+				writeTestFile(t, filepath.Join(req.WD, dir, "lib.go"), "package lib\n")
+			}
+			edited, restored := false, false
+			ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+				if !edited && (label == "loader.discovery.module.wall" || strings.HasPrefix(label, "loader.discovery.full=")) {
+					writeTestFile(t, mod, strings.Replace(tc.original, tc.from, tc.to, 1))
+					edited = true
+				}
+				if edited && !restored && label == "loader.discovery.golist.wall" {
+					writeTestFile(t, mod, tc.original)
+					restored = true
+				}
+			})
+			for run := range 2 {
+				meta, err := runGoList(ctx, req)
+				if err != nil || !restored {
+					t.Fatalf("did not complete the edit and undo: %v", err)
+				}
+				if m := meta["example.org/lib"]; m == nil || filepath.Base(m.Dir) != "first" {
+					t.Errorf("run %d kept the temporary selection: %+v", run+1, m)
+				}
+			}
+		})
+	}
+}
+
+// TestWorkspaceRelativeReplacement protects cache hits when Go reports a
+// module's relative replacement from the enclosing workspace directory.
+func TestWorkspaceRelativeReplacement(t *testing.T) {
+	req := moduleRequest(t, ".")
+	work := filepath.Join(req.WD, "go.work")
+	writeTestFile(t, work, "go 1.25.0\nuse ./app\n")
+	writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(req.WD, "lib/lib.go"), "package lib\n")
+	req.WD = filepath.Join(req.WD, "app")
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir(), "GOWORK="+work)
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib => ../lib\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+	got, err := discover[string](t.Context(), req, "test", nil)
+	if err != nil || got.path == "" {
+		t.Fatalf("stable replacement was uncacheable: %v", err)
+	}
+	// A workspace-wide replacement also overrides a version-specific
+	// directive in a member module.
+	writeTestFile(t, work, "go 1.25.0\nuse ./app\nreplace example.org/lib => ./lib\n")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib v1.0.0 => ../other\n")
+	got, err = discover[string](t.Context(), req, "test", nil)
+	if err != nil || got.path == "" {
+		t.Fatalf("workspace override was uncacheable: %v", err)
+	}
+}
+
+// TestSelectedModuleVersion rejects a transient upgrade even when neither
+// version needs a local replacement directory.
+func TestSelectedModuleVersion(t *testing.T) {
+	req := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib v1.0.1 => example.org/fork v1.2.0\n")
+	var inputs discoveryInputs
+	if !inputs.captureConfig(req, nil) {
+		t.Fatal("could not capture module settings")
+	}
+	m := &goListModule{Path: "example.org/lib", Version: "v1.0.0"}
+	meta := map[string]*packageMeta{m.Path: {Module: m}}
+	if !inputs.matchesModules(meta) {
+		t.Fatal("unrelated version-specific replacement affected selection")
+	}
+	m.Version = "v1.0.2"
+	if inputs.matchesModules(meta) {
+		t.Fatal("accepted the temporary version")
+	}
+	delete(inputs.required, m.Path)
+	m.Version = "v1.0.1"
+	m.Replace = &goListModule{Path: "example.org/fork", Version: "v1.2.0"}
+	if !inputs.matchesModules(meta) {
+		t.Fatal("rejected the matching versioned replacement")
+	}
+	m.Replace.Version = "v1.2.1"
+	if inputs.matchesModules(meta) {
+		t.Fatal("accepted the wrong replacement version")
+	}
+}
+
 // TestDiscoveryWithoutCgo checks both an initially excluded file and its
 // activation by removing the import of C without changing the build tags.
 func TestDiscoveryWithoutCgo(t *testing.T) {
