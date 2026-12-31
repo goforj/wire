@@ -108,9 +108,13 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	if path != "" && !before.captureConfig(req, map[string]bool{detectModuleRoot(req.WD): true}) {
 		path = ""
 	}
-	for attempt := range 2 {
+	for range 2 {
 		since := time.Now()
-		meta, err := listPackages(ctx, req)
+		selection := req
+		if path != "" && req.sourceOnly {
+			selection.Env = before.targetEnv(req.Env)
+		}
+		meta, err := listPackages(ctx, selection)
 		if err != nil {
 			return nil, err
 		}
@@ -119,6 +123,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if path == "" {
 			return c, nil
 		}
+		// An uncacheable selection still needs its original type sizes.
+		c.inputs.GOARCH = before.GOARCH
 		start = time.Now()
 		inputs, ok := captureInputs(req, meta)
 		logTiming(ctx, "loader.discovery.cache_build.wall", start)
@@ -127,8 +133,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
-		if !inputs.matchesModules(ctx, req, meta) || before.validate() != unchanged ||
-			(attempt == 0 && inputs.selectionChanged(req, since, before.Config)) {
+		if !inputs.matchesModules(ctx, selection, meta) || before.validate() != unchanged ||
+			inputs.selectionChanged(req, since, before.Config) {
 			before = inputs
 			continue
 		}
@@ -136,6 +142,20 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		break
 	}
 	return c, nil
+}
+
+// targetEnv pins the target for Go's selection, including on retry. A
+// temporary GOENV edit can change only a dependency's platform files,
+// leaving every local file and the final configuration unchanged.
+func (in *discoveryInputs) targetEnv(env []string) []string {
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	env = append(slices.Clip(env), "GOOS="+in.goos, "GOARCH="+in.GOARCH)
+	if in.cgoEnabled != "" {
+		env = append(env, "CGO_ENABLED="+in.cgoEnabled)
+	}
+	return env
 }
 
 // requestCachePath separates tools, build targets and output options. Ordinary
@@ -165,7 +185,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v12", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v13", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

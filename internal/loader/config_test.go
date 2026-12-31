@@ -116,16 +116,65 @@ func TestCapturedTarget(t *testing.T) {
 		if !in.captureTarget(append(tc.env, "GOENV="+tc.path)) || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
 			t.Errorf("%s %v: got %s/%s cgo=%q, want %s/%s cgo=%q", tc.path, tc.env, in.goos, in.GOARCH, in.cgoEnabled, tc.goos, tc.arch, tc.cgo)
 		}
+		env := in.targetEnv([]string{"GOARCH=", "GOOS="})
+		if envValue(env, "GOOS") != tc.goos || envValue(env, "GOARCH") != tc.arch || envValue(env, "CGO_ENABLED") != tc.cgo {
+			t.Errorf("selection environment lost the saved target: %v", env)
+		}
 		digest, tracked := in.Config[tc.path]
 		if tracked != (tc.path != "off") || tc.path == path && digest != contentDigest([]byte(saved)) {
 			t.Errorf("%s: unexpected configuration fingerprint %v", tc.path, in.Config)
 		}
+	}
+	t.Setenv("WIRE_TARGET_TEST", "inherited")
+	if envValue((&discoveryInputs{goos: "linux", GOARCH: "386"}).targetEnv(nil), "WIRE_TARGET_TEST") != "inherited" {
+		t.Fatal("an implicit environment lost its process settings")
 	}
 	for _, invalid := range []string{"relative", dir} {
 		in := discoveryInputs{Config: make(map[string]string)}
 		if in.captureTarget([]string{"GOENV=" + invalid}) {
 			t.Errorf("accepted GOENV=%s", invalid)
 		}
+	}
+}
+
+// TestDiscoveryTargetRetry changes GOENV for the second listing only. The
+// local file set stays fixed, so checking local build tags cannot detect it.
+func TestDiscoveryTargetRetry(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	path := filepath.Join(req.WD, "goenv")
+	req.Env = append(req.Env, "GOENV="+path, "GOOS=linux", "GOARCH=", "CGO_ENABLED=0", "GOFLAGS=-trimpath", "WIRE_CACHE_DIR="+t.TempDir())
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"syscall\"\n")
+	writeTestFile(t, path, "GOARCH=amd64\n")
+	listings, captures := 0, 0
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		switch label {
+		case "loader.discovery.cache_build.wall":
+			captures++
+			if captures == 1 {
+				writeTestFile(t, path, "GOARCH=386\n")
+			}
+		case "loader.discovery.golist.wall":
+			listings++
+			if listings == 2 {
+				writeTestFile(t, path, "GOARCH=amd64\n")
+			}
+		}
+	})
+	got, err := discover[string](ctx, req, "test", nil)
+	if err != nil || listings != 2 || captures != 2 {
+		t.Fatalf("expected one retry, got %d listings, %d captures and %v", listings, captures, err)
+	}
+	if err := got.Store(nil); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := listPackages(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := readRequest[string](got.path)
+	if cached == nil || !reflect.DeepEqual(cached.snapshot.meta["syscall"].GoFiles, fresh["syscall"].GoFiles) {
+		t.Fatal("retry did not cache the selected architecture's syscall files")
 	}
 }
 
