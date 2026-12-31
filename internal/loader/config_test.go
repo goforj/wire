@@ -98,6 +98,39 @@ func TestRequestConfig(t *testing.T) {
 	}
 }
 
+// TestToolchainDefaults verifies that changing the default compiler can
+// invalidate a selection even when neither the executable nor PATH changes.
+func TestToolchainDefaults(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.toolRoot = t.TempDir()
+	saved := t.TempDir()
+	goenv := filepath.Join(t.TempDir(), "env")
+	writeTestFile(t, goenv, "GOROOT="+saved+"\n")
+	req.Env = append(req.Env, "GOROOT=")
+	for _, root := range []string{req.toolRoot, saved} {
+		if root == saved {
+			req.Env = append(req.Env, "GOENV="+goenv)
+		}
+		file := filepath.Join(root, "go.env")
+		writeTestFile(t, file, "GOTOOLCHAIN=local\n")
+		var inputs discoveryInputs
+		if !inputs.captureConfig(req, map[string]bool{req.WD: true}) || inputs.validate() != unchanged {
+			t.Fatal("unable to capture SDK defaults")
+		}
+		writeTestFile(t, file, "GOTOOLCHAIN=go1.27.0+path\n")
+		if inputs.validate() != rediscover {
+			t.Errorf("missed a toolchain switch in %s", file)
+		}
+	}
+	bad := t.TempDir()
+	if err := os.Mkdir(filepath.Join(bad, "go.env"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if new(discoveryInputs).captureTarget([]string{"GOENV=off"}, bad) {
+		t.Fatal("cached an unreadable SDK configuration")
+	}
+}
+
 // TestCapturedTarget checks that file selection, type sizes and the cache
 // all use the same settings, including overrides of a saved target.
 func TestCapturedTarget(t *testing.T) {
@@ -116,7 +149,7 @@ func TestCapturedTarget(t *testing.T) {
 		{path, []string{"GOOS=windows", "GOARCH=arm", "GOARCH=arm64", "CGO_ENABLED=1"}, "windows", "arm64", "1"},
 	} {
 		in := discoveryInputs{Config: make(map[string]string)}
-		if !in.captureTarget(append(tc.env, "GOENV="+tc.path)) || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
+		if !in.captureTarget(append(tc.env, "GOENV="+tc.path), "") || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
 			t.Errorf("%s %v: got %s/%s cgo=%q, want %s/%s cgo=%q", tc.path, tc.env, in.goos, in.GOARCH, in.cgoEnabled, tc.goos, tc.arch, tc.cgo)
 		}
 		env := in.targetEnv([]string{"GOARCH=", "GOOS="})
@@ -134,7 +167,7 @@ func TestCapturedTarget(t *testing.T) {
 	}
 	for _, invalid := range []string{"relative", dir} {
 		in := discoveryInputs{Config: make(map[string]string)}
-		if in.captureTarget([]string{"GOENV=" + invalid}) {
+		if in.captureTarget([]string{"GOENV=" + invalid}, "") {
 			t.Errorf("accepted GOENV=%s", invalid)
 		}
 	}

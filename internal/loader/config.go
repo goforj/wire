@@ -68,11 +68,6 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	// An explicit SDK root can supply a different default GOTOOLCHAIN
-	// without replacing the Go executable or changing the user's GOENV.
-	if root := envValue(env, "GOROOT"); filepath.IsAbs(root) {
-		config[filepath.Join(root, "go.env")] = ""
-	}
 	work := envValue(env, "GOWORK")
 	if work == "" || work == "auto" {
 		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
@@ -93,12 +88,12 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 		}
 		config[path] = digest
 	}
-	return in.captureTarget(env)
+	return in.captureTarget(env, req.toolRoot)
 }
 
 // captureTarget ties the target used for file selection and type sizes to
 // the exact GOENV bytes we fingerprint, even across an edit followed by undo.
-func (in *discoveryInputs) captureTarget(env []string) bool {
+func (in *discoveryInputs) captureTarget(env []string, toolRoot string) bool {
 	path, ok := goEnvFile(env)
 	if !ok {
 		return false
@@ -120,6 +115,17 @@ func (in *discoveryInputs) captureTarget(env []string) bool {
 			}
 			saved = append(saved, strings.TrimRight(line, "\r\n"))
 		}
+	}
+	// Go reads the installation's default GOTOOLCHAIN before switching
+	// SDKs. A saved GOROOT determines where it looks for those defaults.
+	root := cmp.Or(envValue(saved, "GOROOT"), envValue(env, "GOROOT"), toolRoot)
+	if filepath.IsAbs(root) {
+		defaults := filepath.Join(root, "go.env")
+		digest, ok := configDigest(defaults)
+		if !ok {
+			return false
+		}
+		in.Config[defaults] = digest
 	}
 	// Nonempty command settings take precedence over go env -w.
 	in.goos = cmp.Or(envValue(env, "GOOS"), envValue(saved, "GOOS"), runtime.GOOS)

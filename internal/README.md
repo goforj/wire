@@ -68,7 +68,7 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 
 A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo and SWIG packages bypass this cache because a header can change a Go type.
 
-With a direct Go installation, an unchanged request can skip starting Go. Wire checks the executable's resolved path, size, and modification time. If you set an absolute `GOROOT`, Wire also tracks its `go.env` file.
+With a direct Go installation, an unchanged request can skip starting Go. Wire checks the executable's resolved path, size, and modification time. It also tracks the SDK's `go.env` file because `GOTOOLCHAIN` can change which compiler Go uses.
 
 A version manager can switch Go versions without changing the launcher on `PATH`. For these installations, Wire runs `go env -json GOVERSION GOROOT` before reusing a result. When selecting files, Wire verifies that the launcher and the module scan agreed on the toolchain. This prevents a temporary switch from caching the wrong provider for a build tag such as `go1.27`.
 

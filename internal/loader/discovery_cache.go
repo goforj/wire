@@ -104,6 +104,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if launcher.GOROOT == "" {
 			path = ""
 		}
+	} else if tool != "" {
+		req.toolRoot = filepath.Dir(filepath.Dir(tool))
 	}
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
 	if c != nil && c.inputs.Launcher == launcher {
@@ -176,8 +178,8 @@ func (in *discoveryInputs) targetEnv(env []string) []string {
 	return env
 }
 
-// usesLauncher inspects the executable only on a miss. The request key
-// already tracks changes to the resolved Go command on PATH.
+// usesLauncher inspects the executable only on a miss. The standard
+// GOROOT/bin/go layout lets us locate the SDK defaults directly.
 func (c *CachedRequest[T]) usesLauncher(tool string) bool {
 	if c != nil {
 		return c.inputs.Launcher.GOROOT != ""
@@ -186,7 +188,7 @@ func (c *CachedRequest[T]) usesLauncher(tool string) bool {
 		return false
 	}
 	info, err := buildinfo.ReadFile(tool)
-	return err != nil || info.Path != "cmd/go"
+	return err != nil || info.Path != "cmd/go" || filepath.Base(filepath.Dir(tool)) != "bin"
 }
 
 // launcherSDK checks the current project because a launcher can stay
@@ -228,7 +230,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 		return "", ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v16", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v17", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
