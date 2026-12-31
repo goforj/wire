@@ -162,6 +162,39 @@ func TestSourceGraphAliasMethods(t *testing.T) {
 	}
 }
 
+// TestGroupedDeclarations keeps implicit expressions, iota offsets, shared
+// initializers and methods reached through an alias in the same type block.
+func TestGroupedDeclarations(t *testing.T) {
+	l := sourceFixture(t)
+	writeTestFile(t, l.meta["example.org/dep"].GoFiles[0], `package dep
+const (
+	start = iota + 2
+	_
+	Size
+)
+type (
+	Value [Size]byte
+	hidden = Value
+)
+func (hidden) Read() int { return Size }
+var (
+	a, b = 1, Value{}
+	Public = b
+)
+`)
+	writeTestFile(t, l.meta["example.org/app"].GoFiles[0], `package app
+import "example.org/dep"
+var _ [4]byte = dep.Public
+var _ interface { Read() int } = dep.Public
+`)
+	if err := l.checkSourceGraph(); err != nil {
+		t.Fatal(err)
+	}
+	if errs := l.packages["example.org/app"].Errors; len(errs) != 0 {
+		t.Fatalf("grouped declarations changed type: %v", errs)
+	}
+}
+
 // TestExternalCgoDeclarations distinguishes a call in an imported function
 // body from an API whose types actually depend on native headers.
 func TestExternalCgoDeclarations(t *testing.T) {
@@ -175,6 +208,11 @@ func TestExternalCgoDeclarations(t *testing.T) {
 		{"private alias chain", "type count = C.int\ntype value = count", false},
 		{"private instance", "type Box[T any] struct{ Value T }\ntype unused = Box[C.int]", false},
 		{"private pointer to instance", "type Pair[K, V any] struct{}\ntype unused = *Pair[int, C.int]", false},
+		{"unrelated grouped alias", "type (Public struct{}\nunused = C.int)", false},
+		{"unrelated grouped variable", "var (Public = 1\nunused = C.count())", false},
+		{"grouped alias in API", "type (Public struct{ Value count }\ncount = C.int)", true},
+		{"grouped variable in API", "var (Public = value\nvalue = C.count())", true},
+		{"shared initializer", "var Public, private = 1, C.count()", true},
 		{"exported instance", "type Box[T any] struct{ Value T }\ntype Count = Box[C.int]", true},
 		{"instance in signature", "type Box[T any] struct{ Value T }\ntype count = Box[C.int]\nfunc Total() count", true},
 		{"exported alias", "type Count = C.int", true},

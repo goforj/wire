@@ -20,6 +20,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -128,20 +129,20 @@ func receiverName(expr ast.Expr) (name string, indexed bool) {
 // A diagnostic retry also needs the named package's private declarations.
 func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File) {
 	includePrivate := l.requiredSource[m.ImportPath]
-	index := map[string][]ast.Decl{}
-	todo := []ast.Decl{}
-	seen := map[ast.Decl]bool{}
-	add := func(decl ast.Decl) {
-		if !seen[decl] {
-			todo = append(todo, decl)
-			seen[decl] = true
+	index := map[string][]ast.Node{}
+	todo := []ast.Node{}
+	seen := map[ast.Node]bool{}
+	add := func(node ast.Node) {
+		if !seen[node] {
+			todo = append(todo, node)
+			seen[node] = true
 		}
 	}
-	catalog := func(name string, decl ast.Decl) {
+	catalog := func(name string, node ast.Node) {
 		if name != "_" {
-			index[name] = append(index[name], decl)
+			index[name] = append(index[name], node)
 			if includePrivate || ast.IsExported(name) {
-				add(decl)
+				add(node)
 			}
 		}
 	}
@@ -152,16 +153,22 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 				for _, sp := range d.Specs {
 					switch v := sp.(type) {
 					case *ast.ValueSpec:
+						// Constants share iota and can inherit expressions
+						// from earlier lines. Variables are independent.
+						var node ast.Node = v
+						if d.Tok == token.CONST {
+							node = d
+						}
 						for _, id := range v.Names {
-							catalog(id.Name, decl)
+							catalog(id.Name, node)
 						}
 					case *ast.TypeSpec:
-						catalog(v.Name.Name, decl)
+						catalog(v.Name.Name, v)
 						// A reachable receiver needs its aliases too. Keeping
 						// every private alias would pull in net's C bindings.
 						if v.Assign.IsValid() && v.TypeParams == nil {
 							if name, indexed := receiverName(v.Type); name != "" && !indexed {
-								index[name] = append(index[name], decl)
+								index[name] = append(index[name], v)
 							}
 						}
 					}
@@ -198,15 +205,26 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 		})
 	}
 	for _, f := range files {
-		kept := f.Decls[:0]
-		for _, d := range f.Decls {
-			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT || seen[d] {
-				kept = append(kept, d)
-			}
-		}
-		f.Decls = kept
+		pruneDeclarations(f, seen)
 		l.pruneImports(m, f)
 	}
+}
+
+// pruneDeclarations keeps functions and constant blocks as a unit. A type
+// or variable block can mix public declarations with unrelated C bindings.
+func pruneDeclarations(f *ast.File, seen map[ast.Node]bool) {
+	unused := func(s ast.Spec) bool { return !seen[s] }
+	f.Decls = slices.DeleteFunc(f.Decls, func(d ast.Decl) bool {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok == token.CONST {
+			return !seen[d]
+		}
+		if g.Tok == token.IMPORT {
+			return false
+		}
+		g.Specs = slices.DeleteFunc(g.Specs, unused)
+		return len(g.Specs) == 0
+	})
 }
 
 // outlineByteData skips large generated assets only for a single []byte
