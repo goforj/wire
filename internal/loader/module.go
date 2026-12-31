@@ -197,12 +197,22 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	bc.CgoEnabled = env.CGO_ENABLED == "1"
 	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(req.Tags)...)
 	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,
-		main:     &goListModule{Path: path, Dir: root, Main: true, GoMod: filepath.Join(root, "go.mod")},
+		main:     mainModule(root, file),
 		nested:   nested,
 		build:    bc,
 		packages: make(map[string]*packageMeta),
 		external: make(map[string]bool),
 	}, nil
+}
+
+// mainModule gives source discovery and cache validation the same module
+// identity as go list, including the language version used for selection.
+func mainModule(dir string, file *modfile.File) *goListModule {
+	m := &goListModule{Path: file.Module.Mod.Path, Dir: dir, Main: true, GoMod: filepath.Join(dir, "go.mod")}
+	if file.Go != nil {
+		m.GoVersion = file.Go.Version
+	}
+	return m
 }
 
 // targets expands local directory patterns only. Go owns named files,

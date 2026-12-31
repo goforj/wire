@@ -380,7 +380,7 @@ func TestModuleDirectoryAlias(t *testing.T) {
 		t.Fatal("could not capture module settings")
 	}
 	modules := []*goListModule{
-		{Path: "example.org/app", Main: true, Dir: link},
+		{Path: "example.org/app", Main: true, Dir: link, GoVersion: "1.25.0"},
 		{Path: "example.org/lib", Version: "v1.0.0", Replace: &goListModule{Dir: filepath.Join(link, "lib")}},
 	}
 	check := func(linked bool) {
@@ -484,13 +484,15 @@ func TestReplacementRequirements(t *testing.T) {
 	req := moduleRequest(t, ".")
 	req.sourceOnly = true
 	req.Env = append(req.Env, "GOPROXY=off", "GOFLAGS=-mod=readonly")
-	writeTestFile(t, filepath.Join(req.WD, "go.mod"), `module example.org/app
+	const app = `module example.org/app
 go 1.25.0
 require example.org/lib v1.0.0
 require example.org/bridge v1.0.0
 replace example.org/lib => ./lib
 replace example.org/bridge => ./bridge
-`)
+`
+	root := filepath.Join(req.WD, "go.mod")
+	writeTestFile(t, root, app)
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\nimport _ \"example.org/bridge\"\n")
 	writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\ngo 1.16\n")
 	writeTestFile(t, filepath.Join(req.WD, "lib/lib.go"), "package lib\n")
@@ -503,14 +505,20 @@ replace example.org/bridge => ./bridge
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		content string
-		match   bool
+		main, content string
+		match         bool
 	}{
-		{manifest + "v1.0.0\n", true},
-		{manifest + "v1.2.0\n", false},
-		{"invalid go.mod\n", false},
-		{"", false},
+		{app, manifest + "v1.0.0\n", true},
+		{app, manifest + "v1.2.0\n", false},
+		{app + "exclude example.org/lib v1.2.0\n", manifest + "v1.2.0\n", true},
+		{app + "exclude example.org/other v1.2.0\n", manifest + "v1.2.0\n", false},
+		{app, "module example.org/bridge\ngo 1.26.0\n", false},
+		{app, "module example.org/bridge\ngo 1.25.0\n", true},
+		{strings.Replace(app, "go 1.25.0", "go 1.99.0", 1), manifest + "v1.0.0\n", false},
+		{app, "invalid go.mod\n", false},
+		{app, "", false},
 	} {
+		writeTestFile(t, root, tc.main)
 		if tc.content == "" {
 			if err := os.Remove(mod); err != nil {
 				t.Fatal(err)
@@ -523,7 +531,7 @@ replace example.org/bridge => ./bridge
 			t.Fatal("could not capture module settings")
 		}
 		if inputs.matchesModules(t.Context(), req, meta) != tc.match {
-			t.Errorf("unexpected selection for replacement manifest %q", tc.content)
+			t.Errorf("unexpected selection for main %q and replacement %q", tc.main, tc.content)
 		}
 	}
 }

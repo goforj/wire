@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 )
 
@@ -39,8 +40,8 @@ type discoveryInputs struct {
 	Files  []sourceInput
 	goenv  []string
 	// Only fresh listings need these checks. Cache hits use Config.
-	mainDirs     map[string]string
-	versions     map[string]string
+	mainModules  map[string]*goListModule
+	standalone   *modfile.File
 	replacements map[module.Version]module.Version
 }
 

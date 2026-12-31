@@ -111,7 +111,7 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 // captureWorkspace includes modules outside the import graph because their
 // requirements and replacements can change which version Go selects.
 func (in *discoveryInputs) captureWorkspace(work, wd string) bool {
-	in.mainDirs = make(map[string]string)
+	in.mainModules = make(map[string]*goListModule)
 	in.replacements = make(map[module.Version]module.Version)
 	if work == "off" {
 		return in.captureMainModule(detectModuleRoot(wd), true)
@@ -162,15 +162,11 @@ func (in *discoveryInputs) captureMainModule(dir string, standalone bool) bool {
 		return false
 	}
 	if file.Module != nil {
-		in.mainDirs[file.Module.Mod.Path] = dir
+		in.mainModules[file.Module.Mod.Path] = mainModule(dir, file)
 	}
-	// Workspaces and exclusions can override explicit requirements.
-	// Trust them only in a standalone, pruned graph without exclusions.
-	if standalone && len(file.Exclude) == 0 && file.Go != nil && version.Compare("go"+file.Go.Version, "go1.17") >= 0 {
-		in.versions = make(map[string]string, len(file.Require))
-		for _, req := range file.Require {
-			in.versions[req.Mod.Path] = req.Mod.Version
-		}
+	// Only a standalone, pruned graph records the imported versions directly.
+	if standalone && file.Go != nil && version.Compare("go"+file.Go.Version, "go1.17") >= 0 {
+		in.standalone = file
 	}
 	in.captureReplacements(dir, file.Replace)
 	return true
@@ -210,20 +206,23 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 	}
 	unresolved := make(map[string]string)
 	for _, m := range selected {
-		if dir := in.mainDirs[m.Path]; m.Main || dir != "" {
-			if !m.Main || !sameModuleDir(m.Dir, dir) {
+		if main := in.mainModules[m.Path]; m.Main || main != nil {
+			if !m.Main || main == nil || m.GoVersion != main.GoVersion || !sameModuleDir(m.Dir, main.Dir) {
 				return false
 			}
 			continue
 		}
-		if !in.replacementMatches(m) {
+		if !in.replacementMatches(m) || !in.replacementRequirementsMatch(m, selected) {
 			return false
 		}
-		if in.versions != nil && !replacementRequirementsMatch(m, selected) {
-			return false
-		}
-		if v, known := in.versions[m.Path]; !known || v != m.Version {
-			unresolved[m.Path] = m.Version
+		unresolved[m.Path] = m.Version
+	}
+	// Exclusions can override a requirement even when its version matches.
+	if main := in.standalone; main != nil && len(main.Exclude) == 0 {
+		for _, r := range main.Require {
+			if unresolved[r.Mod.Path] == r.Mod.Version {
+				delete(unresolved, r.Mod.Path)
+			}
 		}
 	}
 	return len(unresolved) == 0 || confirmModuleVersions(ctx, req, unresolved)
@@ -232,8 +231,8 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 // replacementRequirementsMatch detects a restored go.mod that needs a higher
 // version than the listing used. A targeted go list -m can still report the
 // root's explicit version even when a package build would require go mod tidy.
-func replacementRequirementsMatch(m *goListModule, selected map[string]*goListModule) bool {
-	if m.Replace == nil || m.Replace.Version != "" || m.GoMod == "" {
+func (in *discoveryInputs) replacementRequirementsMatch(m *goListModule, selected map[string]*goListModule) bool {
+	if in.standalone == nil || m.Replace == nil || m.Replace.Version != "" || m.GoMod == "" {
 		return true
 	}
 	data, err := os.ReadFile(m.GoMod)
@@ -241,7 +240,7 @@ func replacementRequirementsMatch(m *goListModule, selected map[string]*goListMo
 		return false
 	}
 	file, err := modfile.ParseLax(m.GoMod, data, nil)
-	return err == nil && file.Module != nil && checkRequirements(file, selected) == nil
+	return err == nil && file.Module != nil && checkRequirements(in.standalone, file, selected) == nil
 }
 
 // replacementMatches checks the version-specific directive before the

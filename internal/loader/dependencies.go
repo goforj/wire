@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -174,21 +175,28 @@ func (d *moduleImports) verify(m *goListModule) error {
 	if err != nil || file.Module == nil || file.Module.Mod.Path != m.Path {
 		return fmt.Errorf("unsupported dependency manifest for %s", key)
 	}
-	if file.Go != nil && version.Compare("go"+file.Go.Version, "go"+d.graph.manifest.Go.Version) > 0 {
-		return fmt.Errorf("%s requires newer Go", key)
+	if file.Go != nil {
+		m.GoVersion = file.Go.Version
 	}
-	if err := checkRequirements(file, d.selected); err != nil {
+	if err := checkRequirements(d.graph.manifest, file, d.selected); err != nil {
 		return err
 	}
 	d.checked[m.Path] = true
 	return nil
 }
 
-// checkRequirements leaves version selection to Go if a dependency requires
-// a newer version of a module in the selected graph.
-func checkRequirements(file *modfile.File, selected map[string]*goListModule) error {
+// checkRequirements leaves the build to Go when a dependency requires a
+// newer toolchain or module than the main module's selection allows.
+func checkRequirements(main, file *modfile.File, selected map[string]*goListModule) error {
+	if file.Go != nil && version.Compare("go"+file.Go.Version, "go"+main.Go.Version) > 0 {
+		return fmt.Errorf("%s requires newer Go", file.Module.Mod.Path)
+	}
 	for _, dep := range file.Require {
-		if m := selected[dep.Mod.Path]; m != nil && !m.Main && semver.Compare(dep.Mod.Version, m.Version) > 0 {
+		m := selected[dep.Mod.Path]
+		if m == nil || m.Main || semver.Compare(dep.Mod.Version, m.Version) <= 0 {
+			continue
+		}
+		if !slices.ContainsFunc(main.Exclude, func(e *modfile.Exclude) bool { return e.Mod == dep.Mod }) {
 			return fmt.Errorf("ambiguous version for %s", dep.Mod.Path)
 		}
 	}

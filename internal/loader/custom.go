@@ -61,12 +61,13 @@ type packageMeta struct {
 }
 
 type goListModule struct {
-	Path    string
-	Version string
-	Main    bool
-	Dir     string
-	GoMod   string
-	Replace *goListModule
+	Path      string
+	Version   string
+	Main      bool
+	Dir       string
+	GoMod     string
+	GoVersion string
+	Replace   *goListModule
 }
 
 type goListError struct {
