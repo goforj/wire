@@ -243,18 +243,9 @@ func TestWorkspaceVendorEdit(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "vendor/modules.txt"), "## workspace\n# example.org/lib v1.0.0\n## explicit; go 1.25.0\nexample.org/lib\n")
 	provider := filepath.Join(root, "vendor/example.org/lib/lib.go")
 	writeTestFile(t, provider, "package lib\nfunc New(n int) int { return n }\n")
-	c, err := discover[string](t.Context(), req, "test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Store([]string{"generated"}); err != nil {
-		t.Fatal(err)
-	}
-	if hit := readRequest[string](c.path); hit == nil || len(hit.Results) == 0 {
-		t.Fatal("unchanged workspace vendor did not reuse generated output")
-	}
+	path := primeGenerationCache(t, req)
 	writeTestFile(t, provider, "package lib\nfunc New() int { return 0 }\n")
-	if hit := readRequest[string](c.path); hit != nil && len(hit.Results) != 0 {
+	if hit := readRequest[string](path); hit != nil && len(hit.Results) != 0 {
 		t.Fatal("reused generated output after a vendored signature changed")
 	}
 }
@@ -534,4 +525,43 @@ replace example.org/bridge => ./bridge
 			t.Errorf("unexpected selection for main %q and replacement %q", tc.main, tc.content)
 		}
 	}
+}
+
+// TestImplicitGoVersion checks that both forms of a missing go directive
+// allow a warm hit, including when Go selects a standalone vendor tree.
+func TestImplicitGoVersion(t *testing.T) {
+	req := moduleRequest(t, "example.org/app")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	work := filepath.Join(req.WD, "go.work")
+	writeTestFile(t, work, "go 1.25.0\nuse .\n")
+	for _, tc := range []struct{ name, work, flags string }{
+		{"vendor", "off", "-mod=vendor"},
+		{"readonly", "off", "-mod=readonly"},
+		{"workspace", work, "-mod=readonly"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := req
+			r.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir(), "GOWORK="+tc.work, "GOFLAGS="+tc.flags)
+			primeGenerationCache(t, r)
+		})
+	}
+}
+
+// primeGenerationCache proves the initial selection supports a warm hit
+// before a test checks whether an edit invalidates it.
+func primeGenerationCache(t *testing.T, req goListRequest) string {
+	t.Helper()
+	c, err := discover[string](t.Context(), req, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store([]string{"generated"}); err != nil {
+		t.Fatal(err)
+	}
+	if hit := readRequest[string](c.path); hit == nil || len(hit.Results) == 0 {
+		t.Fatal("unchanged request did not reuse generated output")
+	}
+	return c.path
 }

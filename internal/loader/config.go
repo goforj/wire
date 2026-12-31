@@ -15,6 +15,7 @@
 package loader
 
 import (
+	"cmp"
 	"context"
 	"go/version"
 	"maps"
@@ -207,7 +208,7 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 	unresolved := make(map[string]string)
 	for _, m := range selected {
 		if main := in.mainModules[m.Path]; m.Main || main != nil {
-			if !m.Main || main == nil || m.GoVersion != main.GoVersion || !sameModuleDir(m.Dir, main.Dir) {
+			if !m.matchesMain(main) {
 				return false
 			}
 			continue
@@ -226,6 +227,14 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 		}
 	}
 	return len(unresolved) == 0 || confirmModuleVersions(ctx, req, unresolved)
+}
+
+// matchesMain accounts for go list reporting the implicit Go version as
+// 1.16 in a standalone module and leaving it empty in a workspace.
+func (m *goListModule) matchesMain(want *goListModule) bool {
+	const implicit = "1.16"
+	return m.Main && want != nil && sameModuleDir(m.Dir, want.Dir) &&
+		cmp.Or(m.GoVersion, implicit) == cmp.Or(want.GoVersion, implicit)
 }
 
 // replacementRequirementsMatch detects a restored go.mod that needs a higher
