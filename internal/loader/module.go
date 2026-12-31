@@ -180,6 +180,11 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if file.Go != nil && version.Compare("go"+file.Go.Version, env.GOVERSION) > 0 {
 		return nil, fmt.Errorf("module requires a newer toolchain")
 	}
+	// Before module graph pruning, an indirect requirement can compete
+	// with a local package without appearing in the main go.mod.
+	if len(file.Require) > 0 && (file.Go == nil || version.Compare("go"+file.Go.Version, "go1.17") < 0) {
+		return nil, fmt.Errorf("unpruned module graph")
+	}
 	if len(file.Ignore) != 0 {
 		return nil, fmt.Errorf("module ignore directives")
 	}

@@ -194,10 +194,15 @@ func (in *discoveryInputs) captureReplacements(root string, replacements []*modf
 func (in *discoveryInputs) captureAlternatives(meta map[string]*packageMeta) bool {
 	track := func(mod, root string) bool {
 		for path, pkg := range meta {
-			if pkg.Module == nil || pkg.Module.Path == mod || !hasModulePrefix(path, mod) {
+			if !hasModulePrefix(path, mod) || pkg.Module != nil && pkg.Module.Path == mod {
 				continue
 			}
 			dir := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(path, mod)))
+			// A nested workspace member or replacement can occupy this
+			// exact directory. We already track its go.mod and source files.
+			if dir == pkg.Dir && localSourceModule(pkg.Module) != nil {
+				continue
+			}
 			if _, err := os.Stat(dir); !os.IsNotExist(err) {
 				return false
 			}

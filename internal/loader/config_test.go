@@ -309,6 +309,52 @@ require example.org/lib/sub v1.0.0
 	}
 }
 
+// TestNestedModuleCache keeps a real submodule fast while its go.mod
+// prevents the parent from supplying the same package.
+func TestNestedModuleCache(t *testing.T) {
+	for _, layout := range []string{"replacement", "workspace"} {
+		t.Run(layout, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.sourceOnly = true
+			req.Env = append(req.Env, "GOPROXY=off", "WIRE_CACHE_DIR="+t.TempDir())
+			const child = "example.org/app/lib"
+			if layout == "workspace" {
+				work := filepath.Join(req.WD, "go.work")
+				writeTestFile(t, work, "go 1.25.0\nuse (\n.\n./lib\n)\n")
+				req.Env = append(req.Env, "GOWORK="+work)
+			} else {
+				writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire "+child+" v1.0.0\nreplace "+child+" => ./lib\n")
+			}
+			mod := filepath.Join(req.WD, "lib/go.mod")
+			writeTestFile(t, mod, "module "+child+"\ngo 1.25.0\n")
+			writeTestFile(t, filepath.Join(req.WD, "lib/db/db.go"), "package db\n")
+			writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \""+child+"/db\"\n")
+			path := primeGenerationCache(t, req)
+			if err := os.Remove(mod); err != nil {
+				t.Fatal(err)
+			}
+			if readRequest[string](path) != nil {
+				t.Fatal("reused the nested selection after its go.mod disappeared")
+			}
+		})
+	}
+}
+
+// TestStandardLibraryOverlap covers a standard import with no Module
+// metadata. A local module named net can still make net/url ambiguous.
+func TestStandardLibraryOverlap(t *testing.T) {
+	req := moduleRequest(t, "./inject")
+	req.sourceOnly = true
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module net\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(req.WD, "inject/app.go"), "package inject\nimport _ \"net/url\"\n")
+	path := primeGenerationCache(t, req)
+	writeTestFile(t, filepath.Join(req.WD, "url/url.go"), "package url\n")
+	if readRequest[string](path) != nil {
+		t.Fatal("missed a new local package with the same path as net/url")
+	}
+}
+
 // TestWorkspaceVendorEdit checks the vendor tree above a workspace member.
 // A changed provider must invalidate generated output even without a go.mod edit.
 func TestWorkspaceVendorEdit(t *testing.T) {
