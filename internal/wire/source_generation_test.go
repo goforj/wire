@@ -149,6 +149,31 @@ func TestGenerateFromDependencySource(t *testing.T) {
 	}
 }
 
+// TestFirstInjectorError checks that a failed first run can reuse imports
+// without hiding later diagnostics or changing the repaired injector.
+func TestFirstInjectorError(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	missing := strings.Replace(src, "consumer.Use", "Finish", 1) + `type Missing struct{}
+func Finish(value service.Value, m Missing) int { return consumer.Use(value) }
+`
+	for _, tc := range []struct{ name, source, want string }{
+		{"provider", missing, "no provider found for example.org/app.Missing"},
+		{"body", strings.Replace(src, "return 0", `return "wrong"`, 1), "cannot use"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := append(env, "GOCACHE="+t.TempDir(), "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+			injector := filepath.Join(root, "wire.go")
+			writeTestSourceFile(t, injector, tc.source)
+			checkDeclarationEdit(t, root, env, ".", "Init", "", tc.want)
+			checkDeclarationEdit(t, root, env, ".", "Init", "1", tc.want)
+			writeTestSourceFile(t, injector, strings.ReplaceAll(missing, "Missing", "Another"))
+			checkDeclarationEdit(t, root, env, ".", "Init", "1", "no provider found for example.org/app.Another")
+			writeTestSourceFile(t, injector, src)
+			checkDeclarationEdit(t, root, env, ".", "Init", "1", "")
+		})
+	}
+}
+
 // TestGeneratePrivateSelector keeps typos and inaccessible names distinct
 // without requesting compiler exports, even after reusing checked declarations.
 func TestGeneratePrivateSelector(t *testing.T) {

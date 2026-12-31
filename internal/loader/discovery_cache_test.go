@@ -668,3 +668,20 @@ func TestRequestCacheGoTool(t *testing.T) {
 		t.Fatal("changing the toolchain symlink retained the old selection")
 	}
 }
+
+// TestLateInjectorError models a repair finishing while the first failing
+// request is still checking its imports. The successful output must win.
+func TestLateInjectorError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "request.gob")
+	failed := CachedRequest[string]{path: path, snapshot: DiscoverySnapshot{sourceOnly: true}}
+	repaired := CachedRequest[string]{path: path}
+	if err := repaired.Store([]string{"fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := failed.Store(nil); err != nil {
+		t.Fatal(err)
+	}
+	if c := readRequest[string](path); c == nil || !slices.Equal(c.Results, []string{"fixed"}) {
+		t.Fatal("a late error replaced the repaired injector")
+	}
+}

@@ -137,6 +137,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 					}
 				}
 				debugf(ctx, "generate.diagnostics=declarations")
+				cacheGeneration(ctx, cache, opts, nil)
 				return nil, errs
 			}
 			results := generatePackages(ctx, roots.Packages, opts)
@@ -149,6 +150,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 				paths, ok := diagnosticSources(results[0].Errs)
 				if ok && len(paths) == 0 {
 					debugf(ctx, "generate.diagnostics=declarations")
+					cacheGeneration(ctx, cache, opts, nil)
 					return results, nil
 				}
 				if ok && req.SourcePackages == nil {

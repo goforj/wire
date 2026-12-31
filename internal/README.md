@@ -32,7 +32,9 @@ On a cache hit, Wire checks local files without holding all their contents in me
 
 If you save a file during generation, run Wire again after the save. The first run can still reflect the earlier version. Wire retries package selection once if it detects a change during discovery. If the inputs keep changing, it skips the cache write.
 
-Wire only stores complete results. If a fallback loader selects files again, Wire skips the cache write for the original selection.
+Wire only caches complete generated output. If the first run finds an error in the injector, Wire can still save its checked imports. The next run checks the injector again, so you see the current error or the repaired output. A failed run cannot replace a successful result with those imports.
+
+If a fallback loader selects files again, Wire skips the cache write for the original selection.
 
 [inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
 

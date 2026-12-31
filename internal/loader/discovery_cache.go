@@ -24,6 +24,7 @@ import (
 // owns the result type, so the loader need not import the generator.
 type CachedRequest[T any] struct {
 	path     string
+	reused   bool
 	snapshot DiscoverySnapshot
 	inputs   discoveryInputs
 	Results  []T
@@ -96,6 +97,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	c := readRequest[T](path)
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
 	if c != nil {
+		c.reused = true
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
 	}
@@ -213,7 +215,7 @@ func buildEnvironment(env []string) map[string]string {
 }
 
 // readRequest checks the entire file for corruption but leaves the package
-// graph encoded on an unchanged hit. Nil results retain only Go's selection.
+// graph encoded on an unchanged hit. Nil results still require checking the injector.
 func readRequest[T any](path string) *CachedRequest[T] {
 	if path == "" {
 		return nil
@@ -289,7 +291,13 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 // Store publishes all records atomically so concurrent readers cannot mix
 // output from one edit with package metadata from another.
 func (c *CachedRequest[T]) Store(results []T) error {
-	if c.path == "" || c.snapshot.stale.Load() || c.snapshot.sourceOnly && len(results) == 0 {
+	if c.path == "" || c.snapshot.stale.Load() {
+		return nil
+	}
+	// A failed injector can share checked imports on the next attempt.
+	// Keep the last good result if this request already used an entry.
+	importsOnly := len(results) == 0 && c.snapshot.sourceOnly
+	if importsOnly && c.reused {
 		return nil
 	}
 	dir := filepath.Dir(c.path)
@@ -304,7 +312,7 @@ func (c *CachedRequest[T]) Store(results []T) error {
 	sum := sha256.New()
 	enc := gob.NewEncoder(io.MultiWriter(f, sum))
 	bundle := c.snapshot.localTypes
-	if len(results) == 0 {
+	if len(results) == 0 && !c.snapshot.sourceOnly {
 		bundle = declarationBundle{}
 	}
 	for _, record := range []any{c.inputs, results, c.snapshot.meta, bundle} {
@@ -318,6 +326,15 @@ func (c *CachedRequest[T]) Store(results []T) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	if importsOnly {
+		// A repair may have finished since discovery. Link only if the
+		// destination is still absent so a late error cannot evict it.
+		err := os.Link(f.Name(), c.path)
+		if os.IsExist(err) {
+			return nil
+		}
 		return err
 	}
 	return os.Rename(f.Name(), c.path)
