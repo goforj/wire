@@ -26,7 +26,7 @@ import (
 type Mode string
 
 const (
-	// ModeAuto lets Wire choose a loader for the requested packages.
+	// ModeAuto checks source declarations without requesting compiler exports.
 	ModeAuto Mode = "auto"
 	// ModeCustom requests the source loader with native fallback.
 	ModeCustom Mode = "custom"
@@ -73,11 +73,8 @@ type PackageLoadRequest struct {
 	Discovery      *DiscoverySnapshot
 }
 
-// PackageLoadResult retains the declaration snapshot for diagnostic fallback.
+// PackageLoadResult shares the same package selection across diagnostic retries.
 type PackageLoadResult struct {
-	// SourceInjector identifies a single injector checked with its local
-	// function bodies and all its required imports.
-	SourceInjector bool
 	Discovery      *DiscoverySnapshot
 	Packages       []*packages.Package
 	Backend        Mode

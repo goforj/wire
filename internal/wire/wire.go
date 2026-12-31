@@ -27,6 +27,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -119,62 +120,41 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		}
 		req.Discovery = cache.Discovery()
 	}
-	if loader.ModeFromEnv(env) == loader.ModeAuto {
-		req.FreshDiscovery = cache == nil
-		// A single retry can recover private names or missing source columns.
-		// It can select different files, so it must never populate the original cache.
-		for {
-			roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), req)
-			if err != nil {
-				debugf(ctx, "generate.declarations=%q", err)
-				break
-			}
-			if errs := collectLoadErrors(roots.Packages); len(errs) > 0 {
-				if req.SourcePackages == nil {
-					if paths := privateImports(roots.Packages[0]); len(paths) != 0 {
-						req.SourcePackages, cache = paths, nil
-						continue
-					}
-				}
+	req.FreshDiscovery = cache == nil
+	for {
+		start := time.Now()
+		pkgs, errs := load(ctx, &req)
+		auto := req.LoaderMode == loader.ModeAuto
+		if !auto {
+			logTiming(ctx, "generate.load", start)
+		}
+		if len(errs) > 0 {
+			if auto && pkgs != nil {
 				debugf(ctx, "generate.diagnostics=declarations")
 				cacheGeneration(ctx, cache, opts, nil)
-				return nil, errs
 			}
-			results := generatePackages(ctx, roots.Packages, opts)
-			if completeInjectors(results) {
-				debugf(ctx, "generate.loader=declarations")
-				cacheGeneration(ctx, cache, opts, results)
-				return results, nil
-			}
-			if roots.SourceInjector {
-				paths, ok := diagnosticSources(results[0].Errs)
-				if ok && len(paths) == 0 {
-					debugf(ctx, "generate.diagnostics=declarations")
-					cacheGeneration(ctx, cache, opts, nil)
-					return results, nil
+			return nil, errs
+		}
+		results := generatePackages(ctx, pkgs, opts)
+		if auto && completeInjectors(results) {
+			debugf(ctx, "generate.loader=declarations")
+		} else if auto {
+			debugf(ctx, "generate.diagnostics=declarations")
+			if req.SourcePackages == nil {
+				paths := make(map[string]bool)
+				for _, result := range results {
+					needed, _ := diagnosticSources(result.Errs)
+					maps.Copy(paths, needed)
 				}
-				if ok && req.SourcePackages == nil {
-					req.SourcePackages, cache = paths, nil
+				if len(paths) != 0 {
+					req.SourcePackages = paths
 					continue
 				}
 			}
-			req.Discovery = roots.Discovery
-			debugf(ctx, "generate.declarations=incomplete")
-			break
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, []error{err}
-		}
+		cacheGeneration(ctx, cache, opts, results)
+		return results, nil
 	}
-	loadStart := time.Now()
-	pkgs, errs := load(ctx, req)
-	logTiming(ctx, "generate.load", loadStart)
-	if len(errs) > 0 {
-		return nil, errs
-	}
-	generated := generatePackages(ctx, pkgs, opts)
-	cacheGeneration(ctx, cache, opts, generated)
-	return generated, nil
 }
 
 // privateImports finds packages that need another check to distinguish a

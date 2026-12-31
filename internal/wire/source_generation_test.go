@@ -297,6 +297,70 @@ func TestGeneratePrivateSelector(t *testing.T) {
 	}
 }
 
+// TestCheckAndShowFromSource keeps invalid input on the same path as a
+// successful check, even when diagnostics refer to private imported names.
+func TestCheckAndShowFromSource(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	buildCache := t.TempDir()
+	env = append(env, "GOCACHE="+buildCache, "WIRE_CACHE_DIR="+t.TempDir())
+	for _, tc := range []struct{ extra, want string }{
+		{"", ""},
+		{"var _ = service.hidden", "name hidden not exported by package service"},
+		{"var _ = service.Missing", "undefined: service.Missing"},
+		{"func Broken() int { return false }", "cannot use false"},
+		{"", ""},
+	} {
+		writeTestSourceFile(t, filepath.Join(root, "wire.go"), src+tc.extra+"\n")
+		for _, show := range []bool{false, true} {
+			var source, legacy bool
+			ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+				source = source || label == "load.packages.backend=declarations"
+				legacy = legacy || label == "load.packages.load"
+			})
+			var errs []error
+			if show {
+				_, errs = Load(ctx, root, env, "", []string{"."})
+			} else {
+				errs = Check(ctx, root, env, "", []string{"."})
+			}
+			if !source || legacy || tc.want == "" && len(errs) != 0 || tc.want != "" && (len(errs) != 1 || !strings.Contains(errs[0].Error(), tc.want)) {
+				t.Fatalf("show=%t source=%t legacy=%t: got %v, want %q", show, source, legacy, errs, tc.want)
+			}
+		}
+	}
+	if files, err := os.ReadDir(buildCache); err != nil || len(files) != 0 {
+		t.Fatalf("check or show populated Go's build cache: %v, %v", files, err)
+	}
+}
+
+// TestCgoInjectorDirectory keeps wire_gen.go next to the injector when Go
+// supplies additional type-checking files from its build cache.
+func TestCgoInjectorDirectory(t *testing.T) {
+	enabled, err := exec.CommandContext(t.Context(), "go", "env", "CGO_ENABLED").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(enabled)) != "1" {
+		t.Skip("cgo is disabled")
+	}
+	root, write := declarationFixture(t)
+	write("native.go", "package app\n/* static int value(void) { return 7; } */\nimport \"C\"\nfunc Number() int { return int(C.value()) }\n")
+	write("wire.go", "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Init() int { wire.Build(Number); return 0 }\n")
+	env := declarationCacheEnv(t)
+	for range 2 {
+		var source, cached bool
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			source = source || label == "generate.loader=declarations"
+			cached = cached || label == "generate.output_cache=hit"
+		})
+		gens, errs := Generate(ctx, root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !source || cached ||
+			gens[0].OutputPath != filepath.Join(root, "wire_gen.go") || !bytes.Contains(gens[0].Content, []byte("Number()")) {
+			t.Fatalf("native injector: source=%v cached=%v errors=%v results=%+v", source, cached, errs, gens)
+		}
+	}
+}
+
 // TestMayDeclare prevents an unavailable source file from hiding a private declaration.
 func TestMayDeclare(t *testing.T) {
 	dir := t.TempDir()

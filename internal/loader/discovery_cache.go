@@ -70,13 +70,13 @@ func (d *DiscoverySnapshot) readSource(path string) ([]byte, error) {
 
 // DiscoverGeneration includes every matched package, even those with no injectors.
 func DiscoverGeneration[T any](ctx context.Context, req PackageLoadRequest, generator string, options any) (*CachedRequest[T], error) {
-	sourceOnly := ModeFromEnv(req.Env) == ModeAuto && nativeDeclarationSizes(req.Env)
+	sourceOnly := ModeFromEnv(req.Env) == ModeAuto
 	cache, err := discover[T](ctx, goListRequest{
 		WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
 		SkipCompiled: true, sourceOnly: sourceOnly,
 	}, generator, options)
-	if err == nil && sourceOnly && len(cache.snapshot.meta) > 0 {
-		cache.snapshot.sourceOnly = hasExternalImports(cache.snapshot.meta, detectModuleRoot(req.WD))
+	if err == nil {
+		cache.snapshot.sourceOnly = sourceOnly
 	}
 	return cache, err
 }
@@ -132,9 +132,6 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 			continue
 		}
 		c.inputs, c.path = inputs, path
-		if generator == "" {
-			_ = c.Store(nil)
-		}
 		break
 	}
 	return c, nil
@@ -170,7 +167,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		"wire-request-v11", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
-		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled,
+		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
 	})
 	if err != nil {
 		return ""
@@ -288,16 +285,15 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 	}
 }
 
-// Store publishes all records atomically so concurrent readers cannot mix
-// output from one edit with package metadata from another.
+// Store preserves successful output if an edit breaks the injector.
 func (c *CachedRequest[T]) Store(results []T) error {
-	if c.path == "" || c.snapshot.stale.Load() {
-		return nil
-	}
-	// A failed injector can share checked imports on the next attempt.
-	// Keep the last good result if this request already used an entry.
-	importsOnly := len(results) == 0 && c.snapshot.sourceOnly
-	if importsOnly && c.reused {
+	return c.store(results, len(results) == 0 && c.snapshot.sourceOnly)
+}
+
+// store publishes one consistent selection. Only a failed generation needs
+// to preserve a previous result. Check and show always store types alone.
+func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
+	if c.path == "" || c.snapshot.stale.Load() || importsOnly && c.reused {
 		return nil
 	}
 	dir := filepath.Dir(c.path)
@@ -311,11 +307,7 @@ func (c *CachedRequest[T]) Store(results []T) error {
 	defer os.Remove(f.Name())
 	sum := sha256.New()
 	enc := gob.NewEncoder(io.MultiWriter(f, sum))
-	bundle := c.snapshot.localTypes
-	if len(results) == 0 && !c.snapshot.sourceOnly {
-		bundle = declarationBundle{}
-	}
-	for _, record := range []any{c.inputs, results, c.snapshot.meta, bundle} {
+	for _, record := range []any{c.inputs, results, c.snapshot.meta, c.snapshot.localTypes} {
 		if err := enc.Encode(record); err != nil {
 			f.Close()
 			return err

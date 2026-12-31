@@ -11,8 +11,9 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors reproduces reuse of metadata that omitted native constructor bodies.
-func TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors(t *testing.T) {
+// TestLocalCgoDiscovery preserves native constructors in automatic mode and
+// keeps the package driver available to the explicitly selected custom mode.
+func TestLocalCgoDiscovery(t *testing.T) {
 	setting, err := exec.Command("go", "env", "CGO_ENABLED").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -35,19 +36,29 @@ func TestLocalCgoDiscoveryFallsBackWithoutLosingConstructors(t *testing.T) {
 	if req.Discovery == nil || len(req.Discovery.meta["example.com/native/native"].CgoFiles) != 1 {
 		t.Fatal("discovery lost cgo metadata")
 	}
-	result, err := LoadPackages(t.Context(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Backend != ModeFallback || result.FallbackReason != FallbackReasonCustomUnsupported {
-		t.Fatalf("native graph backend = %#v", result)
-	}
-	for _, pkg := range collectGraph(result.Packages) {
-		if len(pkg.Errors) != 0 {
-			t.Fatalf("native package errors: %v", pkg.Errors)
+	for _, mode := range []Mode{ModeAuto, ModeCustom} {
+		req.LoaderMode = mode
+		result, err := LoadPackages(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if pkg.PkgPath == "example.com/native/native" && pkg.Types.Scope().Lookup("New") == nil {
-			t.Fatal("native constructor was lost")
+		if mode == ModeAuto && (result.Backend == ModeFallback || result.FallbackReason != FallbackReasonNone || !req.Discovery.stale.Load()) {
+			t.Fatalf("automatic mode used a fallback or cached native inputs: %#v", result)
+		}
+		if mode == ModeCustom && (result.Backend != ModeFallback || result.FallbackReason != FallbackReasonCustomUnsupported) {
+			t.Fatalf("custom mode backend = %#v", result)
+		}
+		found := false
+		for _, pkg := range collectGraph(result.Packages) {
+			if len(pkg.Errors) != 0 {
+				t.Fatalf("%s native package errors: %v", mode, pkg.Errors)
+			}
+			if pkg.PkgPath == "example.com/native/native" {
+				found = pkg.Types.Scope().Lookup("New") != nil
+			}
+		}
+		if !found {
+			t.Fatalf("%s lost native constructor", mode)
 		}
 	}
 	// Native declarations can depend on headers absent from the Go file set.

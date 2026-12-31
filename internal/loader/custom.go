@@ -77,7 +77,7 @@ type goListError struct {
 type customTypedGraphLoader struct {
 	discovery        *DiscoverySnapshot
 	source           map[string]bool
-	diagnosticRoot   string
+	sizes            types.Sizes
 	requiredSource   map[string]bool
 	workspace        string
 	ctx              context.Context
@@ -87,7 +87,6 @@ type customTypedGraphLoader struct {
 	parseFile        ParseFileFunc
 	packages         map[string]*packages.Package
 	typesPkgs        map[string]*types.Package
-	compiler         types.Importer
 	reusable         map[string]*types.Package
 	loading          map[string]bool
 	isLocalCache     map[string]bool
@@ -137,7 +136,7 @@ type artifactPolicy struct {
 }
 
 // loadPackagesCustom shares package selection and type identity between
-// declaration analysis and the full source path used for diagnostics.
+// declaration analysis and the explicitly selected custom mode.
 func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declarations bool) (*PackageLoadResult, error) {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
@@ -146,9 +145,9 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	var meta map[string]*packageMeta
 	if req.Discovery != nil {
 		meta = req.Discovery.meta
-		// An outline omits imports used only in external function bodies.
-		// Diagnostics need those imports, even when generation did not.
-		if !declarations && req.Discovery.sourceOnly && hasExternalImports(meta, detectModuleRoot(req.WD)) {
+		// A caller switching to explicit custom mode needs the imports
+		// omitted from a declaration-only selection.
+		if !declarations && req.Discovery.sourceOnly {
 			req.Discovery.stale.Store(true)
 			req.Discovery = nil
 			meta = nil
@@ -159,7 +158,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		meta, err = runGoList(ctx, goListRequest{
 			WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
 			SkipCompiled: declarations, Fresh: req.FreshDiscovery,
-			sourceOnly: declarations && req.FreshDiscovery,
+			sourceOnly: declarations,
 		})
 		if err != nil {
 			return nil, err
@@ -171,12 +170,15 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	l := newCustomTypedGraphLoader(ctx, req, meta)
 	l.stats.discovery = time.Since(start)
-	sourceOnly := req.sourceOnly()
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
-		if sourceOnly && len(paths) == 1 && packageImportsWire(meta[paths[0]]) {
-			l.diagnosticRoot = paths[0]
+		if !nativeDeclarationSizes(req.Env) {
+			sizes, err := targetSizes(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			l.sizes = sizes
 		}
 		if err := l.useDeclarations(req); err != nil {
 			return nil, err
@@ -194,7 +196,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	start = time.Now()
 	roots := make([]*packages.Package, 0, len(paths))
 	for _, path := range paths {
-		// Go has checked ordinary roots. Keep their output slots for wildcards.
+		// Cached ordinary roots still need an output slot for wildcards.
 		if declarations && !l.source[path] {
 			roots = append(roots, packageStub(l.fset, meta[path]))
 			continue
@@ -211,13 +213,12 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	l.stats.rootLoad = time.Since(start)
 	logTypedLoadStats(ctx, stage, l.stats)
 	if req.Discovery == nil {
-		req.Discovery = &DiscoverySnapshot{meta: meta, sourceOnly: sourceOnly}
+		req.Discovery = &DiscoverySnapshot{meta: meta, sourceOnly: declarations}
 	}
 	return &PackageLoadResult{
-		Packages:       roots,
-		Backend:        ModeCustom,
-		SourceInjector: l.diagnosticRoot != "",
-		Discovery:      req.Discovery,
+		Packages:  roots,
+		Backend:   ModeCustom,
+		Discovery: req.Discovery,
 	}, nil
 }
 
@@ -326,7 +327,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
 		var typeErrors []packages.Error
 		cfg := &types.Config{
-			Sizes: types.SizesFor("gc", runtime.GOARCH),
+			Sizes: l.sizes,
 			// Even an immutable module can be a target with wire.Build calls.
 			IgnoreFuncBodies: !isLocal && !isTarget,
 			Importer: importerFunc(func(importPath string) (*types.Package, error) {
@@ -351,7 +352,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 				return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
 			}),
 			Error: func(err error) {
-				if issue, ok := err.(types.Error); ok && path == l.diagnosticRoot {
+				if issue, ok := err.(types.Error); ok && isTarget {
 					pkg.TypeErrors = append(pkg.TypeErrors, issue)
 				}
 				typeErrors = append(typeErrors, toPackagesError(l.fset, err))
@@ -392,10 +393,12 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
 	if l.source != nil && len(pkg.Errors) > 0 {
-		if path == l.diagnosticRoot && checkedTypeErrors(pkg, meta) {
-			return pkg, nil
+		// Wire reports root diagnostics. A broken import may still expose
+		// types to its caller, but cannot authorize a reusable result.
+		if l.discovery != nil && (!isTarget || !checkedTypeErrors(pkg, meta)) {
+			l.discovery.stale.Store(true)
 		}
-		return nil, unsupportedError{reason: "incomplete declaration graph"}
+		return pkg, nil
 	}
 	if l.reusable != nil && !needFullState && !isWireImportPath(path) && meta.Export == "" && l.canReuseImports(meta) {
 		l.reusable[path] = tpkg
@@ -880,6 +883,7 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 		req.Fset = token.NewFileSet()
 	}
 	return &customTypedGraphLoader{
+		sizes:            types.SizesFor("gc", runtime.GOARCH),
 		discovery:        req.Discovery,
 		workspace:        detectModuleRoot(req.WD),
 		requiredSource:   req.SourcePackages,
@@ -905,7 +909,7 @@ func packageStub(fset *token.FileSet, meta *packageMeta) *packages.Package {
 		Name:            meta.Name,
 		PkgPath:         meta.ImportPath,
 		Fset:            fset,
-		GoFiles:         append([]string(nil), metaFiles(meta)...),
+		GoFiles:         append([]string(nil), meta.GoFiles...),
 		CompiledGoFiles: append([]string(nil), metaFiles(meta)...),
 		Imports:         make(map[string]*packages.Package),
 		ExportFile:      meta.Export,
@@ -967,7 +971,7 @@ func parseGoSourceFile(fset *token.FileSet, parseFile ParseFileFunc, name string
 	if parseFile != nil {
 		return parseFile(fset, name, src)
 	}
-	return parser.ParseFile(fset, name, src, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+	return parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
 }
 
 func appendParseErrors(errs []packages.Error, name string, err error) []packages.Error {

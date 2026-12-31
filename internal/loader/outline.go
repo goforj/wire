@@ -29,15 +29,16 @@ import (
 func (l *customTypedGraphLoader) readDeclarations(n *sourcePackage) ([]*ast.File, error) {
 	start := time.Now()
 	m := n.meta
-	files := make([]*ast.File, 0, len(m.GoFiles))
-	for _, path := range m.GoFiles {
+	names := metaFiles(m)
+	files := make([]*ast.File, 0, len(names))
+	for _, path := range names {
 		before := time.Now()
 		src, err := l.discovery.readSource(path)
 		n.read += time.Since(before)
 		if err != nil {
 			return nil, err
 		}
-		if len(m.GoFiles) == 1 {
+		if len(names) == 1 {
 			src = outlineByteData(src)
 		}
 		file, err := parser.ParseFile(l.fset, path, src, parser.SkipObjectResolution)

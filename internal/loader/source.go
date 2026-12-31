@@ -29,23 +29,6 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// sourceOnly distinguishes generation from check and show, which can need
-// compiler data for diagnostics and source locations.
-func (r PackageLoadRequest) sourceOnly() bool {
-	return r.FreshDiscovery || r.Discovery != nil && r.Discovery.sourceOnly
-}
-
-// hasExternalImports tells the diagnostic loader when a selection might have
-// dropped packages referenced only in external function bodies.
-func hasExternalImports(meta map[string]*packageMeta, workspace string) bool {
-	for _, m := range meta {
-		if !isLocalSourcePackage(workspace, m) {
-			return true
-		}
-	}
-	return false
-}
-
 // sourceGraph shares one type identity per import path. Only packages needed
 // by local source or a retained declaration get scheduled.
 type sourceGraph struct {
@@ -57,7 +40,7 @@ type sourceGraph struct {
 
 type sourcePackage struct {
 	meta                           *packageMeta
-	local, direct                  bool
+	full, direct                   bool
 	once                           sync.Once
 	done                           chan struct{}
 	pkg                            *packages.Package
@@ -67,42 +50,32 @@ type sourcePackage struct {
 	read, parse, typecheck, encode time.Duration
 }
 
-// checkSourceGraph starts with ordinary Go source. If selection or type checking
-// is incomplete, generation retries with the full loader for diagnostics.
+// checkSourceGraph retains expressions for targets, local packages and every
+// importer of a provider set. Other dependencies need only their declarations.
 func (l *customTypedGraphLoader) checkSourceGraph() error {
-	if l.parseFile != nil {
-		return unsupportedError{reason: "custom source parser"}
-	}
 	defer logTiming(l.ctx, "loader.declarations.source.wall", time.Now())
 	g := sourceGraph{loader: l, nodes: make(map[string]*sourcePackage, len(l.meta)), slots: make(chan struct{}, min(runtime.GOMAXPROCS(0), 12))}
-	l.source = make(map[string]bool)
+	source, err := sourcePackages(l.meta, l.workspace, nil, nil)
+	if err != nil {
+		return err
+	}
+	l.source = source
 	for path, m := range l.meta {
-		if m == nil || m.Error != nil || m.ImportPath != path {
-			return unsupportedError{reason: "incomplete package selection for " + path}
+		if m.ImportPath != path {
+			return unsupportedError{reason: "inconsistent package selection for " + path}
 		}
-		local := isLocalSourcePackage(l.workspace, m)
-		if !local && !m.DepOnly {
-			return unsupportedError{reason: "external injector target " + path}
-		}
-		if local {
-			if !canCheckLocalSource(l.workspace, m) {
-				return unsupportedError{reason: "incomplete local source for " + path}
-			}
-			l.source[path] = true
-		}
-		g.nodes[path] = &sourcePackage{meta: m, local: local, done: make(chan struct{})}
+		g.nodes[path] = &sourcePackage{meta: m, full: source[path], done: make(chan struct{})}
 	}
 	if err := g.validate(); err != nil {
 		return err
 	}
 	for _, n := range g.nodes {
-		if n.local || n.direct {
+		if n.full || n.direct {
 			g.schedule(n)
 		}
 	}
 	g.tasks.Wait()
-	// Publish only a complete graph. The diagnostic loader can still need
-	// packages referenced exclusively from an omitted function body.
+	// Keep the original selection intact until all workers succeed.
 	for _, n := range g.nodes {
 		if n.err != nil {
 			return n.err
@@ -114,13 +87,15 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 		if n.pkg != nil {
 			l.stats.recordSource(n)
 		}
-		if !n.local && !n.direct {
+		if !n.full && !n.direct {
 			delete(l.meta, path)
 			continue
 		}
 		n.meta.Declarations = n.declarations
 		l.packages[path] = n.pkg
-		l.typesPkgs[path] = n.pkg.Types
+		if n.pkg.Types != nil {
+			l.typesPkgs[path] = n.pkg.Types
+		}
 		if n.reusable {
 			l.reusable[path] = n.pkg.Types
 		}
@@ -139,7 +114,7 @@ func (s *typedLoadStats) recordSource(n *sourcePackage) {
 	s.read += n.read
 	s.parse += n.parse
 	s.typecheck += n.typecheck
-	if n.local {
+	if n.full {
 		s.localPackages++
 		s.localFilesRead += len(n.meta.GoFiles)
 		s.localRead += n.read
@@ -181,7 +156,7 @@ func (g *sourceGraph) validate() error {
 			if err := visit(imp); err != nil {
 				return err
 			}
-			if dep := g.nodes[imp]; dep != nil && n.local && !dep.local && imp != "unsafe" {
+			if dep := g.nodes[imp]; dep != nil && n.full && !dep.full && imp != "unsafe" {
 				dep.direct = true
 			}
 		}
@@ -214,12 +189,23 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 		return err
 	}
 	m := n.meta
+	if len(m.CgoFiles) > 0 {
+		return errNative
+	}
+	if len(m.GoFiles) == 0 {
+		if m.Error == nil {
+			return fmt.Errorf("no readable source for %s", m.ImportPath)
+		}
+		n.pkg = packageStub(g.loader.fset, m)
+		appendPackageMetaError(n.pkg, m)
+		return nil
+	}
+	if m.Error != nil {
+		return fmt.Errorf("%s: %s", m.ImportPath, m.Error.Err)
+	}
 	imports := m.Imports
 	var files []*ast.File
-	if !n.local {
-		if len(m.GoFiles) == 0 || len(m.CgoFiles) > 0 || packageImportsWire(m) {
-			return unsupportedError{reason: "native source or Wire provider set in " + m.ImportPath}
-		}
+	if !n.full {
 		g.slots <- struct{}{}
 		var err error
 		files, imports, err = g.outline(n)
@@ -248,8 +234,8 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 	if err := g.loader.ctx.Err(); err != nil {
 		return err
 	}
-	if n.local {
-		return g.checkLocal(n)
+	if n.full {
+		return g.checkFull(n)
 	}
 	return g.checkExternal(n, files)
 }
@@ -274,7 +260,7 @@ func (g *sourceGraph) outline(n *sourcePackage) ([]*ast.File, []string, error) {
 			}
 			path := resolvedImportTarget(m, name)
 			dep := g.nodes[path]
-			if dep == nil || dep.local || !slices.Contains(m.Imports, path) {
+			if dep == nil || dep.full || !slices.Contains(m.Imports, path) {
 				return nil, nil, fmt.Errorf("unresolved import %s from %s", path, m.ImportPath)
 			}
 			imports = append(imports, path)
@@ -283,16 +269,16 @@ func (g *sourceGraph) outline(n *sourcePackage) ([]*ast.File, []string, error) {
 	return files, imports, nil
 }
 
-// checkLocal gives the existing source checker only its validated direct
-// imports. Each worker owns its mutable tables and shares checked types.
-func (g *sourceGraph) checkLocal(n *sourcePackage) error {
+// checkFull keeps all provider expressions and shares checked import types.
+// Each worker owns its mutable tables.
+func (g *sourceGraph) checkFull(n *sourcePackage) error {
 	m := n.meta
 	w := *g.loader
 	w.stats = typedLoadStats{}
 	w.meta = map[string]*packageMeta{m.ImportPath: m}
 	w.packages = make(map[string]*packages.Package, len(m.Imports)+1)
 	w.typesPkgs = make(map[string]*types.Package, len(m.Imports)+1)
-	w.isLocalCache = map[string]bool{m.ImportPath: true}
+	w.isLocalCache = make(map[string]bool)
 	w.loading = make(map[string]bool)
 	if w.reusable != nil {
 		w.reusable = make(map[string]*types.Package)
@@ -324,14 +310,14 @@ func (g *sourceGraph) checkLocal(n *sourcePackage) error {
 func (g *sourceGraph) checkExternal(n *sourcePackage, files []*ast.File) error {
 	m := n.meta
 	cfg := types.Config{
-		Sizes:            types.SizesFor("gc", runtime.GOARCH),
+		Sizes:            g.loader.sizes,
 		IgnoreFuncBodies: true,
 		Importer: importerFunc(func(name string) (*types.Package, error) {
 			if name == "unsafe" {
 				return types.Unsafe, nil
 			}
 			dep := g.nodes[resolvedImportTarget(m, name)]
-			if dep == nil || dep.pkg == nil {
+			if dep == nil || dep.pkg == nil || dep.pkg.Types == nil {
 				return nil, fmt.Errorf("missing import %s", name)
 			}
 			return dep.pkg.Types, nil

@@ -34,7 +34,7 @@ import (
 const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
 
 type goListRequest struct {
-	// sourceOnly leaves compilation to the full loader if source checking fails.
+	// sourceOnly asks for package membership without building compiler exports.
 	sourceOnly   bool
 	Fresh        bool
 	WD           string
@@ -52,6 +52,9 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 	cache, err := discover[struct{}](ctx, req, "", nil)
 	if err != nil {
 		return nil, err
+	}
+	if !cache.reused {
+		_ = cache.Store(nil)
 	}
 	return cache.snapshot.meta, nil
 }

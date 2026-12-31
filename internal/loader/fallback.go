@@ -31,9 +31,12 @@ func fallbackReasonDetail(mode Mode, detail string) (FallbackReason, string) {
 	}
 }
 
-// LoadPackages loads full source for diagnostic and explicit loader requests.
-// Native code and unsupported graphs go through the Go package driver.
+// LoadPackages keeps the package driver and the older custom loader available
+// only to callers who explicitly request them.
 func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResult, error) {
+	if req.LoaderMode != ModeCustom && req.LoaderMode != ModeFallback {
+		return loadInjectorDeclarations(ctx, req)
+	}
 	var unsupported unsupportedError
 	if req.LoaderMode != ModeFallback {
 		result, err := loadPackagesCustom(ctx, req, false)

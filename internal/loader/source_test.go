@@ -130,9 +130,24 @@ func TestSourceGraphAliasMethods(t *testing.T) {
 	}
 }
 
-// TestSourceGraphFallback ensures an incomplete graph cannot seed the cache
-// or remove metadata before the diagnostic loader sees it.
-func TestSourceGraphFallback(t *testing.T) {
+// TestSourceGraphDiagnostics keeps a type error on the affected package
+// without allowing the incomplete package to supply cached declarations.
+func TestSourceGraphDiagnostics(t *testing.T) {
+	l := sourceFixture(t)
+	const app = "example.org/app"
+	writeTestFile(t, l.meta[app].GoFiles[0], "package app\nimport _ \"example.org/dep\"\nfunc bad() { missing() }\n")
+	l.reusable = make(map[string]*types.Package)
+	if err := l.checkSourceGraph(); err != nil {
+		t.Fatal(err)
+	}
+	if issues := l.packages[app].Errors; len(issues) != 1 || !strings.Contains(issues[0].Msg, "undefined: missing") || l.reusable[app] != nil {
+		t.Fatalf("invalid source retained: %v, %v", issues, l.reusable[app])
+	}
+}
+
+// TestSourceGraphFailure ensures an incomplete graph cannot seed the cache
+// or remove metadata before reporting the error.
+func TestSourceGraphFailure(t *testing.T) {
 	const app, dep = "example.org/app", "example.org/dep"
 	for _, test := range []struct {
 		name   string
@@ -151,9 +166,6 @@ func TestSourceGraphFallback(t *testing.T) {
 		{"syntax", func(l *customTypedGraphLoader) { writeTestFile(t, l.meta[dep].GoFiles[0], "package dep\nfunc New(") }},
 		{"type error", func(l *customTypedGraphLoader) {
 			writeTestFile(t, l.meta[dep].GoFiles[0], "package dep\nfunc New() Unknown { panic(0) }\n")
-		}},
-		{"bad local body", func(l *customTypedGraphLoader) {
-			writeTestFile(t, l.meta[app].GoFiles[0], "package app\nimport _ \"example.org/dep\"\nfunc bad() { missing() }\n")
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

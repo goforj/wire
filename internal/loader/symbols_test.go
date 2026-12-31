@@ -29,53 +29,50 @@ import (
 func TestDeclarationSources(t *testing.T) {
 	root := t.TempDir()
 	meta := map[string]*packageMeta{
-		"app":                    {Export: "app", Imports: []string{"sets", "lib", "ordinary"}},
-		"sets":                   {Export: "sets", Imports: []string{"definitions"}},
-		"definitions":            {Export: "definitions", Imports: []string{"github.com/goforj/wire"}},
-		"github.com/goforj/wire": {Export: "marker"},
-		"lib":                    {Export: "lib", Imports: []string{"mutable"}},
-		"mutable":                {Export: "mutable", Dir: root},
-		"ordinary":               {Export: "ordinary"},
-		"unsafe":                 {},
+		"app":                    {Imports: []string{"sets", "lib", "ordinary"}},
+		"sets":                   {DepOnly: true, Imports: []string{"definitions"}},
+		"definitions":            {DepOnly: true, Imports: []string{"github.com/goforj/wire"}},
+		"github.com/goforj/wire": {DepOnly: true},
+		"lib":                    {DepOnly: true, Imports: []string{"mutable"}},
+		"mutable":                {DepOnly: true, Dir: root},
+		"ordinary":               {DepOnly: true},
+		"unsafe":                 {DepOnly: true},
 	}
+	checked := map[string]bool{"mutable": true}
 	want := map[string]bool{"app": true, "sets": true, "definitions": true}
-	got, err := sourcePackages(meta, root, nil, nil)
+	got, err := sourcePackages(meta, root, nil, checked)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("live source: %v, %v", got, err)
 	}
 	meta["mutable"].sourceChanged = true
 	want["lib"], want["mutable"] = true, true
-	got, err = sourcePackages(meta, root, nil, nil)
+	got, err = sourcePackages(meta, root, nil, checked)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("cached source: %v, %v", got, err)
 	}
-	meta["mutable"] = &packageMeta{Dir: root, GoFiles: []string{"local.go"}}
+	meta["mutable"].sourceChanged = false
 	got, err = sourcePackages(meta, root, nil, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("unbuilt dependency and its importers: %v, %v", got, err)
 	}
 }
 
-// TestDeclarationFallback requires authoritative metadata before using exports.
-func TestDeclarationFallback(t *testing.T) {
+// TestDeclarationSelection checks that remapped sources and external targets
+// can contribute Wire expressions without a compiler export.
+func TestDeclarationSelection(t *testing.T) {
 	root := t.TempDir()
-	for name, m := range map[string]*packageMeta{
-		"nil entry":              nil,
-		"missing export":         {},
-		"compiler error":         {Export: "pkg", Error: &goListError{Err: "bad body"}},
-		"unbuilt without files":  {Dir: root},
-		"unbuilt external":       {Dir: t.TempDir(), GoFiles: []string{"a.go"}},
-		"unbuilt cgo":            {Dir: root, GoFiles: []string{"a.go"}, CgoFiles: []string{"c.go"}},
-		"unbuilt remap":          {Dir: root, GoFiles: []string{"a.go"}, ImportMap: map[string]string{"p": "vendor/p"}},
-		"local cgo":              {Export: "pkg", Dir: root, CgoFiles: []string{"native.go"}},
-		"external cgo with sets": {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, CgoFiles: []string{"native.go"}},
-		"remapped":               {Export: "pkg", Imports: []string{"github.com/goforj/wire"}, ImportMap: map[string]string{"foo": "vendor/foo"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := sourcePackages(map[string]*packageMeta{"pkg": m}, root, nil, nil); err == nil {
-				t.Fatal("expected full loader")
-			}
-		})
+	meta := map[string]*packageMeta{
+		"target":                 {Dir: t.TempDir(), Imports: []string{"vendor/set"}, ImportMap: map[string]string{"set": "vendor/set"}},
+		"vendor/set":             {DepOnly: true, Imports: []string{"github.com/goforj/wire"}},
+		"github.com/goforj/wire": {DepOnly: true},
+	}
+	got, err := sourcePackages(meta, root, nil, nil)
+	if err != nil || !reflect.DeepEqual(got, map[string]bool{"target": true, "vendor/set": true}) {
+		t.Fatalf("source packages = %v, %v", got, err)
+	}
+	meta["vendor/set"] = nil
+	if _, err := sourcePackages(meta, root, nil, nil); err == nil {
+		t.Fatal("missing metadata accepted")
 	}
 }
 
@@ -99,6 +96,27 @@ func TestDeclarationTargetSizes(t *testing.T) {
 	} {
 		if got := nativeDeclarationSizes(tc.env); got != tc.want {
 			t.Errorf("%v: got %t, want %t", tc.env, got, tc.want)
+		}
+	}
+}
+
+// TestCrossTargetDeclarations checks the target's word size on a fresh
+// selection and after an edit, including when GOENV supplies the architecture.
+func TestCrossTargetDeclarations(t *testing.T) {
+	req := moduleRequest(t, ".")
+	file := filepath.Join(req.WD, "app.go")
+	config := filepath.Join(t.TempDir(), "goenv")
+	writeTestFile(t, config, "GOARCH=386\n")
+	env := append(req.Env, "GOOS=linux", "GOARCH=", "CGO_ENABLED=0", "GOENV="+config, "WIRE_CACHE_DIR="+t.TempDir())
+	for _, target := range []struct{ arch, width string }{{"", "4"}, {"amd64", "8"}, {"386", "4"}} {
+		for _, name := range []string{"First", "Next"} {
+			writeTestFile(t, file, "package app\nimport \"unsafe\"\nvar "+name+" [unsafe.Sizeof(uintptr(0))]byte\nvar _ ["+target.width+"]byte = "+name+"\n")
+			got, err := LoadPackages(t.Context(), PackageLoadRequest{
+				WD: req.WD, Env: append(env, "GOARCH="+target.arch), Patterns: req.Patterns, LoaderMode: ModeAuto,
+			})
+			if err != nil || len(got.Packages) != 1 || len(got.Packages[0].Errors) != 0 || got.FallbackReason != FallbackReasonNone {
+				t.Fatalf("%s on %q: %v, %+v", name, target.arch, err, got)
+			}
 		}
 	}
 }
@@ -178,7 +196,7 @@ func TestDeclarationModuleSources(t *testing.T) {
 	}
 	check := func(meta map[string]*packageMeta) (*PackageLoadResult, error) {
 		t.Helper()
-		return LoadInjectorDeclarations(t.Context(), PackageLoadRequest{WD: dir, Env: env, Discovery: &DiscoverySnapshot{meta: meta}})
+		return loadInjectorDeclarations(t.Context(), PackageLoadRequest{WD: dir, Env: env, Discovery: &DiscoverySnapshot{meta: meta}})
 	}
 	unbuilt := list(false, false)
 	loaded, err := check(unbuilt)
@@ -199,31 +217,43 @@ func TestDeclarationModuleSources(t *testing.T) {
 	writeTestFile(t, main, "package app\nimport \"example.org/app/dep\"\nvar V = dep.New() + 1\n")
 	list(false, false)
 	writeTestFile(t, src, "package dep\nfunc New() int { return \"wrong\" }\n")
-	if _, err := check(list(false, false)); err == nil {
-		t.Fatal("invalid dependency body accepted during declaration analysis")
-	}
-	writeTestFile(t, src, "package dep\nfunc New() int { return 2 }\n")
-	writeTestFile(t, main, "package app\nimport \"example.org/app/dep\"\nvar V = dep.New()\nfunc Broken() int { return \"wrong\" }\n")
-	if _, err := check(list(false, false)); err == nil {
-		t.Fatal("invalid root body accepted during declaration analysis")
-	}
-}
-
-// TestDeclarationMissingExternalExport requires Go to build an uncached
-// standard library package before Wire trusts its declarations.
-func TestDeclarationMissingExternalExport(t *testing.T) {
-	dir := canonicalLoaderPath(t.TempDir())
-	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n\ngo 1.25.0\n")
-	writeTestFile(t, filepath.Join(dir, "app.go"), "package app\nimport \"cmp\"\nvar X = cmp.Or(1, 2)\n")
-	env := append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "GOCACHE="+t.TempDir(), "WIRE_LOADER_MODE=auto")
-	meta, err := listPackages(t.Context(), goListRequest{WD: dir, Env: env, Patterns: []string{"."}, SkipCompiled: true})
+	loaded, err = check(list(false, false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := meta["cmp"]; m == nil || m.Error != nil || m.Export == "" {
-		t.Fatalf("missing export for cmp: %+v", m)
-	} else if _, err := os.Stat(m.Export); err != nil {
+	if depPkg := loaded.Packages[0].Imports[dep]; depPkg == nil || len(depPkg.Errors) != 1 || !strings.Contains(depPkg.Errors[0].Msg, "wrong") || !loaded.Discovery.stale.Load() {
+		t.Fatalf("dependency error was lost or cached: %+v", depPkg)
+	}
+	writeTestFile(t, src, "package dep\nfunc New() int { return 2 }\n")
+	writeTestFile(t, main, "package app\nimport \"example.org/app/dep\"\nvar V = dep.New()\nfunc Broken() int { return \"wrong\" }\n")
+	loaded, err = check(list(false, false))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if issues := loaded.Packages[0].Errors; len(issues) != 1 || !strings.Contains(issues[0].Msg, "wrong") || !strings.Contains(issues[0].Pos, "app.go:4:") {
+		t.Fatalf("invalid root body lost its diagnostic: %v", issues)
+	}
+}
+
+// TestDeclarationUnbuiltImport verifies that checking a standard package
+// works even when no compiler artifacts exist on disk.
+func TestDeclarationUnbuiltImport(t *testing.T) {
+	dir := canonicalLoaderPath(t.TempDir())
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n\ngo 1.25.0\n")
+	writeTestFile(t, filepath.Join(dir, "app.go"), "package app\nimport \"cmp\"\nvar X = cmp.Or(1, 2)\n")
+	buildCache := t.TempDir()
+	env := append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "GOCACHE="+buildCache, "WIRE_LOADER_MODE=auto", "WIRE_CACHE_DIR="+t.TempDir())
+	for range 2 {
+		got, err := LoadPackages(t.Context(), PackageLoadRequest{WD: dir, Env: env, Patterns: []string{"."}, LoaderMode: ModeAuto})
+		if err != nil || len(got.Packages) != 1 || len(got.Packages[0].Errors) != 0 {
+			t.Fatalf("unbuilt import: %+v, %v", got, err)
+		}
+		if m := got.Discovery.meta["cmp"]; m == nil || m.Export != "" || len(m.Declarations) == 0 {
+			t.Fatalf("missing source declarations for cmp: %+v", m)
+		}
+	}
+	if files, err := os.ReadDir(buildCache); err != nil || len(files) != 0 {
+		t.Fatalf("populated compiler cache: %v, %v", files, err)
 	}
 }
 
@@ -249,22 +279,22 @@ func TestDeclarationInvalidBundle(t *testing.T) {
 	}
 	d := &DiscoverySnapshot{meta: meta, cacheTypes: true, localTypes: declarationBundle{Data: []byte{0xff}}}
 	load := PackageLoadRequest{WD: req.WD, Env: req.Env, Discovery: d}
-	if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
+	if _, err := loadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
 		t.Fatalf("invalid bundle survived: %v", err)
 	}
-	if _, err := LoadInjectorDeclarations(t.Context(), load); err != nil || len(d.localTypes.Data) == 0 {
+	if _, err := loadInjectorDeclarations(t.Context(), load); err != nil || len(d.localTypes.Data) == 0 {
 		t.Fatalf("could not reconstruct declarations: %v", err)
 	}
 	valid := d.localTypes
 	for _, paths := range [][]string{nil, {"example.org/other"}} {
 		d.localTypes = declarationBundle{Paths: paths, Data: valid.Data}
-		if _, err := LoadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
+		if _, err := loadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
 			t.Fatalf("accepted mismatched package list %v: %v", paths, err)
 		}
 	}
 }
 
-// TestDeclarationImports verifies compiler exports share one package identity
+// TestDeclarationImports verifies checked declarations share one package identity
 // and that missing or unreadable declarations cannot mask a loading error.
 func TestDeclarationImports(t *testing.T) {
 	req := moduleRequest(t, ".")
@@ -285,7 +315,7 @@ func TestDeclarationImports(t *testing.T) {
 		t.Fatalf("different type identity on repeated import: %v", err)
 	}
 	meta["removed"] = &packageMeta{Export: filepath.Join(req.WD, "missing")}
-	meta["invalid"] = &packageMeta{Export: filepath.Join(req.WD, "app.go")}
+	meta["invalid"] = &packageMeta{Declarations: []byte("invalid")}
 	for _, path := range []string{"missing", "example.org/app", "removed", "invalid"} {
 		if _, err := l.importDeclarations(path); err == nil {
 			t.Fatalf("accepted invalid export for %q", path)

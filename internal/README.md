@@ -8,7 +8,7 @@ For a local pattern such as `./wire` or `./...`, [module.go](./loader/module.go)
 
 For a single module with its dependencies already downloaded, [dependencies.go](./loader/dependencies.go) can select standard library and dependency sources directly. Wire checks the selected versions and the module cache's checksum records against `go.mod` and `go.sum`. If a download is missing or a version is ambiguous, Go resolves the imports.
 
-Workspaces, replacements, and vendoring can require `go list -deps` to select packages. For generation, this step requests file and import metadata without asking Go to compile the dependencies.
+Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.
 
 For example, suppose your module `example.org/app` requires the submodule `example.org/app/db`. If the app also has a local `db` package, both modules could supply the same import. Wire asks Go to resolve it. If Go reports an ambiguous import, generation fails and leaves the previous injector in place.
 
@@ -22,7 +22,9 @@ After selecting local files itself, Wire can use Go's index to resolve exact dep
 
 [outline.go](./loader/outline.go) parses dependency source and keeps exported declarations, their methods, and the private declarations they need. Wire can skip type-checking an import used only in a dependency function body. [Go's type checker](./loader/custom.go) checks local packages, including function bodies. Wire keeps the syntax trees for injectors and provider sets so it can read expressions such as `wire.NewSet`.
 
-When a required declaration depends on cgo or an external provider set, Wire retries with the full loader. This path can request compiler exports.
+An imported package can define a provider set or re-export one from another module. Wire follows those imports back to the defining expression so it can see the constructors inside `wire.NewSet`.
+
+If Wire reaches a declaration that needs cgo, it asks `go list -compiled` for the Go files that cgo generates. This step can run native build tools. Wire checks those files with the same type checker and writes `wire_gen.go` next to the original injector.
 
 [parse.go](./wire/parse.go) builds a `ProviderSet` from providers, interface bindings, values, fields, and injector arguments. [analyze.go](./wire/analyze.go) resolves dependencies. [wire.go](./wire/wire.go) renders the calls and cleanup functions, copies the injector file's other declarations, and formats the output.
 
@@ -36,7 +38,7 @@ If you save a file during generation, run Wire again after the save. The first r
 
 Wire only caches complete generated output. If the first run finds an error in the injector, Wire can still save its checked imports. The next run checks the injector again, so you see the current error or the repaired output. A failed run cannot replace a successful result with those imports.
 
-If a fallback loader selects files again, Wire skips the cache write for the original selection.
+If Wire needs a new file selection to recover source locations or process cgo, it skips the cache write for the original selection.
 
 [inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
 
@@ -56,13 +58,13 @@ Wire checks the resolved path, size, and modification time of the Go executable.
 
 ## Diagnostics and loader modes
 
-When you generate a single injector package, Wire can report type errors, missing providers, duplicate bindings, and dependency cycles directly from checked source. For example, if you type `db.NewPol` instead of `db.NewPool`, the exported declarations are enough to report the typo. For `db.newPool`, Wire may need to read the package again to distinguish an unexported function from a missing one.
+`gen`, `diff`, `check`, and `show` use the same source loader. For example, if you type `db.NewPol` instead of `db.NewPool`, the exported declarations are enough to report the typo. For `db.newPool`, Wire may need to read the package again to distinguish an unexported function from a missing one.
 
-If a saved type lacks the column of a local provider, Wire rereads that package and its importers. For an external provider or a secondary error in another package, Wire selects source files again to recover the exact location. If an import is incomplete or any diagnostic needs more information, Wire retries with the full loader.
+If a saved type lacks the column of a local provider, Wire rereads that package and its importers. For an external provider or a secondary error in another package, Wire can select source files again to recover the exact location.
 
-`wire check` can use compiler declarations for a successful check. For provider errors, Wire runs the full analysis. `wire show` reads a provider's source when compiler data omits its column number. It uses the provider's declared return type even if a consumer refers to that type through an alias. [fallback.go](./loader/fallback.go) delegates unsupported graphs to `go/packages`.
+`wire check` and `wire show` share checked declarations in the discovery cache. `show` uses the provider's declared return type even if a consumer refers to that type through an alias.
 
-[mode.go](./loader/mode.go) reads `WIRE_LOADER_MODE`. The default is `auto`. Set it to `custom` to use Wire's full source loader or `fallback` to force `go/packages`. The full loader can still use [typed package artifacts](./loader/artifact_cache.go). [cachepaths.go](./cachepaths/cachepaths.go) resolves the directories used by the loader and `wire cache`.
+[mode.go](./loader/mode.go) reads `WIRE_LOADER_MODE`. The default, `auto`, returns errors from the source loader directly. To compare with the older loaders, set `custom` for Wire's full source loader or `fallback` for `go/packages`. Only these explicit modes can use the [package driver](./loader/fallback.go). The custom mode can also reuse [typed package artifacts](./loader/artifact_cache.go).
 
 ## Compare the loaders on your project
 
@@ -93,23 +95,23 @@ The first command reports how Wire selected the files unless the result was alre
 | `loader.discovery.external.wall` | Time Wire spent selecting dependency sources directly. |
 | `loader.discovery.metadata` | Reason Wire asked Go to resolve external imports. |
 | `loader.discovery.full` | Reason Wire delegated package selection to Go. |
-| `loader.declarations.source.wall` | Time spent loading types from source, even if Wire retried with the full loader. |
+| `loader.declarations.source.wall` | Time spent checking the selected source graph. |
 | `loader.declarations.external.checked` | Number of external packages Wire type-checked. |
 | `loader.declarations.encode.cumulative` | Total time workers spent encoding declarations for later edits. |
 | `loader.declarations.reused` | Number of unchanged packages whose saved types remain valid. |
-| `generate.declarations` | Reason generation retried with the full loader. |
+| `load.packages.backend=declarations` | Wire loaded the requested packages from source or saved declarations. |
 | `generate.loader=declarations` | Wire generated the injector from checked declarations. |
 | `generate.diagnostics=declarations` | Wire reported an error directly from checked declarations. |
 | `generate.output_cache=hit` | Wire returned previously generated bytes. |
 
 ## Repository checks
 
-To check that ordinary generation leaves Go's build cache empty, run the [dependency source test](./wire/source_generation_test.go) from the repository root.
+To check that ordinary Wire commands leave Go's build cache empty, run the [dependency source tests](./wire/source_generation_test.go) from the repository root.
 
 ```sh
-go test ./internal/wire -run '^TestGenerateFromDependencySource$' -count=1
+go test ./internal/wire -run '^Test(GenerateFromDependencySource|CheckAndShowFromSource)$' -count=1
 ```
 
-The test supplies two modules through a local file proxy. It then disables downloads, switches to an empty Go build cache, and runs generation before and after a provider edit. It checks the source columns for repeated failures and verifies that undoing the edit restores the last successful cache hit. The test fails if Wire runs `go list`, writes a build artifact, or generates different files with caching disabled.
+The tests supply two modules through a local file proxy, disable downloads, and switch to an empty Go build cache. They check provider edits, private names, error locations, and generation with the cache disabled. Undoing a broken edit must restore the last successful cache hit.
 
 Run [runtests.sh](./runtests.sh) from the repository root to exercise the CI checks for your platform. [listdeps.sh](./listdeps.sh) lists dependencies for [alldeps](./alldeps). [check_api_change.sh](./check_api_change.sh) checks the public API.

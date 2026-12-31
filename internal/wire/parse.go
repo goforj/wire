@@ -22,6 +22,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"reflect"
 	"strconv"
@@ -260,53 +261,40 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 	return loadInfo(ctx, wd, env, tags, patterns, true)
 }
 
-// Check validates providers and injectors without requesting source positions
-// for successful results. Errors still go through the full source loader.
+// Check validates the same graph as Load without requesting source locations
+// for the providers of a successful injector.
 func Check(ctx context.Context, wd string, env []string, tags string, patterns []string) []error {
 	_, errs := loadInfo(ctx, wd, env, tags, patterns, false)
 	return errs
 }
 
-// loadInfo uses source positions for named sets shown to the user because
-// compiler exports preserve lines but can lose the original column numbers.
+// loadInfo requests source columns only when they will be displayed.
 func loadInfo(ctx context.Context, wd string, env []string, tags string, patterns []string, positions bool) (*Info, []error) {
-	loadStart := time.Now()
 	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: tags, Patterns: patterns}
-	if loader.ModeFromEnv(env) == loader.ModeAuto {
-		info, ok := declarationInfo(ctx, &req)
-		if ok && positions {
-			if req.SourcePackages = info.providerSources(); len(req.SourcePackages) > 0 {
-				info, ok = declarationInfo(ctx, &req)
+	for {
+		start := time.Now()
+		pkgs, errs := load(ctx, &req)
+		logTiming(ctx, "load.packages", start)
+		if len(errs) > 0 {
+			return nil, errs
+		}
+		info, errs := analyzePackages(ctx, pkgs)
+		if req.LoaderMode == loader.ModeAuto && req.SourcePackages == nil {
+			paths, _ := diagnosticSources(errs)
+			if len(errs) == 0 && positions {
+				paths = info.providerSources()
+			}
+			if len(paths) != 0 {
+				req.SourcePackages = paths
+				continue
 			}
 		}
-		if ok {
-			debugf(ctx, "load.packages.backend=declarations")
-			logTiming(ctx, "load.packages", loadStart)
-			return info, nil
-		}
+		return info, errs
 	}
-	pkgs, errs := load(ctx, req)
-	logTiming(ctx, "load.packages", loadStart)
-	if len(errs) > 0 {
-		return nil, errs
-	}
-	return analyzePackages(ctx, pkgs)
-}
-
-// declarationInfo shares Go's selection with any subsequent load for precise
-// source positions or full diagnostics.
-func declarationInfo(ctx context.Context, req *loader.PackageLoadRequest) (*Info, bool) {
-	roots, err := loader.LoadInjectorDeclarations(withLoaderTiming(ctx), *req)
-	if err != nil {
-		return nil, false
-	}
-	req.Discovery = roots.Discovery
-	info, errs := analyzePackages(ctx, roots.Packages)
-	return info, len(errs) == 0
 }
 
 // providerSources selects only packages whose displayed declarations are
-// missing column information in the compiler's export data.
+// missing column information in cached declarations.
 func (info *Info) providerSources() map[string]bool {
 	paths := make(map[string]bool)
 	for _, set := range info.Sets {
@@ -425,13 +413,46 @@ func analyzePackages(ctx context.Context, pkgs []*packages.Package) (*Info, []er
 	return info, ec.errors
 }
 
-// load checks the complete package graph. Keep the requested source packages
-// so an export missing private names or positions cannot mask a diagnostic.
-func load(ctx context.Context, req loader.PackageLoadRequest) ([]*packages.Package, []error) {
+// load uses the same declaration checker for generation, check and show.
+// A private selector can require names omitted from the cached public API.
+func load(ctx context.Context, req *loader.PackageLoadRequest) ([]*packages.Package, []error) {
+	req.LoaderMode = loader.ModeFromEnv(req.Env)
+	if req.LoaderMode != loader.ModeAuto {
+		return loadExplicit(ctx, *req)
+	}
+	for {
+		roots, err := loader.LoadPackages(withLoaderTiming(ctx), *req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, []error{ctx.Err()}
+			}
+			return nil, []error{err}
+		}
+		req.Discovery = roots.Discovery
+		debugf(ctx, "load.packages.backend=declarations")
+		errs := collectLoadErrors(roots.Packages)
+		if len(errs) != 0 && req.SourcePackages == nil {
+			paths := make(map[string]bool)
+			for _, pkg := range roots.Packages {
+				if len(pkg.TypeErrors) > 0 && pkg.TypesInfo != nil {
+					maps.Copy(paths, privateImports(pkg))
+				}
+			}
+			if len(paths) != 0 {
+				req.SourcePackages = paths
+				continue
+			}
+		}
+		return roots.Packages, errs
+	}
+}
+
+// loadExplicit preserves the custom and fallback modes for callers that
+// specifically requested them, including their parser timing information.
+func loadExplicit(ctx context.Context, req loader.PackageLoadRequest) ([]*packages.Package, []error) {
 	parseStats := &parseFileStats{}
 	loadStart := time.Now()
 	req.Mode = packages.LoadAllSyntax
-	req.LoaderMode = loader.ModeFromEnv(req.Env)
 	req.Fset = token.NewFileSet()
 	req.FreshDiscovery = false
 	req.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {

@@ -238,7 +238,7 @@ func broken() int {return "wrong"}
 }
 
 // TestCheckAndShowPositions requires exact source locations when showing
-// named sets. A successful check can use compiler exports for the same input.
+// named sets. A successful check can use saved declarations for the same input.
 func TestCheckAndShowPositions(t *testing.T) {
 	repo, err := importBenchRepoRoot()
 	if err != nil {
@@ -368,7 +368,7 @@ func checkDeclarationEdit(t *testing.T, root string, env []string, pattern, name
 }
 
 // TestDeclarationDependencyEdits compares every cached result with fresh
-// generation. The same named type arrives from a compiler export and through a
+// generation. The same named type arrives from cached declarations and through a
 // local generic alias. Re-exported provider sets still need their expressions.
 func TestDeclarationDependencyEdits(t *testing.T) {
 	root, write := declarationFixture(t)
@@ -478,7 +478,8 @@ func Init() Named {
 			write("domain/key.go", strings.Replace(domain, "Name()", "Other()", 1))
 			check("Broken", "1", "does not implement")
 			write("domain/key.go", domain)
-			check("Fixed", "", "")
+			// A failed edit cannot evict the unaffected stable package.
+			check("Fixed", "1", "")
 		})
 	}
 }

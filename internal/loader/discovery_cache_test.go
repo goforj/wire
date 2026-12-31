@@ -446,7 +446,7 @@ func TestDiscoveryWithoutCgo(t *testing.T) {
 // TestReselectedGeneration keeps a second loader's result out of the first
 // selection's cache, even if both loads succeed.
 func TestReselectedGeneration(t *testing.T) {
-	for _, mode := range []string{"diagnostic", "native", "retry"} {
+	for _, mode := range []string{"custom", "native", "retry"} {
 		t.Run(mode, func(t *testing.T) {
 			r := moduleRequest(t, ".")
 			writeTestFile(t, filepath.Join(r.WD, "main.go"), "package app\nimport \"cmp\"\nvar Value = cmp.Or(1, 2)\n")
@@ -459,6 +459,9 @@ func TestReselectedGeneration(t *testing.T) {
 				t.Fatalf("want a cacheable request, got %v", err)
 			}
 			req.Discovery = cache.Discovery()
+			if mode == "custom" {
+				req.LoaderMode = ModeCustom
+			}
 			if mode == "native" {
 				req.LoaderMode = ModeFallback
 			}
