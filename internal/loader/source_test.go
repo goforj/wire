@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/parser"
 	"go/types"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,26 @@ func TestCheckedTypeErrors(t *testing.T) {
 	}
 }
 
+// TestReceiverName keeps aliases and methods indexed by the same base type.
+func TestReceiverName(t *testing.T) {
+	for expr, want := range map[string]string{
+		"(Value)":          "Value",
+		"*Box[T]":          "Box",
+		"(*Pair[K, V])":    "Pair",
+		"C.int":            "",
+		"*other.Box[Item]": "",
+		"[]Item":           "",
+	} {
+		x, err := parser.ParseExpr(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := receiverName(x); got != want {
+			t.Errorf("receiverName(%s) = %q, want %q", expr, got, want)
+		}
+	}
+}
+
 // TestSourceGraphAliasMethods checks that a method declared on an unexported
 // alias remains visible through its public receiver, including cached imports.
 func TestSourceGraphAliasMethods(t *testing.T) {
@@ -110,6 +131,9 @@ func TestSourceGraphAliasMethods(t *testing.T) {
 		}
 		if err := l.checkSourceGraph(); err != nil {
 			t.Fatal(err)
+		}
+		if errs := l.packages["example.org/app"].Errors; len(errs) != 0 {
+			t.Fatalf("missing method through a private alias: %v", errs)
 		}
 		const dep = "example.org/dep"
 		if l.stats.localFilesRead != 1 || l.stats.externalFilesRead != 2 || l.stats.packages != 3 {
@@ -123,8 +147,12 @@ func TestSourceGraphAliasMethods(t *testing.T) {
 			if err := fresh.useDeclarations(PackageLoadRequest{FreshDiscovery: true}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fresh.loadPackage("example.org/app"); err != nil {
+			app, err := fresh.loadPackage("example.org/app")
+			if err != nil {
 				t.Fatal(err)
+			}
+			if len(app.Errors) != 0 {
+				t.Fatalf("missing method after reloading declarations: %v", app.Errors)
 			}
 		}
 	}
@@ -139,7 +167,11 @@ func TestExternalCgoDeclarations(t *testing.T) {
 	}{
 		{"body only", "", false},
 		{"unreachable type", "type unused C.int", false},
+		{"private aliases", "type (count = C.int\n size = C.size_t)", false},
+		{"private alias chain", "type count = C.int\ntype value = count", false},
 		{"exported alias", "type Count = C.int", true},
+		{"exported alias chain", "type count = C.int\ntype Count = count", true},
+		{"alias in signature", "type count = C.int\nfunc Total() count", true},
 		{"inferred variable", "var Count = C.count()", true},
 		{"private field", "type Meter struct{ value C.int }", true},
 		{"transitive type", "type count C.int\ntype Meter struct{ Value count }", true},

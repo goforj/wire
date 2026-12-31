@@ -105,6 +105,25 @@ func (l *customTypedGraphLoader) pruneImports(m *packageMeta, f *ast.File) {
 	f.Decls = kept
 }
 
+// receiverName finds the local type that can acquire methods through an alias.
+// An imported type such as C.int cannot have methods declared in this package.
+func receiverName(expr ast.Expr) string {
+	for {
+		switch t := ast.Unparen(expr).(type) {
+		case *ast.Ident:
+			return t.Name
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		default:
+			return ""
+		}
+	}
+}
+
 // selectPublic retains declarations reachable from exported package objects.
 // A diagnostic retry also needs the named package's private declarations.
 func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File) {
@@ -138,10 +157,12 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 						}
 					case *ast.TypeSpec:
 						catalog(v.Name.Name, decl)
-						// A method declared on a private alias belongs to its
-						// underlying receiver, even through an alias chain.
+						// A reachable receiver needs its aliases too. Keeping
+						// every private alias would pull in net's C bindings.
 						if v.Assign.IsValid() {
-							add(decl)
+							if name := receiverName(v.Type); name != "" {
+								index[name] = append(index[name], decl)
+							}
 						}
 					}
 				}
@@ -150,30 +171,13 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 					catalog(d.Name.Name, decl)
 					continue
 				}
-				if len(d.Recv.List) == 0 {
-					add(decl)
-					continue
-				}
-				x := d.Recv.List[0].Type
-			receiver:
-				for {
-					switch t := x.(type) {
-					case *ast.StarExpr:
-						x = t.X
-					case *ast.ParenExpr:
-						x = t.X
-					case *ast.IndexExpr:
-						x = t.X
-					case *ast.IndexListExpr:
-						x = t.X
-					case *ast.Ident:
-						catalog(t.Name, decl)
-						break receiver
-					default:
-						add(decl)
-						break receiver
+				if len(d.Recv.List) > 0 {
+					if name := receiverName(d.Recv.List[0].Type); name != "" {
+						catalog(name, decl)
+						continue
 					}
 				}
+				add(decl)
 			default:
 				add(decl)
 			}

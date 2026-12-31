@@ -45,7 +45,8 @@ func FieldsOf(any, ...string) any { return nil }
 
 /* static int count(void) { return 42; } */
 import "C"
-func Read() int { return int(C.count()) }
+type count = C.int
+func Read() int { var n count = C.count(); return int(n) }
 `,
 		"native/width.h": "typedef char Number;\n",
 		"native/native.go": `package native
@@ -53,7 +54,8 @@ func Read() int { return int(C.count()) }
 // #include "width.h"
 import "C"
 import "unsafe"
-type Value struct { count C.Number }
+type number = C.Number
+type Value struct { count number }
 const Width = unsafe.Sizeof(Value{})
 func New() [Width]byte { return [Width]byte{} }
 `,
