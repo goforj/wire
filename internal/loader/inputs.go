@@ -40,7 +40,7 @@ type discoveryInputs struct {
 	goenv  []string
 	// Only fresh listings need these checks. Cache hits use Config.
 	mainDirs     map[string]string
-	required     map[string]string
+	versions     map[string]string
 	replacements map[module.Version]module.Version
 }
 

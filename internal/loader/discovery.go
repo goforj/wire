@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -68,6 +70,43 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 		debugf(ctx, "loader.discovery.full=%q", err)
 	}
 	return goList(ctx, req)
+}
+
+// goCommand keeps each query in the caller's build environment and directory.
+func goCommand(ctx context.Context, req goListRequest, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = req.WD
+	if len(req.Env) > 0 {
+		cmd.Env = req.Env
+	}
+	return cmd
+}
+
+// confirmModuleVersions checks Go's build list without rediscovering
+// packages. A failed or partial query cannot authorize a cache write.
+func confirmModuleVersions(ctx context.Context, req goListRequest, want map[string]string) bool {
+	start := time.Now()
+	defer logTiming(ctx, "loader.discovery.versions.wall", start)
+	args := append([]string{"list", "-m", "-json=Path,Version", "--"}, slices.Sorted(maps.Keys(want))...)
+	out, err := goCommand(ctx, req, args...).Output()
+	if err != nil {
+		debugf(ctx, "loader.discovery.versions=%q", err)
+		return false
+	}
+	versions := make(map[string]string, len(want))
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var m goListModule
+		err := dec.Decode(&m)
+		if err == io.EOF {
+			return maps.Equal(want, versions)
+		}
+		if err != nil {
+			debugf(ctx, "loader.discovery.versions=%q", err)
+			return false
+		}
+		versions[m.Path] = m.Version
+	}
 }
 
 // packageSelectionEnv asks Go to read build constraints from disk. Its
@@ -120,11 +159,7 @@ func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMet
 	args = append(args, "--")
 	args = append(args, req.Patterns...)
 
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = req.WD
-	if len(req.Env) > 0 {
-		cmd.Env = req.Env
-	}
+	cmd := goCommand(ctx, req, args...)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout

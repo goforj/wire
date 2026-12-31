@@ -23,7 +23,6 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -125,12 +124,11 @@ func (g *moduleGraph) matchesReplacement(m *packageMeta) bool {
 // newModuleGraph asks for the effective toolchain and build settings once.
 // A different toolchain can select different release and experiment tags.
 func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOMOD", "GOWORK", "GOVERSION", "GOMODCACHE", "GOROOT",
-		"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64")
-	cmd.Dir = req.WD
-	if len(req.Env) > 0 {
-		cmd.Env = req.Env
+	if filepath.IsAbs(envValue(req.Env, "GOWORK")) {
+		return nil, fmt.Errorf("explicit workspace")
 	}
+	cmd := goCommand(ctx, req, "env", "-json", "GOMOD", "GOWORK", "GOVERSION", "GOMODCACHE", "GOROOT",
+		"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64")
 	data, err := cmd.Output()
 	if err != nil {
 		return nil, err

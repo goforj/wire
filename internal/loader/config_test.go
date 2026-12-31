@@ -17,6 +17,8 @@ package loader
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -164,9 +166,11 @@ func TestDiscoveryDuringReplacement(t *testing.T) {
 // resolves imports. Hashing go.mod before and after sees identical bytes.
 func TestDiscoveryReplacementUndo(t *testing.T) {
 	const version = "require example.org/lib v1.0.0\n"
-	const manifest = "module example.org/app\ngo 1.25.0\n" + version
+	const app = "module example.org/app\ngo 1.25.0\n"
+	const manifest = app + version
 	const dirs = "replace example.org/lib => ./first\nreplace example.org/unused => ./other\n"
 	for _, tc := range []struct{ name, file, original, from, to string }{
+		{"requirement", "go.mod", app + dirs, app, manifest},
 		{"version", "go.mod", manifest + "replace example.org/lib v1.0.0 => ./first\nreplace example.org/lib v1.0.1 => ./other\n", version, "require example.org/lib v1.0.1\n"},
 		{"directory", "go.mod", manifest + dirs, "./first", "./other"},
 		{"workspace", "go.work", "go 1.25.0\nuse .\n" + dirs, "./first", "./other"},
@@ -174,7 +178,6 @@ func TestDiscoveryReplacementUndo(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := moduleRequest(t, ".")
-			req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
 			req.sourceOnly = true
 			mod := filepath.Join(req.WD, tc.file)
 			if tc.file == "go.work" {
@@ -187,27 +190,41 @@ func TestDiscoveryReplacementUndo(t *testing.T) {
 				writeTestFile(t, filepath.Join(req.WD, dir, "go.mod"), "module example.org/lib\ngo 1.25.0\n")
 				writeTestFile(t, filepath.Join(req.WD, dir, "lib.go"), "package lib\n")
 			}
-			edited, restored := false, false
-			ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
-				if !edited && (label == "loader.discovery.module.wall" || strings.HasPrefix(label, "loader.discovery.full=")) {
-					writeTestFile(t, mod, strings.Replace(tc.original, tc.from, tc.to, 1))
-					edited = true
-				}
-				if edited && !restored && label == "loader.discovery.golist.wall" {
-					writeTestFile(t, mod, tc.original)
-					restored = true
-				}
-			})
-			for run := range 2 {
-				meta, err := runGoList(ctx, req)
-				if err != nil || !restored {
-					t.Fatalf("did not complete the edit and undo: %v", err)
-				}
-				if m := meta["example.org/lib"]; m == nil || filepath.Base(m.Dir) != "first" {
-					t.Errorf("run %d kept the temporary selection: %+v", run+1, m)
-				}
-			}
+			checkModuleUndo(t, req, mod, tc.original, strings.Replace(tc.original, tc.from, tc.to, 1))
 		})
+	}
+}
+
+// checkModuleUndo compares the first selection and the next cache lookup
+// to Go's selection before a temporary manifest change.
+func checkModuleUndo(t *testing.T, req goListRequest, path, original, temporary string) {
+	t.Helper()
+	req.Env = append(req.Env, "GOPROXY=off", "WIRE_CACHE_DIR="+t.TempDir())
+	initial, err := goList(t.Context(), req)
+	want := initial["example.org/lib"]
+	if err != nil || want == nil {
+		t.Fatalf("missing reference selection: %v", err)
+	}
+	edited, restored := false, false
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		if !edited && (label == "loader.discovery.module.wall" || strings.HasPrefix(label, "loader.discovery.full=")) {
+			writeTestFile(t, path, temporary)
+			edited = true
+		}
+		if edited && !restored && label == "loader.discovery.golist.wall" {
+			writeTestFile(t, path, original)
+			restored = true
+		}
+	})
+	for run := range 2 {
+		meta, err := runGoList(ctx, req)
+		if err != nil || !restored {
+			t.Fatalf("did not complete the edit and undo: %v", err)
+		}
+		got := meta["example.org/lib"]
+		if got == nil || !reflect.DeepEqual(got.Module, want.Module) || (got.Error == nil) != (want.Error == nil) {
+			t.Errorf("run %d kept a temporary selection of example.org/lib: %+v, want %+v", run+1, got, want)
+		}
 	}
 }
 
@@ -244,30 +261,34 @@ func TestWorkspaceUpgrade(t *testing.T) {
 	req.sourceOnly = true
 	work := filepath.Join(req.WD, "go.work")
 	req.Env = append(req.Env, "GOWORK="+work, "WIRE_CACHE_DIR="+t.TempDir())
-	writeTestFile(t, work, "go 1.25.0\nuse (\n.\n./sibling\n)\nreplace example.org/lib => ./lib\nreplace example.org/bridge => ./bridge\n")
-	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\n")
+	const replacements = "replace example.org/lib => ./lib\nreplace example.org/bridge => ./bridge\n"
+	const app = "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\n"
+	writeTestFile(t, work, "go 1.25.0\nuse (\n.\n./sibling\n)\n"+replacements)
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), app)
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
 	writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\ngo 1.16\n")
 	writeTestFile(t, filepath.Join(req.WD, "lib/lib.go"), "package lib\n")
 	writeTestFile(t, filepath.Join(req.WD, "bridge/go.mod"), "module example.org/bridge\ngo 1.16\nrequire example.org/lib v1.2.0\n")
 
-	listings := 0
+	listings, queries := 0, 0
 	ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
 		if label == "loader.discovery.golist.wall" && elapsed > 0 {
 			listings++
 		}
+		if label == "loader.discovery.versions.wall" {
+			queries++
+		}
 	})
-	for _, tc := range []struct {
-		require, want string
-		coldListings  int
-	}{
-		{"lib v1.1.0", "v1.1.0", 1},
-		{"lib v1.0.0", "v1.0.0", 1},
-		{"bridge v1.0.0", "v1.2.0", 2},
+	sibling := filepath.Join(req.WD, "sibling/go.mod")
+	const manifest = "module example.org/sibling\ngo 1.25.0\nrequire example.org/"
+	for _, tc := range []struct{ require, want string }{
+		{"lib v1.1.0", "v1.1.0"},
+		{"lib v1.0.0", "v1.0.0"},
+		{"bridge v1.0.0", "v1.2.0"},
 	} {
-		writeTestFile(t, filepath.Join(req.WD, "sibling/go.mod"), "module example.org/sibling\ngo 1.25.0\nrequire example.org/"+tc.require+"\n")
-		for _, want := range []int{tc.coldListings, 0} {
-			listings = 0
+		writeTestFile(t, sibling, manifest+tc.require+"\n")
+		for _, want := range []int{1, 0} {
+			listings, queries = 0, 0
 			meta, err := runGoList(ctx, req)
 			if err != nil {
 				t.Fatal(err)
@@ -276,10 +297,40 @@ func TestWorkspaceUpgrade(t *testing.T) {
 			if got == nil || got.Module == nil || got.Module.Version != tc.want {
 				t.Fatalf("requiring %s should select lib %s, got %+v", tc.require, tc.want, got)
 			}
-			if listings != want {
-				t.Errorf("requiring %s used %d listings, want %d", tc.require, listings, want)
+			if listings != want || queries != want {
+				t.Errorf("requiring %s used %d package listings and %d version queries, want %d of each", tc.require, listings, queries, want)
 			}
 		}
+	}
+	checkModuleUndo(t, req, sibling, manifest+"bridge v1.0.0\n", manifest+"lib v1.0.0\n")
+
+	// A single-member workspace still uses the workspace build list.
+	writeTestFile(t, work, "go 1.25.0\nuse .\n"+replacements)
+	mod := filepath.Join(req.WD, "go.mod")
+	const withBridge = app + "require example.org/bridge v1.0.0\n"
+	writeTestFile(t, mod, withBridge)
+	checkModuleUndo(t, req, mod, withBridge, app)
+}
+
+// TestModuleVersionQueryFailure refuses partial answers when Go rejects a
+// query or its output ends in the middle of the next module.
+func TestModuleVersionQueryFailure(t *testing.T) {
+	req := moduleRequest(t, ".")
+	want := map[string]string{"example.org/lib": "v1.0.0"}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if confirmModuleVersions(t.Context(), req, want) {
+		t.Fatal("accepted versions without a Go command")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	script := "#!/bin/sh\necho '{\"Path\":\"example.org/lib\",\"Version\":\"v1.0.0\"} {'\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if confirmModuleVersions(t.Context(), req, want) {
+		t.Fatal("accepted partial module output")
 	}
 }
 
@@ -291,7 +342,7 @@ func TestModuleDirectoryAlias(t *testing.T) {
 	if err := os.Symlink(req.WD, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nreplace example.org/lib => ./lib\n")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib => ./lib\n")
 	writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\ngo 1.25.0\n")
 	var inputs discoveryInputs
 	if !inputs.captureConfig(req, nil) {
@@ -299,13 +350,13 @@ func TestModuleDirectoryAlias(t *testing.T) {
 	}
 	modules := []*goListModule{
 		{Path: "example.org/app", Main: true, Dir: link},
-		{Path: "example.org/lib", Replace: &goListModule{Dir: filepath.Join(link, "lib")}},
+		{Path: "example.org/lib", Version: "v1.0.0", Replace: &goListModule{Dir: filepath.Join(link, "lib")}},
 	}
 	check := func(linked bool) {
 		t.Helper()
 		for _, mod := range modules {
 			meta := map[string]*packageMeta{mod.Path: {Module: mod}}
-			if inputs.matchesModules(meta, nil) != linked {
+			if inputs.matchesModules(t.Context(), req, meta) != linked {
 				t.Errorf("module %s with original checkout %t was misidentified", mod.Path, linked)
 			}
 		}
@@ -324,6 +375,7 @@ func TestModuleDirectoryAlias(t *testing.T) {
 // version needs a local replacement directory.
 func TestSelectedModuleVersion(t *testing.T) {
 	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "GOPROXY=off")
 	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nreplace example.org/lib v1.0.1 => example.org/fork v1.2.0\n")
 	var inputs discoveryInputs
 	if !inputs.captureConfig(req, nil) {
@@ -331,25 +383,20 @@ func TestSelectedModuleVersion(t *testing.T) {
 	}
 	m := &goListModule{Path: "example.org/lib", Version: "v1.0.0"}
 	meta := map[string]*packageMeta{m.Path: {Module: m}}
-	if !inputs.matchesModules(meta, nil) {
+	if !inputs.matchesModules(t.Context(), req, meta) {
 		t.Fatal("unrelated version-specific replacement affected selection")
 	}
 	m.Version = "v1.0.2"
-	if inputs.matchesModules(meta, nil) {
+	if inputs.matchesModules(t.Context(), req, meta) {
 		t.Fatal("accepted the temporary version")
 	}
-	previous := &goListModule{Path: m.Path, Version: "v1.0.1"}
-	if inputs.matchesModules(meta, map[string]*packageMeta{m.Path: {Module: previous}}) {
-		t.Fatal("two different selections confirmed a transitive version")
-	}
-	delete(inputs.required, m.Path)
 	m.Version = "v1.0.1"
 	m.Replace = &goListModule{Path: "example.org/fork", Version: "v1.2.0"}
-	if !inputs.matchesModules(meta, nil) {
+	if !inputs.replacementMatches(m) {
 		t.Fatal("rejected the matching versioned replacement")
 	}
 	m.Replace.Version = "v1.2.1"
-	if inputs.matchesModules(meta, nil) {
+	if inputs.replacementMatches(m) {
 		t.Fatal("accepted the wrong replacement version")
 	}
 }

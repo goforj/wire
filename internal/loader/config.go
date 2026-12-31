@@ -15,6 +15,8 @@
 package loader
 
 import (
+	"context"
+	"go/version"
 	"maps"
 	"os"
 	"path/filepath"
@@ -22,7 +24,6 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
-	"golang.org/x/mod/semver"
 )
 
 // captureConfig includes local replacements, the active workspace, and
@@ -97,15 +98,14 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 // requirements and replacements can change which version Go selects.
 func (in *discoveryInputs) captureWorkspace(work, wd string) bool {
 	in.mainDirs = make(map[string]string)
-	in.required = make(map[string]string)
 	in.replacements = make(map[module.Version]module.Version)
 	if work == "off" {
-		return in.captureMainModule(detectModuleRoot(wd))
+		return in.captureMainModule(detectModuleRoot(wd), true)
 	}
 	in.Config[work] = ""
 	data, err := os.ReadFile(work)
 	if err != nil {
-		return os.IsNotExist(err) && in.captureMainModule(detectModuleRoot(wd))
+		return os.IsNotExist(err) && in.captureMainModule(detectModuleRoot(wd), true)
 	}
 	file, err := modfile.ParseWork(work, data, nil)
 	if err != nil {
@@ -119,7 +119,7 @@ func (in *discoveryInputs) captureWorkspace(work, wd string) bool {
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(root, dir)
 		}
-		if !in.captureMainModule(dir) {
+		if !in.captureMainModule(dir, false) {
 			return false
 		}
 	}
@@ -135,7 +135,7 @@ func (in *discoveryInputs) captureWorkspace(work, wd string) bool {
 
 // captureMainModule includes local replacements before Go selects their
 // packages. A replacement can change the version of a transitive dependency.
-func (in *discoveryInputs) captureMainModule(dir string) bool {
+func (in *discoveryInputs) captureMainModule(dir string, standalone bool) bool {
 	path := filepath.Join(dir, "go.mod")
 	in.Config[path] = ""
 	in.Config[filepath.Join(dir, "go.sum")] = ""
@@ -150,10 +150,12 @@ func (in *discoveryInputs) captureMainModule(dir string) bool {
 	if file.Module != nil {
 		in.mainDirs[file.Module.Mod.Path] = dir
 	}
-	// A sibling in go.work can raise the requested version.
-	for _, req := range file.Require {
-		if semver.Compare(req.Mod.Version, in.required[req.Mod.Path]) > 0 {
-			in.required[req.Mod.Path] = req.Mod.Version
+	// Workspaces can select a higher transitive version even with one member.
+	// Use the explicit requirements only for a standalone, pruned graph.
+	if standalone && file.Go != nil && version.Compare("go"+file.Go.Version, "go1.17") >= 0 {
+		in.versions = make(map[string]string, len(file.Require))
+		for _, req := range file.Require {
+			in.versions[req.Mod.Path] = req.Mod.Version
 		}
 	}
 	in.captureReplacements(dir, file.Replace)
@@ -184,10 +186,10 @@ func configDigest(path string) (string, bool) {
 }
 
 // matchesModules catches a module switch undone before Wire fingerprints
-// the configuration. Go can select a higher transitive version, so confirm
-// an unexpected version with the second listing instead of resolving it here.
-func (in *discoveryInputs) matchesModules(meta, previous map[string]*packageMeta) bool {
-	for path, pkg := range meta {
+// the configuration. Ask Go only about versions the manifests cannot confirm.
+func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest, meta map[string]*packageMeta) bool {
+	unresolved := make(map[string]string)
+	for _, pkg := range meta {
 		m := pkg.Module
 		if m == nil {
 			continue
@@ -198,17 +200,14 @@ func (in *discoveryInputs) matchesModules(meta, previous map[string]*packageMeta
 			}
 			continue
 		}
-		if v := in.required[m.Path]; v != "" && v != m.Version {
-			prev := previous[path]
-			if prev == nil || prev.Module == nil || prev.Module.Path != m.Path || prev.Module.Version != m.Version {
-				return false
-			}
-		}
 		if !in.replacementMatches(m) {
 			return false
 		}
+		if v, known := in.versions[m.Path]; !known || v != m.Version {
+			unresolved[m.Path] = m.Version
+		}
 	}
-	return true
+	return len(unresolved) == 0 || confirmModuleVersions(ctx, req, unresolved)
 }
 
 // replacementMatches checks the version-specific directive before the
