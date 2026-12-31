@@ -104,8 +104,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if launcher.GOROOT == "" {
 			path = ""
 		}
-	} else if tool != "" {
-		req.toolRoot = filepath.Dir(filepath.Dir(tool))
+	} else {
+		req.tool = tool
 	}
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
 	if c != nil && c.inputs.Launcher == launcher {
@@ -203,8 +203,8 @@ func launcherSDK(ctx context.Context, req goListRequest) goSDK {
 	return sdk
 }
 
-// requestCachePath returns the entry and the resolved Go executable used
-// to identify it. Ordinary edits replace the same entry.
+// requestCachePath tracks both the invoked command and its destination.
+// A symlink can keep the same destination but select another SDK root.
 func requestCachePath(req goListRequest, generator string, options any) (string, string) {
 	dirEnv, subdir := cachepaths.DiscoveryCacheDirEnv, "discovery-cache"
 	if generator != "" {
@@ -224,14 +224,14 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	if err != nil {
 		return "", ""
 	}
-	tool = canonicalLoaderPath(tool)
-	info, err := os.Stat(tool)
+	resolved := canonicalLoaderPath(tool)
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v17", generator, options, cachepolicy.ModeLabel(),
-		tool, info.Size(), info.ModTime().UnixNano(),
+		"wire-request-v18", generator, options, cachepolicy.ModeLabel(),
+		tool, resolved, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
 	})

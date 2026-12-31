@@ -98,36 +98,66 @@ func TestRequestConfig(t *testing.T) {
 	}
 }
 
-// TestToolchainDefaults verifies that changing the default compiler can
-// invalidate a selection even when neither the executable nor PATH changes.
+// TestToolchainDefaults checks precedence and relative roots against the
+// project directory, which can differ from Wire's working directory.
 func TestToolchainDefaults(t *testing.T) {
 	req := moduleRequest(t, ".")
-	req.toolRoot = t.TempDir()
+	sdk := t.TempDir()
+	req.tool = filepath.Join(sdk, "bin", "go")
 	saved := t.TempDir()
 	goenv := filepath.Join(t.TempDir(), "env")
-	writeTestFile(t, goenv, "GOROOT="+saved+"\n")
-	req.Env = append(req.Env, "GOROOT=")
-	for _, root := range []string{req.toolRoot, saved} {
-		if root == saved {
-			req.Env = append(req.Env, "GOENV="+goenv)
-		}
-		file := filepath.Join(root, "go.env")
-		writeTestFile(t, file, "GOTOOLCHAIN=local\n")
-		var inputs discoveryInputs
-		if !inputs.captureConfig(req, map[string]bool{req.WD: true}) || inputs.validate() != unchanged {
-			t.Fatal("unable to capture SDK defaults")
-		}
-		writeTestFile(t, file, "GOTOOLCHAIN=go1.27.0+path\n")
-		if inputs.validate() != rediscover {
-			t.Errorf("missed a toolchain switch in %s", file)
-		}
+	for _, tc := range []struct{ root, saved, want string }{
+		{"", "", sdk},
+		{sdk, saved, saved},
+		{"../local", "", filepath.Join(req.WD, "../local")},
+		{"", "tools/go", filepath.Join(req.WD, "tools/go")},
+	} {
+		writeTestFile(t, goenv, "GOROOT="+tc.saved+"\n")
+		req.Env = append(req.Env, "GOROOT="+tc.root, "GOENV="+goenv)
+		checkSDKChange(t, req, tc.want)
 	}
 	bad := t.TempDir()
 	if err := os.Mkdir(filepath.Join(bad, "go.env"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if new(discoveryInputs).captureTarget([]string{"GOENV=off"}, bad) {
+	req.Env = []string{"GOENV=off", "GOROOT=" + bad}
+	if new(discoveryInputs).captureTarget(req) {
 		t.Fatal("cached an unreadable SDK configuration")
+	}
+}
+
+// TestLinkedGoDefaults covers an SDK that has its own go.env but
+// shares its executable with another installation.
+func TestLinkedGoDefaults(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "GOROOT=")
+	source, alias := t.TempDir(), t.TempDir()
+	tool := filepath.Join(source, "bin", "go")
+	writeTestFile(t, tool, "go")
+	req.tool = filepath.Join(alias, "bin", "go")
+	if err := os.Mkdir(filepath.Dir(req.tool), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool, req.tool); err != nil {
+		t.Skip(err)
+	}
+	checkSDKChange(t, req, alias)
+	checkSDKChange(t, req, source)
+}
+
+// checkSDKChange proves a warm selection expires even when the command
+// is unchanged and only its default toolchain setting changes.
+func checkSDKChange(t *testing.T, req goListRequest, root string) {
+	t.Helper()
+	file := filepath.Join(root, "go.env")
+	writeTestFile(t, file, "GOTOOLCHAIN=local\n")
+	var inputs discoveryInputs
+	if !inputs.captureConfig(req, map[string]bool{req.WD: true}) || inputs.validate() != unchanged {
+		t.Fatal("unable to capture SDK defaults")
+	}
+	writeTestFile(t, file, "GOTOOLCHAIN=go1.27.5\n")
+	if inputs.validate() != rediscover {
+		t.Errorf("missed a toolchain switch in %s", file)
 	}
 }
 
@@ -149,7 +179,8 @@ func TestCapturedTarget(t *testing.T) {
 		{path, []string{"GOOS=windows", "GOARCH=arm", "GOARCH=arm64", "CGO_ENABLED=1"}, "windows", "arm64", "1"},
 	} {
 		in := discoveryInputs{Config: make(map[string]string)}
-		if !in.captureTarget(append(tc.env, "GOENV="+tc.path), "") || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
+		req := goListRequest{Env: append(tc.env, "GOENV="+tc.path)}
+		if !in.captureTarget(req) || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
 			t.Errorf("%s %v: got %s/%s cgo=%q, want %s/%s cgo=%q", tc.path, tc.env, in.goos, in.GOARCH, in.cgoEnabled, tc.goos, tc.arch, tc.cgo)
 		}
 		env := in.targetEnv([]string{"GOARCH=", "GOOS="})
@@ -167,7 +198,7 @@ func TestCapturedTarget(t *testing.T) {
 	}
 	for _, invalid := range []string{"relative", dir} {
 		in := discoveryInputs{Config: make(map[string]string)}
-		if in.captureTarget([]string{"GOENV=" + invalid}, "") {
+		if in.captureTarget(goListRequest{Env: []string{"GOENV=" + invalid}}) {
 			t.Errorf("accepted GOENV=%s", invalid)
 		}
 	}

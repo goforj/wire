@@ -64,11 +64,10 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 			config[mod] = ""
 		}
 	}
-	env := req.Env
-	if len(env) == 0 {
-		env = os.Environ()
+	if len(req.Env) == 0 {
+		req.Env = os.Environ()
 	}
-	work := envValue(env, "GOWORK")
+	work := envValue(req.Env, "GOWORK")
 	if work == "" || work == "auto" {
 		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
 			work = filepath.Join(dir, "go.work")
@@ -88,12 +87,13 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 		}
 		config[path] = digest
 	}
-	return in.captureTarget(env, req.toolRoot)
+	return in.captureTarget(req)
 }
 
 // captureTarget ties the target used for file selection and type sizes to
 // the exact GOENV bytes we fingerprint, even across an edit followed by undo.
-func (in *discoveryInputs) captureTarget(env []string, toolRoot string) bool {
+func (in *discoveryInputs) captureTarget(req goListRequest) bool {
+	env := req.Env
 	path, ok := goEnvFile(env)
 	if !ok {
 		return false
@@ -116,10 +116,7 @@ func (in *discoveryInputs) captureTarget(env []string, toolRoot string) bool {
 			saved = append(saved, strings.TrimRight(line, "\r\n"))
 		}
 	}
-	// Go reads the installation's default GOTOOLCHAIN before switching
-	// SDKs. A saved GOROOT determines where it looks for those defaults.
-	root := cmp.Or(envValue(saved, "GOROOT"), envValue(env, "GOROOT"), toolRoot)
-	if filepath.IsAbs(root) {
+	for _, root := range req.sdkRoots(saved) {
 		defaults := filepath.Join(root, "go.env")
 		digest, ok := configDigest(defaults)
 		if !ok {
@@ -132,6 +129,27 @@ func (in *discoveryInputs) captureTarget(env []string, toolRoot string) bool {
 	in.GOARCH = cmp.Or(envValue(env, "GOARCH"), envValue(saved, "GOARCH"), runtime.GOARCH)
 	in.cgoEnabled = cmp.Or(envValue(env, "CGO_ENABLED"), envValue(saved, "CGO_ENABLED"))
 	return true
+}
+
+// sdkRoots locates the defaults Go reads before GOTOOLCHAIN can switch
+// SDKs. Go checks a saved GOROOT first. Without one, a linked bin/go may
+// use the SDK around the link or the one around the resolved executable.
+func (req goListRequest) sdkRoots(saved []string) []string {
+	if root := cmp.Or(envValue(saved, "GOROOT"), envValue(req.Env, "GOROOT")); root != "" {
+		if !filepath.IsAbs(root) {
+			root = filepath.Join(req.WD, root)
+		}
+		return []string{root}
+	}
+	if req.tool == "" {
+		return nil
+	}
+	root := filepath.Dir(filepath.Dir(req.tool))
+	resolved := filepath.Dir(filepath.Dir(canonicalLoaderPath(req.tool)))
+	if root == resolved {
+		return []string{root}
+	}
+	return []string{root, resolved}
 }
 
 // captureWorkspace includes modules outside the import graph because their
