@@ -36,6 +36,7 @@ const (
 type discoveryInputs struct {
 	Config map[string]string
 	Links  map[string]string
+	Absent []string
 	Dirs   []discoveryDirMeta
 	Files  []sourceInput
 	goenv  []string
@@ -85,6 +86,11 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		if m == nil || m.Error != nil {
 			return inputs, false
 		}
+		// GOPATH searches vendor directories above each importer. A new
+		// package can shadow a dependency anywhere along that search path.
+		if !m.DepOnly && m.Module == nil {
+			return inputs, false
+		}
 		if m.DepOnly && !isLocalSourcePackage(root, m) {
 			continue
 		}
@@ -118,6 +124,9 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 	// Named files can bypass Go's usual filename filters. Never reuse a
 	// selection if the directory scan could not account for every active file.
 	if len(files) > 0 || len(inputs.Files) == 0 || !inputs.captureConfig(req, modules) {
+		return inputs, false
+	}
+	if !inputs.captureAlternatives(meta) {
 		return inputs, false
 	}
 	return inputs, inputs.checkSources(false) != rediscover
@@ -248,6 +257,11 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 // validate reuses Go's package selection only when build inputs and package
 // membership still agree with the listing that produced the cached bytes.
 func (in *discoveryInputs) validate() cacheState {
+	for _, path := range in.Absent {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			return rediscover
+		}
+	}
 	for path, resolved := range in.Links {
 		if current, err := filepath.EvalSymlinks(path); err != nil || current != resolved {
 			return rediscover

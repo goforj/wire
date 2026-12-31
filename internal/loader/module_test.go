@@ -107,6 +107,7 @@ func TestDeclarationModuleFallback(t *testing.T) {
 		{"nested vendor package", "./...", "", "lib/vendor/file.go", "package vendor\n"},
 		{"ignored directory", "./...", "", "go.mod", "module example.org/app\ngo 1.25.0\nignore ./hidden\n"},
 		{"overlapping target", "./lib", "", "go.mod", "module example.org/app\ngo 1.25.0\nrequire example.org/app/lib v0.1.0\n"},
+		{"required parent", ".", "", "go.mod", "module example.org/app\ngo 1.25.0\nrequire example.org v1.0.0\n"},
 		{"private import", ".", "", "app.go", "package app\nimport _ \"example.org/app/lib/internal/a\"\n"},
 		{"standard internal", ".", "", "app.go", "package app\nimport _ \"internal/abi\"\n"},
 		{"vendored import", ".", "", "app.go", "package app\nimport _ \"example.org/app/lib/vendor/a\"\n"},

@@ -186,6 +186,9 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	path := file.Module.Mod.Path
 	var nested []string
 	for _, dep := range file.Require {
+		if hasModulePrefix(path, dep.Mod.Path) {
+			return nil, fmt.Errorf("overlapping module roots for %s", path)
+		}
 		if strings.HasPrefix(dep.Mod.Path, path+"/") {
 			nested = append(nested, dep.Mod.Path)
 		}
@@ -310,14 +313,19 @@ func (g *moduleGraph) add(path string, dep bool) error {
 	return nil
 }
 
+// hasModulePrefix compares complete import path components so app and apple stay distinct.
+func hasModulePrefix(path, mod string) bool {
+	return path == mod || strings.HasPrefix(path, mod+"/")
+}
+
 // local leaves submodules to Go, even when their import paths share the
 // main module's prefix. Go can detect ambiguous imports and replacements.
 func (g *moduleGraph) local(path string) bool {
-	if path != g.main.Path && !strings.HasPrefix(path, g.main.Path+"/") {
+	if !hasModulePrefix(path, g.main.Path) {
 		return false
 	}
 	for _, mod := range g.nested {
-		if path == mod || strings.HasPrefix(path, mod+"/") {
+		if hasModulePrefix(path, mod) {
 			return false
 		}
 	}

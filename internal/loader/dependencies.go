@@ -84,7 +84,9 @@ func (d *moduleImports) add(path string) error {
 	if path == "unsafe" || path == "C" {
 		return nil
 	}
-	if g.local(path) {
+	// Go must check the main module even for a required submodule. A local
+	// directory can provide the very same import as the download.
+	if hasModulePrefix(path, g.main.Path) {
 		return fmt.Errorf("dependency imports local package %s", path)
 	}
 	if g.packages[path] != nil {

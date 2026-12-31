@@ -228,6 +228,87 @@ func checkModuleUndo(t *testing.T, req goListRequest, path, original, temporary 
 	}
 }
 
+// TestVendorDirectoryChange covers the interval when vendor exists but
+// modules.txt has not been written. Go can already select vendor mode.
+func TestVendorDirectoryChange(t *testing.T) {
+	for _, layout := range []string{"module", "workspace"} {
+		t.Run(layout, func(t *testing.T) {
+			req := moduleRequest(t, "./inject")
+			root := req.WD
+			if layout == "workspace" {
+				work := filepath.Join(root, "go.work")
+				writeTestFile(t, work, "go 1.25.0\nuse ./app\n")
+				req.Env = append(req.Env, "GOWORK="+work)
+				req.WD = filepath.Join(root, "app")
+			}
+			req.sourceOnly = true
+			req.Env = append(req.Env, "GOPROXY=off", "WIRE_CACHE_DIR="+t.TempDir())
+			writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\n")
+			writeTestFile(t, filepath.Join(req.WD, "inject/app.go"), "package inject\n")
+			path := primeGenerationCache(t, req)
+			if err := os.Mkdir(filepath.Join(root, "vendor"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if readRequest[string](path) != nil {
+				t.Fatal("reused the old selection after vendor appeared")
+			}
+			if err := os.Remove(filepath.Join(root, "vendor")); err != nil {
+				t.Fatal(err)
+			}
+			if readRequest[string](path) == nil {
+				t.Fatal("the original selection should be valid again after undo")
+			}
+		})
+	}
+}
+
+// TestCompetingLocalModule checks that even a module which supplied no
+// packages in the original graph can introduce an ambiguous import.
+func TestCompetingLocalModule(t *testing.T) {
+	for _, layout := range []string{"replacement", "workspace"} {
+		t.Run(layout, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.sourceOnly = true
+			req.Env = append(req.Env, "GOPROXY=off", "WIRE_CACHE_DIR="+t.TempDir())
+			mod := `module example.org/app
+go 1.25.0
+require example.org/lib v1.0.0
+require example.org/lib/sub v1.0.0
+`
+			if layout == "workspace" {
+				work := filepath.Join(req.WD, "go.work")
+				writeTestFile(t, work, "go 1.25.0\nuse (\n.\n./parent\n./child\n)\n")
+				req.Env = append(req.Env, "GOWORK="+work)
+			} else {
+				mod += "replace example.org/lib => ./parent\nreplace example.org/lib/sub => ./child\n"
+			}
+			writeTestFile(t, filepath.Join(req.WD, "go.mod"), mod)
+			writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib/sub/dep\"\n")
+			writeTestFile(t, filepath.Join(req.WD, "parent/go.mod"), "module example.org/lib\ngo 1.25.0\n")
+			writeTestFile(t, filepath.Join(req.WD, "child/go.mod"), "module example.org/lib/sub\ngo 1.25.0\n")
+			writeTestFile(t, filepath.Join(req.WD, "child/dep/dep.go"), "package dep\n")
+			path := primeGenerationCache(t, req)
+			dir := filepath.Join(req.WD, "parent/sub/dep")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Even an empty competing directory can acquire a Go file without
+			// changing any of the directories in the selected graph.
+			next, err := discover[string](t.Context(), req, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next.path != "" {
+				t.Fatal("cached a selection with an existing competing directory")
+			}
+			writeTestFile(t, filepath.Join(dir, "dep.go"), "package dep\n")
+			if readRequest[string](path) != nil {
+				t.Fatal("reused the old selection after a competing package appeared")
+			}
+		})
+	}
+}
+
 // TestWorkspaceVendorEdit checks the vendor tree above a workspace member.
 // A changed provider must invalidate generated output even without a go.mod edit.
 func TestWorkspaceVendorEdit(t *testing.T) {

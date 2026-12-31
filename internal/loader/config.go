@@ -189,10 +189,47 @@ func (in *discoveryInputs) captureReplacements(root string, replacements []*modf
 	}
 }
 
+// captureAlternatives watches the other local directories that could supply
+// an import. If one already exists, leave its module boundaries to Go.
+func (in *discoveryInputs) captureAlternatives(meta map[string]*packageMeta) bool {
+	track := func(mod, root string) bool {
+		for path, pkg := range meta {
+			if pkg.Module == nil || pkg.Module.Path == mod || !hasModulePrefix(path, mod) {
+				continue
+			}
+			dir := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(path, mod)))
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				return false
+			}
+			in.Absent = append(in.Absent, dir)
+		}
+		return true
+	}
+	for mod, main := range in.mainModules {
+		if !track(mod, main.Dir) {
+			return false
+		}
+	}
+	for mod, target := range in.replacements {
+		if target.Version == "" && !track(mod.Path, target.Path) {
+			return false
+		}
+	}
+	return true
+}
+
 // configDigest distinguishes absent files from empty files. A replacement can
 // change without affecting the length or timestamp of a module file.
 func configDigest(path string) (string, bool) {
 	digest, err := hashFileContent(path)
+	// Go can switch to vendor mode before modules.txt is written.
+	if os.IsNotExist(err) && filepath.Base(path) == "modules.txt" {
+		_, dirErr := os.Stat(filepath.Dir(path))
+		if dirErr == nil {
+			return "vendor without manifest", true
+		}
+		return "", os.IsNotExist(dirErr)
+	}
 	return digest, err == nil || os.IsNotExist(err)
 }
 

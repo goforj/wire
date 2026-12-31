@@ -149,6 +149,81 @@ func TestGenerateFromDependencySource(t *testing.T) {
 	}
 }
 
+// TestNestedModuleImport checks a module split before and after a local
+// package starts competing with a downloaded submodule.
+func TestNestedModuleImport(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	env = append(env, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	writeTestSourceFile(t, filepath.Join(root, "go.mod"), `module example.org
+go 1.25.0
+require github.com/goforj/wire v1.0.0
+require example.org/dep v1.0.0
+`)
+	writeTestSourceFile(t, filepath.Join(root, "wire.go"), strings.Replace(src, "example.org/app/consumer", "example.org/consumer", 1))
+	checkDeclarationEdit(t, root, env, ".", "Init", "", "")
+	writeTestSourceFile(t, filepath.Join(root, "dep/provider.go"), "package service\n")
+	checkDeclarationEdit(t, root, env, ".", "Init", "", "could not import example.org/dep")
+	// A separate go.mod excludes the local directory from the parent again.
+	writeTestSourceFile(t, filepath.Join(root, "dep/go.mod"), "module example.org/dep\ngo 1.25.0\n")
+	checkDeclarationEdit(t, root, env, ".", "Init", "", "")
+}
+
+// TestGOPATHVendorChange exercises a stale initializer that still compiles
+// after vendoring adds a field to a struct populated with wire.Struct.
+func TestGOPATHVendorChange(t *testing.T) {
+	gopath := t.TempDir()
+	root := filepath.Join(gopath, "src/example.org/app")
+	env := append(os.Environ(), "GO111MODULE=off", "GOPATH="+gopath, "GOENV=off", "GOWORK=off", "GOFLAGS=",
+		"WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1", "WIRE_LOADER_MODE=auto")
+	markers, err := os.ReadFile("../../wire.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestSourceFile(t, filepath.Join(gopath, "src/github.com/goforj/wire/wire.go"), string(markers))
+	writeTestSourceFile(t, filepath.Join(gopath, "src/example.org/dep/dep.go"), "package dep\ntype View struct{ Name string }\n")
+	writeTestSourceFile(t, filepath.Join(root, "wire.go"), `//go:build wireinject
+
+package app
+import (
+	"example.org/dep"
+	"github.com/goforj/wire"
+)
+// Build should populate every field of the selected View.
+func Build(name string, timeout int) dep.View {
+	wire.Build(wire.Struct(new(dep.View), "*"))
+	return dep.View{}
+}
+`)
+	generate := func() {
+		t.Helper()
+		gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 {
+			t.Fatalf("generation: %v, %+v", errs, gens)
+		}
+		if err := gens[0].Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	generate()
+	generate()
+	writeTestSourceFile(t, filepath.Join(root, "vendor/example.org/dep/dep.go"), "package dep\ntype View struct{ Name string; Timeout int }\n")
+	generate()
+	writeTestSourceFile(t, filepath.Join(root, "app_test.go"), `package app
+import "testing"
+// TestTimeout detects a silently omitted field in generated code.
+func TestTimeout(t *testing.T) {
+	if got := Build("example", 42).Timeout; got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+`)
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", ".")
+	cmd.Dir, cmd.Env = root, env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("vendored injector: %v\n%s", err, out)
+	}
+}
+
 // TestFirstInjectorError checks that a failed first run can reuse imports
 // without hiding later diagnostics or changing the repaired injector.
 func TestFirstInjectorError(t *testing.T) {

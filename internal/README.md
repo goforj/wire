@@ -10,6 +10,8 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, and vendoring can require `go list -deps` to select packages. For generation, this step requests file and import metadata without asking Go to compile the dependencies.
 
+For example, suppose your module `example.org/app` requires the submodule `example.org/app/db`. If the app also has a local `db` package, both modules could supply the same import. Wire asks Go to resolve it. If Go reports an ambiguous import, generation fails and leaves the previous injector in place.
+
 Go's directory index can reuse old build constraints if a checkout preserves file sizes and timestamps. When Go selects the project's files, Wire sets `GODEBUG=goindex=0` for that child process. Reading constraints again can slow selection. The setting leaves your shell and other Go commands unchanged.
 
 After selecting local files itself, Wire can use Go's index to resolve exact dependency paths. It treats installed Go toolchains and downloaded modules as read-only. For each local replacement, Wire independently checks the package name, files and imports against the source on disk. If they disagree, Wire asks Go to select the entire graph with indexing disabled.
@@ -37,6 +39,8 @@ Wire only caches complete generated output. If the first run finds an error in t
 If a fallback loader selects files again, Wire skips the cache write for the original selection.
 
 [inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
+
+Adding a `vendor` directory can change which packages Go selects before `vendor/modules.txt` exists. Wire also checks for new directories that could supply the same import through a workspace member or a local replacement. When two such directories exist, Wire skips the request cache. In GOPATH mode, each importer can have its own vendor search path, so Wire asks Go to select packages on every run.
 
 | Change | Next generation |
 |---|---|
