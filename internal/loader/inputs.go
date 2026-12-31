@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 )
 
@@ -40,6 +39,7 @@ type discoveryInputs struct {
 	Files  []sourceInput
 	goenv  []string
 	// Only fresh listings need these checks. Cache hits use Config.
+	mainDirs     map[string]string
 	required     map[string]string
 	replacements map[module.Version]module.Version
 }
@@ -184,192 +184,6 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 		}
 	}
 	return true
-}
-
-// captureConfig includes local replacements, the active workspace, and
-// absent files that would change Go's search if they were created.
-func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
-	config := map[string]string{}
-	in.Config = config
-	in.replacements = make(map[module.Version]module.Version)
-	if !in.captureMainModule(detectModuleRoot(req.WD)) {
-		return false
-	}
-	for dir := range modules {
-		for _, name := range []string{"go.mod", "go.sum", "vendor/modules.txt"} {
-			config[filepath.Join(dir, name)] = ""
-		}
-	}
-	// A new module between a provider and its module root can make an
-	// existing import disappear without any change in the provider directory.
-	for _, dir := range in.Dirs {
-		for parent := filepath.Dir(dir.Path); !modules[dir.Path] && !modules[parent]; parent = filepath.Dir(parent) {
-			mod := filepath.Join(parent, "go.mod")
-			if _, seen := config[mod]; seen || parent == filepath.Dir(parent) {
-				break
-			}
-			config[mod] = ""
-		}
-	}
-	env := req.Env
-	if len(env) == 0 {
-		env = os.Environ()
-	}
-	goenv := envValue(env, "GOENV")
-	if goenv == "" {
-		if dir, err := os.UserConfigDir(); err == nil {
-			goenv = filepath.Join(dir, "go", "env")
-		}
-	}
-	if goenv != "" && goenv != "off" {
-		config[goenv] = ""
-		// Indirect workspace and flag files require Go's own resolution.
-		if data, err := os.ReadFile(goenv); err == nil {
-			for line := range strings.Lines(string(data)) {
-				if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
-					return false
-				}
-				switch key, _, _ := strings.Cut(line, "="); key {
-				case "GOOS", "GOARCH", "CGO_ENABLED":
-					in.goenv = append(in.goenv, strings.TrimRight(line, "\r\n"))
-				}
-			}
-		}
-	}
-	work := envValue(env, "GOWORK")
-	if work == "" || work == "auto" {
-		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
-			work = filepath.Join(dir, "go.work")
-			config[work] = ""
-			if _, err := os.Stat(work); err == nil || dir == filepath.Dir(dir) {
-				break
-			}
-		}
-	}
-	if work != "off" && !in.captureWorkspace(work) {
-		return false
-	}
-	for path := range config {
-		digest, ok := configDigest(path)
-		if !ok {
-			return false
-		}
-		config[path] = digest
-	}
-	return true
-}
-
-// captureMainModule includes local replacements before Go selects their
-// packages. A replacement can change the version of a transitive dependency.
-func (in *discoveryInputs) captureMainModule(dir string) bool {
-	path := filepath.Join(dir, "go.mod")
-	in.Config[path] = ""
-	in.Config[filepath.Join(dir, "go.sum")] = ""
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	file, err := modfile.Parse(path, data, nil)
-	if err != nil {
-		return false
-	}
-	// Only compare direct requirements of the requesting module. Workspace
-	// siblings can legitimately require different versions.
-	if in.required == nil {
-		in.required = make(map[string]string, len(file.Require))
-		for _, req := range file.Require {
-			in.required[req.Mod.Path] = req.Mod.Version
-		}
-	}
-	in.captureReplacements(dir, file.Replace)
-	return true
-}
-
-// matchesModules catches a module switch undone before Wire fingerprints
-// the configuration. Go owns selection, so an unverifiable result stays uncached.
-func (in *discoveryInputs) matchesModules(meta map[string]*packageMeta) bool {
-	for _, pkg := range meta {
-		m := pkg.Module
-		if m == nil || m.Main {
-			continue
-		}
-		if v := in.required[m.Path]; v != "" && v != m.Version {
-			return false
-		}
-		want, ok := in.replacements[module.Version{Path: m.Path, Version: m.Version}]
-		if !ok {
-			want = in.replacements[module.Version{Path: m.Path}]
-		}
-		var got module.Version
-		if r := m.Replace; r != nil {
-			got = module.Version{Path: r.Path, Version: r.Version}
-			if r.Version == "" {
-				got.Path = filepath.Clean(r.Dir)
-			}
-		}
-		if got != want {
-			return false
-		}
-	}
-	return true
-}
-
-// captureReplacements resolves local paths from the file declaring them.
-// In workspaces Go can report the same path relative to a different root.
-func (in *discoveryInputs) captureReplacements(root string, replacements []*modfile.Replace) {
-	for _, r := range replacements {
-		target := r.New
-		if target.Version == "" {
-			target.Path = filepath.Clean(target.Path)
-			if !filepath.IsAbs(target.Path) {
-				target.Path = filepath.Join(root, target.Path)
-			}
-			in.Config[filepath.Join(target.Path, "go.mod")] = ""
-			in.Config[filepath.Join(target.Path, "go.sum")] = ""
-		}
-		in.replacements[r.Old] = target
-	}
-}
-
-// captureWorkspace includes modules outside the import graph because their
-// requirements and replacements can change which version Go selects.
-func (in *discoveryInputs) captureWorkspace(work string) bool {
-	in.Config[work] = ""
-	data, err := os.ReadFile(work)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	file, err := modfile.ParseWork(work, data, nil)
-	if err != nil {
-		return false
-	}
-	root := filepath.Dir(work)
-	in.Config[work+".sum"] = ""
-	in.Config[filepath.Join(root, "vendor", "modules.txt")] = ""
-	for _, use := range file.Use {
-		dir := use.Path
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(root, dir)
-		}
-		if !in.captureMainModule(dir) {
-			return false
-		}
-	}
-	// A wildcard in go.work supersedes even a version-specific go.mod entry.
-	for _, r := range file.Replace {
-		if r.Old.Version == "" {
-			maps.DeleteFunc(in.replacements, func(v, _ module.Version) bool { return v.Path == r.Old.Path })
-		}
-	}
-	in.captureReplacements(root, file.Replace)
-	return true
-}
-
-// configDigest distinguishes absent files from empty files. A replacement can
-// change without affecting the length or timestamp of a module file.
-func configDigest(path string) (string, bool) {
-	digest, err := hashFileContent(path)
-	return digest, err == nil || os.IsNotExist(err)
 }
 
 // selectionChanged checks for saves during discovery. Build tags can switch

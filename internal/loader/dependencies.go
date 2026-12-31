@@ -152,11 +152,11 @@ func (d *moduleImports) verify(m *goListModule) error {
 	}
 	key := m.Path + " " + m.Version
 	prefix := strings.TrimSuffix(m.GoMod, ".mod")
-	if _, err := os.Stat(prefix + ".partial"); !os.IsNotExist(err) {
-		return fmt.Errorf("incomplete download for %s", key)
-	}
 	if info, err := os.Stat(m.Dir); err != nil || !info.IsDir() {
 		return fmt.Errorf("missing module directory for %s", key)
+	}
+	if _, err := os.Stat(prefix + ".partial"); !os.IsNotExist(err) {
+		return fmt.Errorf("incomplete download for %s", key)
 	}
 	archive, err := os.ReadFile(prefix + ".ziphash")
 	if err != nil || d.sums[key] == "" || d.sums[key] != strings.TrimSpace(string(archive)) {

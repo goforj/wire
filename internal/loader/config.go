@@ -1,0 +1,236 @@
+// Copyright 2026 The Wire Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package loader
+
+import (
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
+)
+
+// captureConfig includes local replacements, the active workspace, and
+// absent files that would change Go's search if they were created.
+func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
+	config := map[string]string{}
+	in.Config = config
+	for dir := range modules {
+		config[filepath.Join(dir, "go.mod")] = ""
+		config[filepath.Join(dir, "vendor", "modules.txt")] = ""
+	}
+	// A new module between a provider and its module root can make an
+	// existing import disappear without any change in the provider directory.
+	for _, dir := range in.Dirs {
+		for parent := filepath.Dir(dir.Path); !modules[dir.Path] && !modules[parent]; parent = filepath.Dir(parent) {
+			mod := filepath.Join(parent, "go.mod")
+			if _, seen := config[mod]; seen || parent == filepath.Dir(parent) {
+				break
+			}
+			config[mod] = ""
+		}
+	}
+	env := req.Env
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	goenv := envValue(env, "GOENV")
+	if goenv == "" {
+		if dir, err := os.UserConfigDir(); err == nil {
+			goenv = filepath.Join(dir, "go", "env")
+		}
+	}
+	if goenv != "" && goenv != "off" {
+		config[goenv] = ""
+		// Indirect workspace and flag files require Go's own resolution.
+		if data, err := os.ReadFile(goenv); err == nil {
+			for line := range strings.Lines(string(data)) {
+				if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
+					return false
+				}
+				switch key, _, _ := strings.Cut(line, "="); key {
+				case "GOOS", "GOARCH", "CGO_ENABLED":
+					in.goenv = append(in.goenv, strings.TrimRight(line, "\r\n"))
+				}
+			}
+		}
+	}
+	work := envValue(env, "GOWORK")
+	if work == "" || work == "auto" {
+		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
+			work = filepath.Join(dir, "go.work")
+			config[work] = ""
+			if _, err := os.Stat(work); err == nil || dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+	if !in.captureWorkspace(work, req.WD) {
+		return false
+	}
+	for path := range config {
+		digest, ok := configDigest(path)
+		if !ok {
+			return false
+		}
+		config[path] = digest
+	}
+	return true
+}
+
+// captureWorkspace includes modules outside the import graph because their
+// requirements and replacements can change which version Go selects.
+func (in *discoveryInputs) captureWorkspace(work, wd string) bool {
+	in.mainDirs = make(map[string]string)
+	in.required = make(map[string]string)
+	in.replacements = make(map[module.Version]module.Version)
+	if work == "off" {
+		return in.captureMainModule(detectModuleRoot(wd))
+	}
+	in.Config[work] = ""
+	data, err := os.ReadFile(work)
+	if err != nil {
+		return os.IsNotExist(err) && in.captureMainModule(detectModuleRoot(wd))
+	}
+	file, err := modfile.ParseWork(work, data, nil)
+	if err != nil {
+		return false
+	}
+	root := filepath.Dir(work)
+	in.Config[work+".sum"] = ""
+	in.Config[filepath.Join(root, "vendor", "modules.txt")] = ""
+	for _, use := range file.Use {
+		dir := use.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		if !in.captureMainModule(dir) {
+			return false
+		}
+	}
+	// A wildcard in go.work supersedes even a version-specific go.mod entry.
+	for _, r := range file.Replace {
+		if r.Old.Version == "" {
+			maps.DeleteFunc(in.replacements, func(v, _ module.Version) bool { return v.Path == r.Old.Path })
+		}
+	}
+	in.captureReplacements(root, file.Replace)
+	return true
+}
+
+// captureMainModule includes local replacements before Go selects their
+// packages. A replacement can change the version of a transitive dependency.
+func (in *discoveryInputs) captureMainModule(dir string) bool {
+	path := filepath.Join(dir, "go.mod")
+	in.Config[path] = ""
+	in.Config[filepath.Join(dir, "go.sum")] = ""
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	file, err := modfile.Parse(path, data, nil)
+	if err != nil {
+		return false
+	}
+	if file.Module != nil {
+		in.mainDirs[file.Module.Mod.Path] = dir
+	}
+	// A sibling in go.work can raise the requested version.
+	for _, req := range file.Require {
+		if semver.Compare(req.Mod.Version, in.required[req.Mod.Path]) > 0 {
+			in.required[req.Mod.Path] = req.Mod.Version
+		}
+	}
+	in.captureReplacements(dir, file.Replace)
+	return true
+}
+
+// captureReplacements resolves local paths from the file declaring them.
+// In workspaces Go can report the same path relative to a different root.
+func (in *discoveryInputs) captureReplacements(root string, replacements []*modfile.Replace) {
+	for _, r := range replacements {
+		target := r.New
+		if target.Version == "" {
+			target.Path = filepath.Clean(target.Path)
+			if !filepath.IsAbs(target.Path) {
+				target.Path = filepath.Join(root, target.Path)
+			}
+			in.Config[filepath.Join(target.Path, "go.mod")] = ""
+		}
+		in.replacements[r.Old] = target
+	}
+}
+
+// configDigest distinguishes absent files from empty files. A replacement can
+// change without affecting the length or timestamp of a module file.
+func configDigest(path string) (string, bool) {
+	digest, err := hashFileContent(path)
+	return digest, err == nil || os.IsNotExist(err)
+}
+
+// matchesModules catches a module switch undone before Wire fingerprints
+// the configuration. Go can select a higher transitive version, so confirm
+// an unexpected version with the second listing instead of resolving it here.
+func (in *discoveryInputs) matchesModules(meta, previous map[string]*packageMeta) bool {
+	for path, pkg := range meta {
+		m := pkg.Module
+		if m == nil {
+			continue
+		}
+		if dir := in.mainDirs[m.Path]; m.Main || dir != "" {
+			if !m.Main || !sameModuleDir(m.Dir, dir) {
+				return false
+			}
+			continue
+		}
+		if v := in.required[m.Path]; v != "" && v != m.Version {
+			prev := previous[path]
+			if prev == nil || prev.Module == nil || prev.Module.Path != m.Path || prev.Module.Version != m.Version {
+				return false
+			}
+		}
+		if !in.replacementMatches(m) {
+			return false
+		}
+	}
+	return true
+}
+
+// replacementMatches checks the version-specific directive before the
+// wildcard. Go reports local targets relative to the active workspace.
+func (in *discoveryInputs) replacementMatches(m *goListModule) bool {
+	want, ok := in.replacements[module.Version{Path: m.Path, Version: m.Version}]
+	if !ok {
+		want = in.replacements[module.Version{Path: m.Path}]
+	}
+	if m.Replace == nil {
+		return want.Path == ""
+	}
+	if m.Replace.Version != want.Version {
+		return false
+	}
+	if want.Version == "" {
+		return sameModuleDir(m.Replace.Dir, want.Path)
+	}
+	return m.Replace.Path == want.Path
+}
+
+// sameModuleDir resolves aliases only when Go and Wire use different paths.
+func sameModuleDir(a, b string) bool {
+	return a != "" && b != "" && (a == b || canonicalLoaderPath(a) == canonicalLoaderPath(b))
+}

@@ -105,6 +105,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	if path != "" && !before.captureConfig(req, map[string]bool{detectModuleRoot(req.WD): true}) {
 		path = ""
 	}
+	var previous map[string]*packageMeta
 	for attempt := range 2 {
 		since := time.Now()
 		meta, err := listPackages(ctx, req)
@@ -124,9 +125,10 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
-		if !inputs.matchesModules(meta) || before.validate() != unchanged ||
+		if !inputs.matchesModules(meta, previous) || before.validate() != unchanged ||
 			(attempt == 0 && inputs.selectionChanged(req, since, before.Config)) {
 			before = inputs
+			previous = meta
 			continue
 		}
 		c.inputs, c.path = inputs, path
