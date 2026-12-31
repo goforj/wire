@@ -126,6 +126,20 @@ func TestToolchainDefaults(t *testing.T) {
 	}
 }
 
+// TestLinkedProjectDefaults checks that ../ in GOROOT follows the working
+// directory of the Go process even when PWD names a link to that directory.
+func TestLinkedProjectDefaults(t *testing.T) {
+	req := moduleRequest(t, ".")
+	root := filepath.Join(filepath.Dir(req.WD), "sdk")
+	link := filepath.Join(t.TempDir(), "project")
+	if err := os.Symlink(req.WD, link); err != nil {
+		t.Skip(err)
+	}
+	req.WD = link
+	req.Env = append(req.Env, "GOROOT=../sdk")
+	checkSDKChange(t, req, root)
+}
+
 // TestLinkedGoDefaults covers an SDK that has its own go.env but
 // shares its executable with another installation.
 func TestLinkedGoDefaults(t *testing.T) {

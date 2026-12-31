@@ -670,6 +670,36 @@ func TestOutputPathCollision(t *testing.T) {
 	}
 }
 
+// TestGoToolLayout distinguishes a package manager's link to a standard SDK
+// from a cross-install and a loose copy of the same executable.
+func TestGoToolLayout(t *testing.T) {
+	sdk := canonicalLoaderPath(t.TempDir())
+	tool := filepath.Join(sdk, "bin", "go")
+	writeTestFile(t, tool, "go")
+	if standardGoLayout(tool) {
+		t.Fatal("trusted a bin directory outside an SDK")
+	}
+	writeTestFile(t, filepath.Join(sdk, "pkg", "tool", "compile"), "tool")
+	if !standardGoLayout(tool) || standardGoLayout(filepath.Join(sdk, "tools", "go")) {
+		t.Fatal("expected only the standard bin directory to identify the SDK")
+	}
+	other := t.TempDir()
+	link := filepath.Join(other, "tools", "bin", "go")
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool, link); err != nil {
+		t.Skip(err)
+	}
+	if !standardGoLayout(link) {
+		t.Fatal("unnecessary query for a link to a standard SDK")
+	}
+	writeTestFile(t, filepath.Join(other, "pkg", "tool", "compile"), "tool")
+	if standardGoLayout(link) {
+		t.Fatal("ignored the SDK above the link")
+	}
+}
+
 // TestGoLauncher switches SDKs behind one executable without changing PATH.
 // Alternate roots for the same SDK keep the test independent of downloads.
 func TestGoLauncher(t *testing.T) {

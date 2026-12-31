@@ -188,7 +188,24 @@ func (c *CachedRequest[T]) usesLauncher(tool string) bool {
 		return false
 	}
 	info, err := buildinfo.ReadFile(tool)
-	return err != nil || info.Path != "cmd/go" || filepath.Base(filepath.Dir(tool)) != "bin"
+	return err != nil || info.Path != "cmd/go" || !standardGoLayout(tool)
+}
+
+// standardGoLayout keeps ordinary links fast. A loose copy of Go can use
+// a built-in SDK. A link can also find a cross-installed SDK one level
+// higher, as in bin/GOOS_GOARCH/go. Let Go resolve those cases.
+func standardGoLayout(tool string) bool {
+	if filepath.Base(filepath.Dir(tool)) != "bin" {
+		return false
+	}
+	root, resolved := goToolRoots(tool)
+	return hasGoTools(resolved) && (root == resolved || !hasGoTools(filepath.Dir(root)))
+}
+
+// hasGoTools uses the same directory marker as cmd/go's GOROOT search.
+func hasGoTools(root string) bool {
+	dir, err := os.Stat(filepath.Join(root, "pkg", "tool"))
+	return err == nil && dir.IsDir()
 }
 
 // launcherSDK checks the current project because a launcher can stay
@@ -230,7 +247,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 		return "", ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v18", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v19", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

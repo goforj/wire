@@ -137,19 +137,24 @@ func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 func (req goListRequest) sdkRoots(saved []string) []string {
 	if root := cmp.Or(envValue(saved, "GOROOT"), envValue(req.Env, "GOROOT")); root != "" {
 		if !filepath.IsAbs(root) {
-			root = filepath.Join(req.WD, root)
+			// Resolve the working directory before joining a leading "..".
+			root = filepath.Join(canonicalLoaderPath(req.WD), root)
 		}
 		return []string{root}
 	}
 	if req.tool == "" {
 		return nil
 	}
-	root := filepath.Dir(filepath.Dir(req.tool))
-	resolved := filepath.Dir(filepath.Dir(canonicalLoaderPath(req.tool)))
+	root, resolved := goToolRoots(req.tool)
 	if root == resolved {
 		return []string{root}
 	}
 	return []string{root, resolved}
+}
+
+// goToolRoots keeps the SDK around a link distinct from the SDK it points to.
+func goToolRoots(tool string) (invoked, resolved string) {
+	return filepath.Dir(filepath.Dir(tool)), filepath.Dir(filepath.Dir(canonicalLoaderPath(tool)))
 }
 
 // captureWorkspace includes modules outside the import graph because their
