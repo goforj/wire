@@ -98,15 +98,21 @@ package app
 import "github.com/goforj/wire"
 func Init() int { wire.Build(wire.Value(42)); return 0 }
 `)
-	if errs := Check(t.Context(), root, env, "", patterns); len(errs) > 0 {
-		t.Fatalf("compatible syntax after a Go upgrade: %v", errs)
-	}
-	if version.Compare(active, "go1.27") >= 0 {
-		write("release.go", "//go:build go1.27\n\npackage app\nconst Answer = 42\n")
-		if errs := Check(t.Context(), root, env, "", patterns); len(errs) > 0 {
-			t.Fatalf("compatible file selected by Go: %v", errs)
+	check := func(cache string, wantHit bool, want string) {
+		t.Helper()
+		hit := false
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			hit = hit || label == "generate.output_cache=hit"
+		})
+		got, errs := Generate(ctx, root, append(env, "WIRE_OUTPUT_CACHE="+cache), patterns, nil)
+		if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) != 0 || hit != wantHit ||
+			!bytes.Contains(got[0].Content, []byte(want)) {
+			t.Fatalf("cache=%s, hit=%t: %v, %+v", cache, hit, errs, got)
 		}
 	}
+	write("release.go", "//go:build go1.27\n\npackage app\nconst Answer = 42\n")
+	check("1", false, "func Init() int")
+	check("1", true, "func Init() int")
 	const src = `//go:build wireinject
 
 package app
@@ -141,18 +147,6 @@ func Random(src rand.Source) *rand.Rand {
 			t.Fatalf("expected both diagnostics and one rebuild hint: %s", local)
 		}
 		return
-	}
-	check := func(cache string, wantHit bool, want string) {
-		t.Helper()
-		hit := false
-		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
-			hit = hit || label == "generate.output_cache=hit"
-		})
-		got, errs := Generate(ctx, root, append(env, "WIRE_OUTPUT_CACHE="+cache), patterns, nil)
-		if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) != 0 || hit != wantHit ||
-			!bytes.Contains(got[0].Content, []byte(want)) {
-			t.Fatalf("cache=%s, hit=%t: %v, %+v", cache, hit, errs, got)
-		}
 	}
 	check("0", false, "rand.New(src)")
 	check("1", false, "rand.New(src)")

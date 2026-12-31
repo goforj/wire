@@ -2,6 +2,7 @@ package loader
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"go/ast"
 	"go/build"
@@ -200,7 +201,7 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 
 // selectionChanged checks for saves during discovery. Build tags can switch
 // the selected files even when a tool restores their original timestamps.
-func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, before map[string]string) bool {
+func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListRequest, start time.Time, before map[string]string) bool {
 	changed := func(path string) bool {
 		info, err := os.Stat(path)
 		return err != nil || !info.ModTime().Before(start)
@@ -215,6 +216,11 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 			return true
 		}
 	}
+	for _, f := range in.Files {
+		if changed(f.Path) {
+			return true
+		}
+	}
 	bc := build.Default
 	bc.BuildTags = wireBuildTags(req.Tags)
 	bc.GOOS, bc.GOARCH = in.goos, in.GOARCH
@@ -223,10 +229,24 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 	} else if bc.GOOS != runtime.GOOS || bc.GOARCH != runtime.GOARCH {
 		bc.CgoEnabled = false
 	}
+	if in.matchesBuild(bc) {
+		return false
+	}
+	// After a Go upgrade the project may select newer release tags than
+	// Wire knows. Ask the active toolchain only on a mismatch. The built-in
+	// unsafe package has no dependencies to traverse.
+	out, err := goCommand(ctx, req, "list", "-f", `{{join context.ReleaseTags " "}}`, "unsafe").Output()
+	if err != nil {
+		return true
+	}
+	bc.ReleaseTags = strings.Fields(string(out))
+	return len(bc.ReleaseTags) == 0 || !in.matchesBuild(bc)
+}
+
+// matchesBuild verifies every selected and ignored file under one build
+// context so conflicting file sets cannot be combined in a cached request.
+func (in *discoveryInputs) matchesBuild(bc build.Context) bool {
 	for _, f := range in.Files {
-		if changed(f.Path) {
-			return true
-		}
 		if !f.checkBuild {
 			continue
 		}
@@ -234,10 +254,10 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 			return io.NopCloser(bytes.NewReader(f.source)), nil
 		}
 		if match, err := bc.MatchFile(filepath.Split(f.Path)); err != nil || match != (f.Role != ignored) {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // validate reuses Go's package selection only when build inputs and package

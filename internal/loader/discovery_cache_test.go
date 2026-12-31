@@ -241,6 +241,31 @@ func TestPackageSelectionEnv(t *testing.T) {
 	}
 }
 
+// TestReleaseTagMismatch prevents caching a stale listing when the active
+// toolchain disagrees with it or cannot confirm the release tags.
+func TestReleaseTagMismatch(t *testing.T) {
+	req := moduleRequest(t, ".")
+	path := filepath.Join(req.WD, "future.go")
+	const src = "//go:build go1.99\n\npackage app\n"
+	writeTestFile(t, path, src)
+	in := discoveryInputs{
+		goos: runtime.GOOS, GOARCH: runtime.GOARCH,
+		Files: []sourceInput{{Path: path, Role: target, source: []byte(src), checkBuild: true}},
+	}
+	start := time.Now().Add(time.Hour)
+	if !in.selectionChanged(t.Context(), req, start, nil) {
+		t.Fatal("accepted a file requiring a future release")
+	}
+	req.WD = filepath.Join(req.WD, "missing")
+	if !in.selectionChanged(t.Context(), req, start, nil) {
+		t.Fatal("accepted the listing without confirming release tags")
+	}
+	in.Files[0].Role = ignored
+	if in.selectionChanged(t.Context(), req, start, nil) {
+		t.Fatal("ordinary matches should not need a Go command")
+	}
+}
+
 // TestRestoredBuildTags primes Go's directory index, then swaps the active
 // provider without changing either file's size or modification time.
 func TestRestoredBuildTags(t *testing.T) {

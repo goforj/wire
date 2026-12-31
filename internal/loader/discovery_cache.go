@@ -134,7 +134,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
 		if !inputs.matchesModules(ctx, selection, meta) || before.validate() != unchanged ||
-			inputs.selectionChanged(req, since, before.Config) {
+			inputs.selectionChanged(ctx, selection, since, before.Config) {
 			before = inputs
 			continue
 		}

@@ -190,16 +190,18 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 			}
 		}
 	}
+	stack := make([]ast.Node, 0, 16)
 	for i := 0; i < len(todo); i++ {
-		ast.Inspect(todo[i], func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name != "_" {
-				// A single receiver can have hundreds of methods. Each name
-				// needs to contribute its declarations only once.
-				decls := index[id.Name]
-				delete(index, id.Name)
-				for _, decl := range decls {
-					add(decl)
-				}
+		ast.PreorderStack(todo[i], stack, func(n ast.Node, parents []ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || len(parents) == 0 || !canReferencePackageName(id, parents[len(parents)-1]) {
+				return true
+			}
+			// A receiver can have hundreds of methods. Follow each name once.
+			decls := index[id.Name]
+			delete(index, id.Name)
+			for _, decl := range decls {
+				add(decl)
 			}
 			return true
 		})
@@ -208,6 +210,20 @@ func (l *customTypedGraphLoader) selectPublic(m *packageMeta, files []*ast.File)
 		pruneDeclarations(f, seen)
 		l.pruneImports(m, f)
 	}
+}
+
+// canReferencePackageName keeps a field, parameter or method name from
+// pulling in an unrelated declaration. In "count count" only the type matters.
+func canReferencePackageName(id *ast.Ident, parent ast.Node) bool {
+	switch p := parent.(type) {
+	case *ast.Field:
+		return p.Type == id
+	case *ast.FuncDecl:
+		return false
+	case *ast.SelectorExpr:
+		return p.X == id
+	}
+	return true
 }
 
 // pruneDeclarations keeps functions and constant blocks as a unit. A type

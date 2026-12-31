@@ -75,7 +75,7 @@ func (hidden) Read() int { return 42 }
 func TestDependencyReleaseTag(t *testing.T) {
 	for _, active := range []string{"go1.98", "go1.99"} {
 		l := sourceFixture(t)
-		l.activeGo = func() string { return active }
+		l.activeGo = func() projectGo { return projectGo{GOVERSION: active} }
 		path := l.meta["example.org/dep"].GoFiles[0]
 		writeTestFile(t, path, `//go:build go1.99
 
@@ -105,7 +105,7 @@ var Check = Box[int]{}.Map([]int{1})`},
 	} {
 		t.Run(tc.since, func(t *testing.T) {
 			l := sourceFixture(t)
-			l.activeGo = func() string { return "go1.27.5" }
+			l.activeGo = func() projectGo { return projectGo{GOVERSION: "go1.27.5"} }
 			writeTestFile(t, l.meta["example.org/dep"].GoFiles[0], "package dep\n"+tc.src+"\n")
 			writeTestFile(t, l.meta["example.org/app"].GoFiles[0], "package app\nimport \"example.org/dep\"\nvar _ = dep.Check\n")
 			err := l.checkSourceGraph()
@@ -132,8 +132,12 @@ var Check = Box[int]{}.Map([]int{1})`},
 // TestRebuildHint avoids blaming toolchain selection for ordinary type errors
 // when the project uses an older, identical or unknown Go language version.
 func TestRebuildHint(t *testing.T) {
+	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: filepath.Join(t.TempDir(), "missing")}, nil)
+	if got := l.rebuildHint(); got != "" {
+		t.Errorf("unexpected guidance after failed Go query: %s", got)
+	}
 	for _, active := range []string{"", "go1.24.0", runtime.Version(), version.Lang(runtime.Version()) + ".999"} {
-		l := customTypedGraphLoader{activeGo: func() string { return active }}
+		l := customTypedGraphLoader{activeGo: func() projectGo { return projectGo{GOVERSION: active} }}
 		if got := l.rebuildHint(); got != "" {
 			t.Errorf("active %q: unexpected %s", active, got)
 		}
@@ -145,7 +149,8 @@ func TestRebuildHint(t *testing.T) {
 func TestRebuildMessage(t *testing.T) {
 	const path = "github.com/goforj/wire/cmd/wire"
 	info := &debug.BuildInfo{Path: path, Main: debug.Module{Path: "github.com/goforj/wire", Version: "v1.5.0"}}
-	got := rebuildMessage("go1.25.1", "go1.27.5", info)
+	active := projectGo{GOVERSION: "go1.27.5"}
+	got := active.rebuildMessage("go1.25.1", info)
 	cmd := "GOTOOLCHAIN=go1.27.5 go install " + path + "@v1.5.0"
 	if runtime.GOOS == "windows" {
 		cmd = `cmd /c "set GOTOOLCHAIN=go1.27.5&& go install ` + path + `@v1.5.0"`
@@ -153,9 +158,20 @@ func TestRebuildMessage(t *testing.T) {
 	if !strings.HasSuffix(got, "\n"+cmd) {
 		t.Errorf("unexpected command: %s", got)
 	}
-	if msg := rebuildMessage("go1.25.1", "go1.27.5", nil); strings.Contains(msg, "go install") {
+	cross := projectGo{GOVERSION: "go1.27.5", GOOS: "linux", GOARCH: "amd64", GOHOSTOS: "darwin", GOHOSTARCH: "arm64"}
+	if msg := cross.rebuildMessage("go1.25.1", info); !strings.Contains(msg, "GOOS=darwin") || !strings.Contains(msg, "GOARCH=arm64") {
+		t.Errorf("command would build Wire for the target: %s", msg)
+	}
+	if msg := active.rebuildMessage("go1.25.1", nil); strings.Contains(msg, "go install") {
 		t.Errorf("unexpected command without build info: %s", msg)
 	}
+	for _, replacement := range []debug.Module{{Path: "../wire"}, {Path: "example.org/fork", Version: "v1.0.0"}} {
+		info.Main.Replace = &replacement
+		if msg := active.rebuildMessage("go1.25.1", info); strings.Contains(msg, "go install") {
+			t.Errorf("upstream command would discard %s: %s", replacement.Path, msg)
+		}
+	}
+	info.Main.Replace = nil
 	for _, tc := range []struct{ path, release, active string }{
 		{path, "(devel)", "go1.27.5"},
 		{path, "v1.5.0+dirty", "go1.27.5"},
@@ -163,7 +179,8 @@ func TestRebuildMessage(t *testing.T) {
 		{path, "v1.5.0", "go1.27.5-custom"},
 	} {
 		info.Path, info.Main.Version = tc.path, tc.release
-		if msg := rebuildMessage("go1.25.1", tc.active, info); strings.Contains(msg, "go install") {
+		active.GOVERSION = tc.active
+		if msg := active.rebuildMessage("go1.25.1", info); strings.Contains(msg, "go install") {
 			t.Errorf("unexpected command for %+v: %s", tc, msg)
 		}
 	}
@@ -309,6 +326,14 @@ func TestExternalCgoDeclarations(t *testing.T) {
 		{"unreachable type", "type unused C.int", false},
 		{"private aliases", "type (count = C.int\n size = C.size_t)", false},
 		{"private alias chain", "type count = C.int\ntype value = count", false},
+		{"field name", "type count = C.int\ntype Meter struct{ count int }", false},
+		{"parameter name", "type count = C.int\nfunc Total(count int) int", false},
+		{"receiver name", "type count = C.int\ntype Meter struct{}\nfunc (count Meter) Total() int", false},
+		{"method name", "type count = C.int\ntype Meter struct{}\nfunc (Meter) count() int", false},
+		{"selector name", "type count = C.int\ntype Meter struct{ count int }\nvar Total = Meter{}.count", false},
+		{"selector operand", "var meter struct{ count C.int }\nvar Total = meter.count", true},
+		{"field name and type", "type count = C.int\ntype Meter struct{ count count }", true},
+		{"embedded type", "type count = C.int\ntype Meter struct{ count }", true},
 		{"private instance", "type Box[T any] struct{ Value T }\ntype unused = Box[C.int]", false},
 		{"private pointer to instance", "type Pair[K, V any] struct{}\ntype unused = *Pair[int, C.int]", false},
 		{"unrelated grouped alias", "type (Public struct{}\nunused = C.int)", false},
