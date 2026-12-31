@@ -17,6 +17,7 @@ package loader
 import (
 	"bytes"
 	"fmt"
+	"go/build"
 	"io"
 	"os"
 	"path/filepath"
@@ -154,6 +155,32 @@ func TestSplitModuleSelection(t *testing.T) {
 				t.Fatalf("parent %s: %v", state, err)
 			}
 		})
+	}
+}
+
+// TestVerifyDependencyFiles checks that selective loading preserves the
+// distinction between ordinary Go files and native bindings.
+func TestVerifyDependencyFiles(t *testing.T) {
+	g := moduleGraph{build: build.Default}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lib.go")
+	writeTestFile(t, path, "package lib\n")
+	m := packageMeta{ImportPath: "example.org/lib", Dir: dir, GoFiles: []string{path}}
+	if err := g.verifyDependencyFiles(&m); err != nil {
+		t.Fatal(err)
+	}
+	for _, alter := range []func(*packageMeta){
+		func(p *packageMeta) { p.GoFiles = nil },
+		func(p *packageMeta) { p.CgoFiles = []string{"c.go"} },
+		func(p *packageMeta) { p.SwigFiles = []string{"lib.swig"} },
+		func(p *packageMeta) { p.SwigCXXFiles = []string{"lib.swigcxx"} },
+		func(p *packageMeta) { p.Dir = filepath.Join(dir, "absent") },
+	} {
+		changed := m
+		alter(&changed)
+		if err := g.verifyDependencyFiles(&changed); err == nil {
+			t.Errorf("accepted a different dependency selection: %+v", changed)
+		}
 	}
 }
 

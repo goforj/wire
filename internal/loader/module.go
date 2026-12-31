@@ -349,28 +349,8 @@ func (g *moduleGraph) walkImports(ctx context.Context, selectFiles func(*package
 	for len(g.pending) > 0 {
 		batch := g.pending
 		g.pending = nil
-		n := min(len(batch), runtime.GOMAXPROCS(0), 8)
-		errs := make([]error, n)
-		var wg sync.WaitGroup
-		for i := range n {
-			wg.Go(func() {
-				for j := i; j < len(batch); j += n {
-					if err := ctx.Err(); err != nil {
-						errs[i] = err
-						return
-					}
-					if err := selectFiles(batch[j]); err != nil {
-						errs[i] = err
-						return
-					}
-				}
-			})
-		}
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				return err
-			}
+		if err := scanPackages(ctx, batch, selectFiles); err != nil {
+			return err
 		}
 		for _, m := range batch {
 			for _, imp := range m.Imports {
@@ -378,6 +358,35 @@ func (g *moduleGraph) walkImports(ctx context.Context, selectFiles func(*package
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// scanPackages bounds concurrent filesystem work for both discovery and
+// verification. Workers only read the graph until the whole batch finishes.
+func scanPackages(ctx context.Context, batch []*packageMeta, scan func(*packageMeta) error) error {
+	n := min(len(batch), runtime.GOMAXPROCS(0), 8)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			for j := i; j < len(batch); j += n {
+				if err := ctx.Err(); err != nil {
+					errs[i] = err
+					return
+				}
+				if err := scan(batch[j]); err != nil {
+					errs[i] = err
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 	return nil

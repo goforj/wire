@@ -48,6 +48,7 @@ type discoveryInputs struct {
 	mainModules  map[string]*goListModule
 	standalone   *modfile.File
 	replacements map[module.Version]module.Version
+	launcherDeps []*packageMeta
 }
 
 type discoveryDirMeta struct {
@@ -96,6 +97,9 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 			return inputs, false
 		}
 		if m.DepOnly && !isLocalSourcePackage(root, m) {
+			if m.verifyFiles {
+				inputs.launcherDeps = append(inputs.launcherDeps, m)
+			}
 			continue
 		}
 		// Go resolves the package through its import directory. Watching only
@@ -224,13 +228,13 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 		}
 		checkTags = checkTags || f.checkBuild
 	}
-	if !checkTags {
+	if !checkTags && len(in.launcherDeps) == 0 {
 		return false
 	}
 	if bc == nil {
 		bc = req.selectedContext(ctx)
 	}
-	return bc == nil || !in.matchesBuild(*bc)
+	return bc == nil || !in.matchesBuild(ctx, *bc)
 }
 
 // selectedContext verifies the Go command's build tags against the SDK
@@ -251,6 +255,7 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 		return nil
 	}
 	active := build.Default
+	active.GOROOT = req.active.GOROOT
 	active.GOOS, active.GOARCH = req.active.GOOS, req.active.GOARCH
 	active.BuildTags = wireBuildTags(req.Tags)
 	active.ReleaseTags = strings.Fields(lines[2])
@@ -267,7 +272,14 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 
 // matchesBuild verifies every selected and ignored file under one build
 // context so conflicting file sets cannot be combined in a cached request.
-func (in *discoveryInputs) matchesBuild(bc build.Context) bool {
+func (in *discoveryInputs) matchesBuild(ctx context.Context, bc build.Context) bool {
+	if len(in.launcherDeps) > 0 {
+		g := moduleGraph{build: bc}
+		if err := scanPackages(ctx, in.launcherDeps, g.verifyDependencyFiles); err != nil {
+			debugf(ctx, "loader.discovery.dependency=%q", err)
+			return false
+		}
+	}
 	for _, f := range in.Files {
 		if !f.checkBuild {
 			continue

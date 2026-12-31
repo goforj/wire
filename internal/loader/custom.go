@@ -42,6 +42,7 @@ func (e unsupportedError) Error() string { return e.reason }
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
 	sourceChanged bool
+	verifyFiles   bool // A Go launcher chose these files outside Wire.
 	// ImportDir preserves the path Go selected when Dir resolves through a symlink.
 	ImportDir string `json:"-"`
 	// Declarations holds the checked API of a direct import on a cached edit.

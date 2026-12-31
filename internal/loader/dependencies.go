@@ -239,6 +239,21 @@ func (g *moduleGraph) dependencyFiles(m *packageMeta) error {
 	return nil
 }
 
+// verifyDependencyFiles checks file selection when a launcher can override the
+// target just for go list. Even an untagged package can use a different
+// API through an import such as syscall.
+func (g *moduleGraph) verifyDependencyFiles(m *packageMeta) error {
+	fresh := &packageMeta{ImportPath: m.ImportPath, Dir: m.Dir, Module: m.Module}
+	if err := g.dependencyFiles(fresh); err != nil {
+		return err
+	}
+	if !slices.Equal(fresh.GoFiles, m.GoFiles) || !slices.Equal(fresh.CgoFiles, m.CgoFiles) ||
+		!slices.Equal(fresh.SwigFiles, m.SwigFiles) || !slices.Equal(fresh.SwigCXXFiles, m.SwigCXXFiles) {
+		return fmt.Errorf("changed source selection for %s", m.ImportPath)
+	}
+	return nil
+}
+
 // dependencyEntries avoids opening test files and assembly while scanning the
 // standard library and downloaded modules for imports.
 func dependencyEntries(dir string) ([]fs.FileInfo, error) {

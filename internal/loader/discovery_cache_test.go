@@ -831,6 +831,59 @@ exec "$GOROOT/bin/go" "$@"
 	selectSDK(sdk, true)
 }
 
+// TestTemporarySelection covers untagged packages. A launcher may change
+// the SDK or target only for go list, between identical go env responses.
+func TestTemporarySelection(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"syscall\"\n")
+	env, err := queryGoEnv(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := useGoLauncher(t, &req, `#!/bin/sh
+set -e
+export GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-trimpath
+if [ "$1" = list ] && [ "$3" = -e ] && [ -f "$STATE/switch" ]; then
+	rm "$STATE/switch"
+	case "$SWITCH" in
+		sdk) export GOROOT="$STATE/other" ;;
+		target) export GOOS=darwin ;;
+	esac
+fi
+exec "$GOROOT/bin/go" "$@"
+`)
+	if err := os.Symlink(env.GOROOT, filepath.Join(bin, "other")); err != nil {
+		t.Skip(err)
+	}
+	req.Env = append(req.Env, "GOTOOLCHAIN=local", "GOROOT="+env.GOROOT)
+	fresh, err := goList(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fresh["syscall"]
+	for _, change := range []string{"sdk", "target"} {
+		t.Run(change, func(t *testing.T) {
+			r := req
+			r.Env = append(req.Env, "SWITCH="+change, "WIRE_CACHE_DIR="+t.TempDir())
+			writeTestFile(t, filepath.Join(bin, "switch"), "")
+			for _, hit := range []bool{false, true} {
+				c, err := discover[string](t.Context(), r, "test", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := c.snapshot.meta["syscall"]
+				if c.reused != hit || got == nil || got.ImportDir != want.ImportDir || !slices.Equal(got.GoFiles, want.GoFiles) {
+					t.Fatalf("expected original syscall files with hit=%t, got hit=%t", hit, c.reused)
+				}
+				if err := c.Store(nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestTemporaryBuildFlags simulates a launcher switching CPU features for
 // both package selection and tag verification, then restoring the original
 // value. A stale provider would otherwise survive the switch.

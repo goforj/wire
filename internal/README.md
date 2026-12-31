@@ -72,7 +72,7 @@ With a direct Go installation or a link to a standard SDK, an unchanged request 
 
 Wire tracks the SDK's `go.env` because changing `GOTOOLCHAIN` there can select a different provider. If you set `GOROOT=../go`, Wire resolves it from the physical project directory, even when you entered through a symlink.
 
-On a fresh scan, Wire uses one `go env` response for the module, toolchain, build flags, and target. Before saving the selection, Wire checks that the executable, SDK layout, and effective settings still match.
+On a fresh scan, Wire uses one `go env` response for the module, toolchain, build flags, and target. Before saving the selection, Wire checks that the executable, SDK layout, and effective settings still match. It also checks that the standard library came from that SDK. When a launcher runs `go list`, Wire verifies the dependency files against the selected target before caching them. For example, a Linux build of `syscall` exposes different constants than a macOS build.
 
 A version manager can change the Go version or set `GOFLAGS=-race` without changing the launcher on `PATH`. For a launcher or an unfamiliar SDK layout, Wire asks Go for its effective settings before each reuse. Wire compares a digest of the response so the cache can detect a change without storing the raw flags.
 

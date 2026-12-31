@@ -41,6 +41,7 @@ type goEnvironment struct {
 	GOVERSION, GOROOT, GOMOD, GOMODCACHE, GOWORK, GOOS, GOARCH string
 	CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64       string
 	digest                                                     string
+	launcher                                                   bool
 }
 
 type goListRequest struct {
@@ -163,6 +164,7 @@ func queryGoEnv(ctx context.Context, req goListRequest, launcher bool) (goEnviro
 		return goEnvironment{}, fmt.Errorf("incomplete go env response")
 	}
 	env.digest = contentDigest(out)
+	env.launcher = launcher
 	return env, nil
 }
 
@@ -291,6 +293,7 @@ func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMet
 		}
 		meta.Imports = normalizeImports(meta.Imports, meta.ImportMap)
 		canonicalizeDuration += time.Since(canonicalizeStart)
+		meta.verifyFiles = req.active.launcher
 		copyMeta := meta
 		out[meta.ImportPath] = &copyMeta
 	}

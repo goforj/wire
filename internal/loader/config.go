@@ -279,6 +279,10 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 	for _, pkg := range meta {
 		if m := pkg.Module; m != nil {
 			selected[m.Path] = m
+		} else if cmp.Or(pkg.ImportDir, pkg.Dir) != filepath.Join(req.active.GOROOT, "src", pkg.ImportPath) {
+			// In a module build, packages without a module come from Go.
+			// A launcher can switch SDKs just for the listing.
+			return false
 		}
 	}
 	unresolved := make(map[string]string)
