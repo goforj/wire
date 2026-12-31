@@ -22,8 +22,6 @@ import (
 	"go/ast"
 	"go/types"
 	"maps"
-	"os"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -124,9 +122,6 @@ func targetSizes(ctx context.Context, req PackageLoadRequest) (types.Sizes, erro
 		arch = req.Discovery.goarch
 	}
 	if arch == "" {
-		if nativeDeclarationSizes(req.Env) {
-			return types.SizesFor("gc", runtime.GOARCH), nil
-		}
 		out, err := goCommand(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOARCH").Output()
 		if err != nil {
 			return nil, fmt.Errorf("go env GOARCH: %w", err)
@@ -305,27 +300,6 @@ func (l *customTypedGraphLoader) canReuseImports(m *packageMeta) bool {
 		}
 	}
 	return true
-}
-
-// nativeDeclarationSizes avoids a go env call when Go uses host type sizes.
-func nativeDeclarationSizes(env []string) bool {
-	if len(env) == 0 {
-		env = os.Environ()
-	}
-	if arch := envValue(env, "GOARCH"); arch != "" {
-		return arch == runtime.GOARCH
-	}
-	config, ok := goEnvFile(env)
-	if !ok {
-		return false
-	}
-	if config == "off" {
-		return true
-	}
-	// Unrelated settings such as GOPRIVATE do not change type sizes. Let
-	// Go interpret architecture overrides rather than parsing its config.
-	data, err := os.ReadFile(config)
-	return os.IsNotExist(err) || err == nil && !bytes.Contains(data, []byte("GOARCH="))
 }
 
 // sourcePackages keeps every path between an injector and a Wire marker.

@@ -46,7 +46,7 @@ For a release build, Wire uses its module version as the generator identity. If 
 
 On a cache hit, Wire checks local files without holding all their contents in memory. If generation needs to read a file again, Wire checks its contents against the earlier fingerprint. A change between reads prevents Wire from caching that result.
 
-Wire uses the same target for file selection and type checking. For example, `GOARCH=386` can change which files Go selects in a dependency and the value of `unsafe.Sizeof(uintptr(0))`. Wire records the architecture with the request so an edit to the Go settings file cannot mix 32-bit declarations with 64-bit type sizes.
+Wire uses the same target for file selection and type checking. For example, `GOARCH=386` can change which files Go selects in a dependency and the value of `unsafe.Sizeof(uintptr(0))`. Wire records the architecture with the request. When no saved target is available, it asks Go for the target architecture. A version manager can select a different target from the one running Wire.
 
 If you save a file during generation, run Wire again after the save. The first run can still reflect the earlier version. Wire retries package selection once if it detects a change during discovery. If the inputs keep changing, it skips the cache write.
 
@@ -77,6 +77,8 @@ On a fresh scan, Wire uses one `go env` response for the module, toolchain, buil
 A version manager can change the Go version or set `GOFLAGS=-race` without changing the launcher on `PATH`. For a launcher or an unfamiliar SDK layout, Wire asks Go for its effective settings before each reuse. Wire compares a digest of the response so the cache can detect a change without storing the raw flags.
 
 ## Diagnostics and loader modes
+
+Wire reports Go errors in the packages you request. For example, `wire gen ./app` can generate an injector even if an imported provider package has an error. When both packages belong to the same module, `wire check ./...` includes the provider package. Run your usual Go build and tests to check the whole application.
 
 `gen`, `diff`, `check`, and `show` use the same source loader. For example, if you type `db.NewPol` instead of `db.NewPool`, the exported declarations are enough to report the typo. For `db.newPool`, Wire may need to read the package again to distinguish an unexported function from a missing one.
 

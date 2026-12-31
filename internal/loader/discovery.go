@@ -82,7 +82,7 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 // listPackages returns the build context that selected local files in process.
 // A nil context means the Go command owns file selection.
 func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, *build.Context, error) {
-	if req.SkipCompiled && ModeFromEnv(req.Env) == ModeAuto && nativeDeclarationSizes(req.Env) {
+	if req.SkipCompiled && ModeFromEnv(req.Env) == ModeAuto {
 		graph, err := listModule(ctx, req)
 		if err == nil {
 			return graph.packages, &graph.build, nil

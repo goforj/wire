@@ -250,7 +250,11 @@ func TestReleaseTagMismatch(t *testing.T) {
 	path := filepath.Join(req.WD, "future.go")
 	const src = "//go:build go1.99\n\npackage app\n"
 	writeTestFile(t, path, src)
-	req.active = goEnvironment{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
+	env, err := queryGoEnv(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.active = env
 	in := discoveryInputs{
 		Files: []sourceInput{{Path: path, Role: target, source: []byte(src), checkBuild: true}},
 	}
@@ -258,11 +262,32 @@ func TestReleaseTagMismatch(t *testing.T) {
 	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
 		t.Fatal("accepted a file requiring a future release")
 	}
+	in.Files[0].Role = ignored
+	if in.selectionChanged(t.Context(), req, nil, start, nil) {
+		t.Fatal("discarded an unchanged selection")
+	}
+	for _, change := range []func(*goEnvironment){
+		func(e *goEnvironment) { e.GOROOT = t.TempDir() },
+		func(e *goEnvironment) { e.GOARCH = "other" },
+		func(e *goEnvironment) { e.GOVERSION = "go1.99.0" },
+		func(e *goEnvironment) {
+			e.CGO_ENABLED = "0"
+			if env.CGO_ENABLED == "0" {
+				e.CGO_ENABLED = "1"
+			}
+		},
+	} {
+		req.active = env
+		change(&req.active)
+		if !in.selectionChanged(t.Context(), req, nil, start, nil) {
+			t.Error("accepted build tags from a different Go environment")
+		}
+	}
+	req.active = env
 	req.WD = filepath.Join(req.WD, "missing")
 	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
 		t.Fatal("accepted the listing without confirming release tags")
 	}
-	in.Files[0].Role = ignored
 	if in.selectionChanged(t.Context(), req, &build.Default, start, nil) {
 		t.Fatal("an in-process selection should reuse its original build context")
 	}
@@ -684,12 +709,29 @@ func TestGoToolLayout(t *testing.T) {
 	}
 }
 
-// TestGoLauncher switches SDKs behind one executable without changing PATH.
-// Alternate roots for the same SDK keep the test independent of downloads.
-func TestGoLauncher(t *testing.T) {
+// useGoLauncher isolates the launcher and its state outside the module.
+// Changing a build setting must not invalidate the package directory.
+func useGoLauncher(t *testing.T, req *goListRequest, script string) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX shell")
 	}
+	tool, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "REAL_GO="+tool, "STATE="+bin, "WIRE_CACHE_DIR="+t.TempDir())
+	return bin
+}
+
+// TestGoLauncher switches SDKs behind one executable without changing PATH.
+// Alternate roots for the same SDK keep the test independent of downloads.
+func TestGoLauncher(t *testing.T) {
 	req := moduleRequest(t, ".")
 	req.sourceOnly = true
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
@@ -702,8 +744,7 @@ func TestGoLauncher(t *testing.T) {
 	if err := os.Symlink(sdk, other); err != nil {
 		t.Skip(err)
 	}
-	bin := t.TempDir()
-	script := `#!/bin/sh
+	useGoLauncher(t, &req, `#!/bin/sh
 IFS= read -r GOROOT < .sdk || exit 1
 export GOROOT
 if [ -f .flags ]; then
@@ -718,12 +759,8 @@ if [ -f .switch ]; then
 	mv .switch .sdk
 fi
 exec "$GOROOT/bin/go" "$@"
-`
-	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "GOTOOLCHAIN=local", "WIRE_CACHE_DIR="+t.TempDir())
+`)
+	req.Env = append(req.Env, "GOTOOLCHAIN=local")
 	selectSDK := func(dir string, wantHit bool) {
 		t.Helper()
 		writeTestFile(t, filepath.Join(req.WD, ".sdk"), dir+"\n")
@@ -765,6 +802,20 @@ exec "$GOROOT/bin/go" "$@"
 	if err := os.Remove(reply); err != nil {
 		t.Fatal(err)
 	}
+	// A malformed reply on the final check must not publish the selection.
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		if label == "loader.discovery.cache_build.wall" {
+			writeTestFile(t, reply, "invalid")
+		}
+	})
+	cache, err := discover[string](ctx, req, "test", nil)
+	if err != nil || cache.path != "" {
+		t.Fatalf("expected uncached results after a failed verification: %v, %v", cache, err)
+	}
+	if err := os.Remove(reply); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(filepath.Join(req.WD, ".sdk")); err != nil {
 		t.Fatal(err)
 	}
@@ -778,6 +829,42 @@ exec "$GOROOT/bin/go" "$@"
 	selectSDK(sdk, false)
 	selectSDK(sdk, false)
 	selectSDK(sdk, true)
+}
+
+// TestTemporaryBuildFlags simulates a launcher switching CPU features for
+// both package selection and tag verification, then restoring the original
+// value. A stale provider would otherwise survive the switch.
+func TestTemporaryBuildFlags(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	old := filepath.Join(req.WD, "old.go")
+	writeTestFile(t, old, "//go:build !amd64.v2\n\npackage app\n")
+	writeTestFile(t, filepath.Join(req.WD, "new.go"), "//go:build amd64.v2\n\npackage app\n")
+	bin := useGoLauncher(t, &req, `#!/bin/sh
+set -e
+export GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-trimpath GOAMD64=v1
+if [ -f "$STATE/active" ]; then
+	export GOAMD64=v2
+	if [ "$2" = -f ]; then rm "$STATE/active"; fi
+elif [ "$3" = GOVERSION ] && [ -f "$STATE/start" ]; then
+	mv "$STATE/start" "$STATE/active"
+fi
+exec "$REAL_GO" "$@"
+`)
+	writeTestFile(t, filepath.Join(bin, "start"), "")
+	for _, hit := range []bool{false, true} {
+		c, err := discover[string](t.Context(), req, "test", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := c.snapshot.meta["example.org/app"]
+		if c.reused != hit || app == nil || !slices.Equal(app.GoFiles, []string{old}) {
+			t.Fatalf("expected original provider with hit=%t, got hit=%t, package %+v", hit, c.reused, app)
+		}
+		if err := c.Store(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestModuleEnvironmentSnapshot makes the Go command unavailable after

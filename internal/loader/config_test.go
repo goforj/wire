@@ -815,9 +815,6 @@ func TestRequestGoEnv(t *testing.T) {
 	}
 	for _, arch := range []string{"amd64", "arm64", "amd64"} {
 		writeTestFile(t, config, "GOARCH="+arch+"\n")
-		if nativeDeclarationSizes(req.Env) && arch != runtime.GOARCH {
-			t.Errorf("accepted host sizes for %s from the caller's settings", arch)
-		}
 		meta, err := runGoList(t.Context(), req)
 		got := meta["example.org/app"]
 		want := filepath.Join(req.WD, "app_"+arch+".go")

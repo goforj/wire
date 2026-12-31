@@ -8,6 +8,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/version"
 	"io"
 	"maps"
 	"os"
@@ -226,27 +227,42 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 	if !checkTags {
 		return false
 	}
-	if bc != nil {
-		return !in.matchesBuild(*bc)
+	if bc == nil {
+		bc = req.selectedContext(ctx)
 	}
-	// Across toolchains, a save can leave a stale selection that happens
-	// to match Wire's own tags. Always verify it with Go's active tags.
-	// The built-in unsafe package has no dependencies to traverse.
-	const format = `{{join context.ReleaseTags " "}}
+	return bc == nil || !in.matchesBuild(*bc)
+}
+
+// selectedContext verifies the Go command's build tags against the SDK
+// and target used for discovery. The built-in unsafe package has no
+// imports, so Go can report this context without traversing the graph.
+func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
+	const format = `{{context.GOROOT}}
+{{context.GOOS}}/{{context.GOARCH}}
+{{join context.ReleaseTags " "}}
 {{join context.ToolTags " "}}
 {{context.CgoEnabled}}`
 	out, err := goCommand(ctx, req, "list", "-f", format, "unsafe").Output()
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if err != nil || len(lines) != 3 {
-		return true
+	if err != nil || len(lines) != 5 {
+		return nil
+	}
+	if lines[0] != req.active.GOROOT || lines[1] != req.active.GOOS+"/"+req.active.GOARCH {
+		return nil
 	}
 	active := build.Default
 	active.GOOS, active.GOARCH = req.active.GOOS, req.active.GOARCH
 	active.BuildTags = wireBuildTags(req.Tags)
-	active.ReleaseTags = strings.Fields(lines[0])
-	active.ToolTags = strings.Fields(lines[1])
-	active.CgoEnabled, err = strconv.ParseBool(lines[2])
-	return err != nil || !in.matchesBuild(active)
+	active.ReleaseTags = strings.Fields(lines[2])
+	if n := len(active.ReleaseTags); n == 0 || active.ReleaseTags[n-1] != version.Lang(req.active.GOVERSION) {
+		return nil
+	}
+	active.ToolTags = strings.Fields(lines[3])
+	active.CgoEnabled, err = strconv.ParseBool(lines[4])
+	if err != nil || active.CgoEnabled != (req.active.CGO_ENABLED == "1") {
+		return nil
+	}
+	return &active
 }
 
 // matchesBuild verifies every selected and ignored file under one build

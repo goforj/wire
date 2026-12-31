@@ -141,11 +141,17 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if !ok {
 			return c, nil
 		}
-		// On a suspected edit, bracket a second listing with the full set of
-		// input hashes. If those also change, leave this request uncached.
+		// Check the environment between listing packages and verifying
+		// their tags. Otherwise a temporary SDK switch can affect both
+		// commands and still leave the original settings in place.
+		current, err := queryGoEnv(ctx, req, launcher)
+		if err != nil {
+			return c, nil
+		}
 		if !inputs.matchesModules(ctx, selection, meta) ||
 			before.validate() != unchanged ||
-			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) {
+			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) ||
+			current.digest != req.active.digest {
 			before = inputs
 			continue
 		}
@@ -154,9 +160,6 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		inputs.SameGoVersion = buildContext != nil
 		// A switch during discovery must not be saved under either version.
 		if key, _ := requestCachePath(req, generator, options); key != path {
-			return c, nil
-		}
-		if current, err := queryGoEnv(ctx, req, launcher); err != nil || current.digest != req.active.digest {
 			return c, nil
 		}
 		if launcher {
@@ -255,7 +258,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v21", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v22", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

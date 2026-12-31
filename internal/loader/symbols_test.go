@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -82,24 +81,44 @@ func TestDeclarationTargetSizes(t *testing.T) {
 	if _, err := targetSizes(t.Context(), req); err == nil || !strings.Contains(err.Error(), "unsupported target architecture") {
 		t.Fatalf("unexpected target error: %v", err)
 	}
-	config := filepath.Join(t.TempDir(), "goenv")
-	writeTestFile(t, config, "GOPRIVATE=example.org\n")
-	override := config + ".arch"
-	writeTestFile(t, override, "GOPRIVATE=example.org\nGOARCH=386\n")
-	for _, tc := range []struct {
-		env  []string
-		want bool
-	}{
-		{[]string{"GOENV=off"}, true},
-		{[]string{"GOENV=custom"}, false},
-		{[]string{"GOENV=" + config}, true},
-		{[]string{"GOENV=" + override}, false},
-		{[]string{"GOENV=" + override, "GOARCH=" + runtime.GOARCH}, true},
-		{[]string{"GOARCH=" + runtime.GOARCH}, true},
-		{[]string{"GOARCH=other", "GOENV=off"}, false},
-	} {
-		if got := nativeDeclarationSizes(tc.env); got != tc.want {
-			t.Errorf("%v: got %t, want %t", tc.env, got, tc.want)
+	req = PackageLoadRequest{WD: filepath.Join(t.TempDir(), "missing")}
+	if _, err := targetSizes(t.Context(), req); err == nil || !strings.Contains(err.Error(), "go env GOARCH") {
+		t.Fatalf("missing target settings: %v", err)
+	}
+}
+
+// TestLauncherTargetSizes checks a 32-bit target that only the launcher
+// knows about. Disabling the cache must not change the provider's type.
+func TestLauncherTargetSizes(t *testing.T) {
+	req := moduleRequest(t, ".")
+	useGoLauncher(t, &req, `#!/bin/sh
+export GOOS=linux GOARCH=386 CGO_ENABLED=0
+exec "$REAL_GO" "$@"
+`)
+	const dep = "example.org/app/provider"
+	src := filepath.Join(req.WD, "provider", "types.go")
+	writeTestFile(t, src, "package provider\nimport \"unsafe\"\ntype Value [unsafe.Sizeof(uintptr(0))]byte\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport \""+dep+"\"\nvar _ [4]byte = provider.Value{}\n")
+	load := func(fresh bool) *PackageLoadResult {
+		t.Helper()
+		got, err := LoadPackages(t.Context(), PackageLoadRequest{
+			WD: req.WD, Env: req.Env, Patterns: req.Patterns, LoaderMode: ModeAuto, FreshDiscovery: fresh,
+		})
+		if err != nil || len(got.Packages) != 1 {
+			t.Fatalf("fresh=%t: %v, %+v", fresh, err, got)
+		}
+		return got
+	}
+	for _, fresh := range []bool{false, false, true} {
+		if issues := load(fresh).Packages[0].Errors; len(issues) != 0 {
+			t.Fatalf("fresh=%t: wrong type sizes: %v", fresh, issues)
+		}
+	}
+	writeTestFile(t, src, "package provider\nconst Size uint = 1 << 40\ntype Value [Size % 3]byte\n")
+	for _, fresh := range []bool{false, true} {
+		pkg := load(fresh).Packages[0].Imports[dep]
+		if pkg == nil || len(pkg.Errors) == 0 || !strings.Contains(pkg.Errors[0].Msg, "overflows") {
+			t.Fatalf("fresh=%t: missing 32-bit overflow in %v", fresh, pkg)
 		}
 	}
 }
