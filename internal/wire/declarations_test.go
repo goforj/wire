@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +77,170 @@ func TestEmptyWildcard(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestGoUpgrade runs an older binary with a newer project toolchain in CI.
+// Go 1.27 added a generic method to rand.Rand without changing rand.New.
+func TestGoUpgrade(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	patterns := []string{"."}
+	goEnv := exec.CommandContext(t.Context(), "go", "env", "GOVERSION")
+	goEnv.Dir, goEnv.Env = root, env
+	out, err := goEnv.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := strings.TrimSpace(string(out))
+	write("wire.go", `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() int { wire.Build(wire.Value(42)); return 0 }
+`)
+	if errs := Check(t.Context(), root, env, "", patterns); len(errs) > 0 {
+		t.Fatalf("compatible syntax after a Go upgrade: %v", errs)
+	}
+	if version.Compare(active, "go1.27") >= 0 {
+		write("release.go", "//go:build go1.27\n\npackage app\nconst Answer = 42\n")
+		if errs := Check(t.Context(), root, env, "", patterns); len(errs) > 0 {
+			t.Fatalf("compatible file selected by Go: %v", errs)
+		}
+	}
+	const src = `//go:build wireinject
+
+package app
+
+import (
+	"math/rand/v2"
+
+	"github.com/goforj/wire"
+)
+
+func Random(src rand.Source) *rand.Rand {
+	wire.Build(rand.New)
+	return nil
+}
+`
+	write("wire.go", src)
+	if version.Compare(active, "go1.27") >= 0 && version.Compare(runtime.Version(), "go1.27") < 0 {
+		got, errs := Generate(t.Context(), root, env, patterns, nil)
+		if len(got) != 0 || len(errs) != 1 {
+			t.Fatalf("expected an error before generation: %+v, %v", got, errs)
+		}
+		for _, want := range []string{".go:", runtime.Version(), active, "rebuild Wire"} {
+			if !strings.Contains(errs[0].Error(), want) {
+				t.Errorf("missing %q in %v", want, errs)
+			}
+		}
+		for _, name := range []string{"wire.go", "sub/local.go"} {
+			write(name, "//go:build go1.27\n\npackage app\ntype Box struct{}\nfunc (Box) Map[T any](v T) T { return v }\n")
+		}
+		local := fmt.Sprint(Check(t.Context(), root, env, "", []string{"./..."}))
+		if !strings.Contains(local, "wire.go:5:") || !strings.Contains(local, "local.go:5:") || strings.Count(local, "rebuild Wire") != 1 {
+			t.Fatalf("expected both diagnostics and one rebuild hint: %s", local)
+		}
+		return
+	}
+	check := func(cache string, wantHit bool, want string) {
+		t.Helper()
+		hit := false
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			hit = hit || label == "generate.output_cache=hit"
+		})
+		got, errs := Generate(ctx, root, append(env, "WIRE_OUTPUT_CACHE="+cache), patterns, nil)
+		if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) != 0 || hit != wantHit ||
+			!bytes.Contains(got[0].Content, []byte(want)) {
+			t.Fatalf("cache=%s, hit=%t: %v, %+v", cache, hit, errs, got)
+		}
+	}
+	check("0", false, "rand.New(src)")
+	check("1", false, "rand.New(src)")
+	check("1", true, "rand.New(src)")
+	write("wire.go", src+"func Seed() uint64 { wire.Build(rand.Uint64); return 0 }\n")
+	check("1", false, "rand.Uint64()")
+	write("wire.go", src)
+	check("1", false, "rand.New(src)")
+	write("invalid.go", "package app\nvar _ int = false\n")
+	if errs := Check(t.Context(), root, env, "", patterns); len(errs) != 1 || !strings.Contains(errs[0].Error(), "invalid.go:2:") {
+		t.Fatalf("lost local type error: %v", errs)
+	}
+}
+
+// TestRootsContainingOnlyTests preserves valid sibling injectors when a pattern also
+// selects a package containing only internal or external tests.
+func TestRootsContainingOnlyTests(t *testing.T) {
+	for _, name := range []string{"integration", "integration_test"} {
+		t.Run(name, func(t *testing.T) {
+			root, write := declarationFixture(t)
+			env := declarationCacheEnv(t)
+			write("integration/service_test.go", "package "+name+"\n")
+			write("service/wire.go", `//go:build wireinject
+
+package service
+
+import "github.com/goforj/wire"
+
+func Init() int { wire.Build(wire.Value(42)); return 0 }
+`)
+			all := []string{"./..."}
+			for range 2 {
+				for _, patterns := range [][]string{all, {"./integration"}} {
+					if errs := Check(t.Context(), root, env, "", patterns); len(errs) != 0 {
+						t.Fatalf("check %v: %v", patterns, errs)
+					}
+				}
+				info, errs := Load(t.Context(), root, env, "", all)
+				if len(errs) != 0 || len(info.Injectors) != 1 {
+					t.Fatalf("show: %v, %v", info, errs)
+				}
+				got, errs := Generate(t.Context(), root, env, all, nil)
+				if len(errs) != 0 || len(got) != 2 {
+					t.Fatalf("generate: %v, %v", got, errs)
+				}
+				if len(got[0].Errs) != 1 || !strings.Contains(got[0].Errs[0].Error(), "no files to derive output directory") ||
+					len(got[1].Errs) != 0 || !bytes.Contains(got[1].Content, []byte("func Init() int")) {
+					t.Fatalf("expected a test-only package error and a generated sibling, got %+v", got)
+				}
+			}
+			write("service/bad.go", "package service\nimport _ \"example.com/di/integration\"\n")
+			if errs := Check(t.Context(), root, env, "", all); len(errs) == 0 {
+				t.Fatal("test-only package accepted as an import")
+			}
+		})
+	}
+}
+
+// TestPackageSelectionAfterTestEdits keeps explicit roots in sync with the
+// tests that give an otherwise empty directory its package name.
+func TestPackageSelectionAfterTestEdits(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	write("service/service.go", "package service\n")
+	write("integration/x_test.go", "package integration\n")
+	patterns := []string{"./service", "./integration"}
+	check := func(wantError bool) {
+		t.Helper()
+		errs := Check(t.Context(), root, env, "", patterns)
+		if (len(errs) != 0) != wantError {
+			t.Fatalf("want error=%t, got %v", wantError, errs)
+		}
+	}
+	check(false)
+	write("integration/y_test.go", "package unrelated\n")
+	check(true)
+	write("integration/y_test.go", "package integration_test\n")
+	check(false)
+	write("integration/y_test.go", "package unrelated\n")
+	check(true)
+	write("integration/y_test.go", "package integration\n")
+	check(false)
+	for _, name := range []string{"x_test.go", "y_test.go"} {
+		if err := os.Remove(filepath.Join(root, "integration", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(true)
 }
 
 // TestMixedWildcardRoots checks each requested directory independently. An

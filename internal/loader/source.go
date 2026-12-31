@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/scanner"
 	"go/types"
 	"runtime"
 	"slices"
@@ -78,6 +79,12 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 	// Keep the original selection intact until all workers succeed.
 	for _, n := range g.nodes {
 		if n.err != nil {
+			switch n.err.(type) {
+			case scanner.ErrorList, types.Error:
+				if hint := l.rebuildHint(); hint != "" {
+					return fmt.Errorf("%w\n%s", n.err, hint)
+				}
+			}
 			return n.err
 		}
 	}
@@ -88,7 +95,9 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 			l.stats.recordSource(n)
 		}
 		if !n.full && !n.direct {
-			delete(l.meta, path)
+			if n.meta.DepOnly {
+				delete(l.meta, path)
+			}
 			continue
 		}
 		n.meta.Declarations = n.declarations

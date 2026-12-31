@@ -467,7 +467,8 @@ func statDiscoveryDir(path string, recursive bool) (discoveryDirMeta, bool) {
 		case isSWIGFile(name):
 			// A new binding can add Go declarations without a .go edit.
 			return m, false
-		case name == "go.mod", strings.HasSuffix(name, ".go") && (recursive || !strings.HasSuffix(name, "_test.go")):
+		case name == "go.mod", strings.HasSuffix(name, ".go"):
+			// Even an explicit package can be defined by a test file alone.
 			m.Entries = append(m.Entries, name)
 		}
 	}

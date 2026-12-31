@@ -22,14 +22,17 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"go/version"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/mod/semver"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -84,6 +87,7 @@ type goListError struct {
 }
 
 type customTypedGraphLoader struct {
+	activeGo         func() string
 	discovery        *DiscoverySnapshot
 	source           map[string]bool
 	sizes            types.Sizes
@@ -207,6 +211,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	}
 	start = time.Now()
 	roots := make([]*packages.Package, 0, len(paths))
+	hinted := false
 	for _, path := range paths {
 		// Cached ordinary roots still need an output slot for wildcards.
 		if declarations && !l.source[path] {
@@ -216,6 +221,15 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		root, err := l.loadPackage(path)
 		if err != nil {
 			return nil, err
+		}
+		if declarations && !hinted && len(root.Errors) > 0 {
+			first := &root.Errors[0]
+			if first.Kind == packages.ParseError || first.Kind == packages.TypeError {
+				hinted = true
+				if hint := l.rebuildHint(); hint != "" {
+					first.Msg += "\n" + hint
+				}
+			}
 		}
 		roots = append(roots, root)
 	}
@@ -478,6 +492,18 @@ func (l *customTypedGraphLoader) checkFiles(path string, checker *types.Checker,
 			err = unsupportedError{reason: fmt.Sprintf("typecheck panic in %s: %v", path, r)}
 		}
 	}()
+	// Go can select a file by a newer release tag even when the embedded
+	// checker understands all its declarations. Still check the source itself.
+	if l.source != nil {
+		for _, file := range files {
+			if file.GoVersion == "" || version.Compare(file.GoVersion, runtime.Version()) <= 0 {
+				continue
+			}
+			if version.Compare(file.GoVersion, l.activeGo()) <= 0 {
+				file.GoVersion = ""
+			}
+		}
+	}
 	return checker.Files(files)
 }
 
@@ -900,6 +926,15 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 		req.Fset = token.NewFileSet()
 	}
 	return &customTypedGraphLoader{
+		// Most requests never need a version query. Dependency workers
+		// that encounter newer release tags share the same answer.
+		activeGo: sync.OnceValue(func() string {
+			out, err := goCommand(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOVERSION").Output()
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(out))
+		}),
 		sizes:            types.SizesFor("gc", runtime.GOARCH),
 		discovery:        req.Discovery,
 		workspace:        detectModuleRoot(req.WD),
@@ -915,6 +950,33 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 		isLocalCache:     make(map[string]bool),
 		artifactPrefetch: make(map[string]artifactPrefetchEntry),
 	}
+}
+
+// rebuildHint distinguishes the checker linked into Wire from the Go command
+// selected by the project. Patch releases share a language version.
+func (l *customTypedGraphLoader) rebuildHint() string {
+	active := l.activeGo()
+	if version.Compare(version.Lang(active), version.Lang(runtime.Version())) <= 0 {
+		return ""
+	}
+	info, _ := debug.ReadBuildInfo()
+	return rebuildMessage(runtime.Version(), active, info)
+}
+
+// rebuildMessage pins the installed release so rebuilding Wire with a newer
+// compiler cannot silently change which generator the project uses.
+func rebuildMessage(built, active string, info *debug.BuildInfo) string {
+	msg := fmt.Sprintf("Wire was built with %s. This project uses %s.\nFor newer Go syntax, rebuild Wire with the project's toolchain.", built, active)
+	const command = "github.com/goforj/wire/cmd/wire"
+	if info == nil || info.Path != command || !semver.IsValid(info.Main.Version) ||
+		strings.HasSuffix(info.Main.Version, "+dirty") || strings.Contains(active, "-") {
+		return msg
+	}
+	install := "go install " + command + "@" + info.Main.Version
+	if runtime.GOOS == "windows" {
+		return msg + "\n" + `cmd /c "set GOTOOLCHAIN=` + active + "&& " + install + `"`
+	}
+	return msg + "\nGOTOOLCHAIN=" + active + " " + install
 }
 
 func packageStub(fset *token.FileSet, meta *packageMeta) *packages.Package {

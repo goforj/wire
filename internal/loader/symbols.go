@@ -329,6 +329,11 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required, ch
 		if path == "unsafe" {
 			continue
 		}
+		// Go can match a package containing only tests. Keep its result
+		// slot without letting it satisfy a non-test import.
+		if !m.DepOnly && m.Error == nil && m.Name != "" && len(m.GoFiles) == 0 && !m.needsGeneratedGo() {
+			continue
+		}
 		local := isLocalSourcePackage(workspace, m)
 		if (!checked[path] && (local || !m.DepOnly)) || packageImportsWire(m) || m.sourceChanged || required[path] {
 			source[path] = true

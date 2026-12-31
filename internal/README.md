@@ -10,6 +10,8 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.
 
+A directory containing only `_test.go` files can match `./...`. It contributes no injectors to `check` or `show`. As on previous releases, `gen` reports that it cannot determine an output directory for that package and still writes valid sibling injectors. Target the injector directory to avoid that diagnostic.
+
 For a cross-build, Wire checks the target against the active toolchain's list of platforms. It runs `go tool dist list -broken` because Go recognizes the platform name even when a port has known build failures. A native build skips this query.
 
 For example, suppose your module `example.org/app` requires the submodule `example.org/app/db`. If the app also has a local `db` package, both modules could supply the same import. Wire asks Go to resolve it. If Go reports an ambiguous import, generation fails and leaves the previous injector in place.
@@ -23,6 +25,10 @@ After selecting local files itself, Wire can use Go's index to resolve exact dep
 [source.go](./loader/source.go) schedules each required package once and shares its types across importers. For example, if an injector imports `time` and a provider returns an alias of `time.Time`, both references must resolve to the same type.
 
 [outline.go](./loader/outline.go) parses dependency source and keeps exported declarations, their methods, and the private declarations they need. Wire can skip type-checking an import used only in a dependency function body. [Go's type checker](./loader/custom.go) checks local packages, including function bodies. Wire keeps the syntax trees for injectors and provider sets so it can read expressions such as `wire.NewSet`.
+
+Wire uses the Go parser and type checker it was built with. After you upgrade Go, a dependency or even the standard library can use syntax that an older Wire binary cannot read. Wire keeps the original diagnostic and shows both Go versions. For a versioned install, it also prints a command to rebuild the same Wire version with the project's Go toolchain.
+
+If your project already declares Wire as a [Go tool](https://go.dev/ref/mod#go-mod-file-tool), run `go tool wire diff .` from the injector directory. Go builds the project's chosen version of Wire with its active toolchain.
 
 An imported package can define a provider set or re-export one from another module. For a variable such as `var New = service.New`, the type alone cannot tell Wire which constructor to call. Wire reads the initializer and follows it back to the original function or provider set.
 
