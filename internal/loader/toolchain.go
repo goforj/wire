@@ -83,6 +83,9 @@ func (l *customTypedGraphLoader) addRebuildHint(roots []*packages.Package) {
 // rebuildHint distinguishes the checker linked into Wire from the Go command
 // selected by the project. Patch releases share a language version.
 func (l *customTypedGraphLoader) rebuildHint() string {
+	if l.discovery != nil && l.discovery.sameGoVersion {
+		return ""
+	}
 	active := l.activeGo()
 	if version.Compare(version.Lang(active.GOVERSION), version.Lang(runtime.Version())) <= 0 {
 		return ""

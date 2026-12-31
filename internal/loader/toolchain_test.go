@@ -85,6 +85,40 @@ var Check = Box[int]{}.Map([]int{1})`},
 	}
 }
 
+// TestRebuildHintSelection checks that an error only starts Go when the
+// validated selection cannot confirm which toolchain chose the files.
+func TestRebuildHintSelection(t *testing.T) {
+	r := moduleRequest(t, ".")
+	writeTestFile(t, filepath.Join(r.WD, "app.go"), "package app\n")
+	r.Env = append(r.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	r.sourceOnly = true
+	for _, flags := range []string{"", "-trimpath"} {
+		r.Env = append(r.Env, "GOFLAGS="+flags)
+		// The module scan verifies the Go version. With -trimpath, Go selects the files.
+		wantQuery := flags != ""
+		for _, repeat := range []bool{false, true} {
+			cache, err := discover[string](t.Context(), r, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cache.reused != repeat {
+				t.Fatalf("flags %q, repeat %v: reused %v", flags, repeat, cache.reused)
+			}
+			queried := false
+			loader := customTypedGraphLoader{discovery: cache.Discovery(), activeGo: func() projectGo {
+				queried = true
+				return projectGo{GOVERSION: runtime.Version()}
+			}}
+			if hint := loader.rebuildHint(); hint != "" || queried != wantQuery {
+				t.Fatalf("flags %q, repeat %v: queried %v, hint %q", flags, repeat, queried, hint)
+			}
+			if err := cache.Store(nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // TestRebuildHint avoids blaming toolchain selection for ordinary type errors
 // when the project uses an older, identical or unknown Go language version.
 func TestRebuildHint(t *testing.T) {

@@ -35,12 +35,13 @@ const (
 )
 
 type discoveryInputs struct {
-	Config map[string]string
-	Links  map[string]string
-	Absent []string
-	Dirs   []discoveryDirMeta
-	Files  []sourceInput
-	GOARCH string
+	Config        map[string]string
+	Links         map[string]string
+	Absent        []string
+	Dirs          []discoveryDirMeta
+	Files         []sourceInput
+	GOARCH        string
+	SameGoVersion bool
 	// Only fresh listings need these checks. Cache hits use Config.
 	goos         string
 	cgoEnabled   string

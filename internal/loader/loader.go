@@ -48,14 +48,15 @@ const (
 
 // DiscoverySnapshot keeps Go's package selection consistent across loading paths.
 type DiscoverySnapshot struct {
-	meta         map[string]*packageMeta
-	goarch       string
-	sources      map[string]checkedSource
-	localTypes   declarationBundle
-	typesUpdated bool
-	cacheTypes   bool
-	sourceOnly   bool
-	stale        atomic.Bool
+	meta          map[string]*packageMeta
+	goarch        string
+	sameGoVersion bool
+	sources       map[string]checkedSource
+	localTypes    declarationBundle
+	typesUpdated  bool
+	cacheTypes    bool
+	sourceOnly    bool
+	stale         atomic.Bool
 }
 
 // PackageLoadRequest describes one set of targets and their build environment.

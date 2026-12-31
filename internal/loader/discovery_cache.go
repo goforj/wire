@@ -39,6 +39,7 @@ type checkedSource struct {
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 	c.snapshot.cacheTypes = c.path != ""
 	c.snapshot.goarch = c.inputs.GOARCH
+	c.snapshot.sameGoVersion = c.inputs.SameGoVersion
 	if c.snapshot.cacheTypes && c.snapshot.sources == nil {
 		c.snapshot.sources = make(map[string]checkedSource, len(c.inputs.Files))
 		for _, f := range c.inputs.Files {
@@ -138,6 +139,9 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 			before = inputs
 			continue
 		}
+		// Local selection requires the project and Wire to use the same Go
+		// version. A validated repeat can reuse that fact on a type error.
+		inputs.SameGoVersion = buildContext != nil
 		c.inputs, c.path = inputs, path
 		break
 	}
