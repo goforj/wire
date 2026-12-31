@@ -202,10 +202,11 @@ func TestReplacementMetadata(t *testing.T) {
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
 	writeTestFile(t, filepath.Join(req.WD, "replacement/go.mod"), "module example.org/lib\ngo 1.25.0\n")
 	writeTestFile(t, filepath.Join(req.WD, "replacement/lib.go"), "package lib\n")
-	meta, err := listModule(t.Context(), req)
+	graph, err := listModule(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	meta := graph.packages
 	m := meta["example.org/lib"]
 	if m == nil || m.Module == nil || m.Module.Replace == nil || m.Export != "" || len(m.GoFiles) != 1 {
 		t.Fatalf("replacement: %+v", m)

@@ -67,8 +67,8 @@ func cacheGeneration(ctx context.Context, cache *loader.CachedRequest[GenerateRe
 // generatorIdentity avoids reading a development binary once per package.
 var generatorIdentity = sync.OnceValues(func() (string, error) {
 	info, _ := debug.ReadBuildInfo()
-	if version := generatorVersion(info); version != "" {
-		return version, nil
+	if version := loader.GeneratorVersion(info); version != "" {
+		return info.Main.Path + "@" + version, nil
 	}
 	// Local rebuilds can share a module version even when generated code changes.
 	path, err := os.Executable()
@@ -77,18 +77,6 @@ var generatorIdentity = sync.OnceValues(func() (string, error) {
 	}
 	return executableIdentity(path)
 })
-
-// generatorVersion returns an empty string when module metadata cannot distinguish local builds.
-func generatorVersion(info *debug.BuildInfo) string {
-	if info == nil {
-		return ""
-	}
-	version := info.Main.Version
-	if version == "" || version == "(devel)" || strings.HasSuffix(version, "+dirty") {
-		return ""
-	}
-	return info.Main.Path + "@" + version
-}
 
 // executableIdentity separates unversioned builds without depending on the installation path.
 func executableIdentity(path string) (string, error) {

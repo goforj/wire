@@ -78,7 +78,7 @@ jobs:
           go test ./_tutorial
 
       - name: Check a Go 1.25 binary with Go 1.27 active
-        run: go test -count=1 -run '^TestGoUpgrade$' -exec 'env GOTOOLCHAIN=go1.27.5' ./internal/wire
+        run: go test -count=1 -run '^(TestGoUpgrade|TestDiscoveryDuringSave)$' -exec 'env GOTOOLCHAIN=go1.27.5' ./internal/loader ./internal/wire
 
   codecov:
     runs-on: ubuntu-latest

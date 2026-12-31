@@ -83,15 +83,29 @@ func checkDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadR
 	if err != nil {
 		return nil, err
 	}
-	for _, m := range meta {
+	if err := prepareNativeSources(meta); err != nil {
+		return nil, err
+	}
+	r.Discovery = &DiscoverySnapshot{meta: meta}
+	return loadPackagesCustom(ctx, r, true)
+}
+
+// prepareNativeSources reports Go's original build failure before a dependent
+// package can obscure it with a missing generated file.
+func prepareNativeSources(meta map[string]*packageMeta) error {
+	paths := slices.Sorted(maps.Keys(meta))
+	for _, path := range paths {
+		if m := meta[path]; m.needsGeneratedGo() && m.Error != nil {
+			return m.Error.diagnostic()
+		}
+	}
+	for _, path := range paths {
+		m := meta[path]
 		if !m.needsGeneratedGo() {
 			continue
 		}
-		if m.Error != nil {
-			return nil, m.Error.diagnostic()
-		}
 		if len(m.CompiledGoFiles) == 0 {
-			return nil, fmt.Errorf("missing generated Go source for %s", m.ImportPath)
+			return fmt.Errorf("missing generated Go source for %s", m.ImportPath)
 		}
 		// Keep the original directory for wire_gen.go. Only the checker
 		// reads CompiledGoFiles, where cgo has already replaced import "C".
@@ -99,8 +113,7 @@ func checkDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadR
 		m.CgoFiles, m.SwigFiles, m.SwigCXXFiles = nil, nil, nil
 		m.Imports = slices.DeleteFunc(m.Imports, func(path string) bool { return path == "C" })
 	}
-	r.Discovery = &DiscoverySnapshot{meta: meta}
-	return loadPackagesCustom(ctx, r, true)
+	return nil
 }
 
 // targetSizes reuses the selected architecture because rereading GOENV

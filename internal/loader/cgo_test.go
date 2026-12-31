@@ -42,6 +42,22 @@ func TestSWIGSelection(t *testing.T) {
 	}
 }
 
+// TestNativeBuildDiagnostic keeps the compiler failure visible even when
+// another package is missing its generated bindings as a result.
+func TestNativeBuildDiagnostic(t *testing.T) {
+	meta := map[string]*packageMeta{
+		"example.org/lib": {ImportPath: "example.org/lib", CgoFiles: []string{"lib.go"}},
+		"runtime/cgo":     {ImportPath: "runtime/cgo", CgoFiles: []string{"cgo.go"}, Error: &goListError{Err: "C compiler missing\n"}},
+	}
+	if err := prepareNativeSources(meta); err == nil || err.Error() != "-: C compiler missing" {
+		t.Fatalf("lost compiler diagnostic: %v", err)
+	}
+	delete(meta, "runtime/cgo")
+	if err := prepareNativeSources(meta); err == nil || err.Error() != "missing generated Go source for example.org/lib" {
+		t.Fatalf("missing bindings: %v", err)
+	}
+}
+
 // TestLocalCgoDiscovery preserves native constructors in automatic mode and
 // keeps the package driver available to the explicitly selected custom mode.
 func TestLocalCgoDiscovery(t *testing.T) {

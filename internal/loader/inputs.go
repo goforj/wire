@@ -201,7 +201,7 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 
 // selectionChanged checks for saves during discovery. Build tags can switch
 // the selected files even when a tool restores their original timestamps.
-func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListRequest, start time.Time, before map[string]string) bool {
+func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListRequest, bc *build.Context, start time.Time, before map[string]string) bool {
 	changed := func(path string) bool {
 		info, err := os.Stat(path)
 		return err != nil || !info.ModTime().Before(start)
@@ -216,31 +216,37 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 			return true
 		}
 	}
+	checkTags := false
 	for _, f := range in.Files {
 		if changed(f.Path) {
 			return true
 		}
+		checkTags = checkTags || f.checkBuild
 	}
-	bc := build.Default
-	bc.BuildTags = wireBuildTags(req.Tags)
-	bc.GOOS, bc.GOARCH = in.goos, in.GOARCH
-	if in.cgoEnabled != "" {
-		bc.CgoEnabled = in.cgoEnabled == "1"
-	} else if bc.GOOS != runtime.GOOS || bc.GOARCH != runtime.GOARCH {
-		bc.CgoEnabled = false
-	}
-	if in.matchesBuild(bc) {
+	if !checkTags {
 		return false
 	}
-	// After a Go upgrade the project may select newer release tags than
-	// Wire knows. Ask the active toolchain only on a mismatch. The built-in
-	// unsafe package has no dependencies to traverse.
-	out, err := goCommand(ctx, req, "list", "-f", `{{join context.ReleaseTags " "}}`, "unsafe").Output()
-	if err != nil {
+	if bc != nil {
+		return !in.matchesBuild(*bc)
+	}
+	// Across toolchains, a save can leave a stale selection that happens
+	// to match Wire's own tags. Always verify it with Go's active tags.
+	// The built-in unsafe package has no dependencies to traverse.
+	const format = `{{join context.ReleaseTags " "}}
+{{join context.ToolTags " "}}
+{{context.CgoEnabled}}`
+	out, err := goCommand(ctx, req, "list", "-f", format, "unsafe").Output()
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if err != nil || len(lines) != 3 {
 		return true
 	}
-	bc.ReleaseTags = strings.Fields(string(out))
-	return len(bc.ReleaseTags) == 0 || !in.matchesBuild(bc)
+	active := build.Default
+	active.GOOS, active.GOARCH = in.goos, in.GOARCH
+	active.BuildTags = wireBuildTags(req.Tags)
+	active.ReleaseTags = strings.Fields(lines[0])
+	active.ToolTags = strings.Fields(lines[1])
+	active.CgoEnabled, err = strconv.ParseBool(lines[2])
+	return err != nil || !in.matchesBuild(active)
 }
 
 // matchesBuild verifies every selected and ignored file under one build

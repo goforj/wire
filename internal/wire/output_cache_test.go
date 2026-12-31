@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -180,18 +179,6 @@ func TestExecutableIdentity(t *testing.T) {
 	before := build("old")
 	if before != build("old") || before == build("new") {
 		t.Fatal("binary identity must track executable contents")
-	}
-}
-
-// TestGeneratorVersionFallback requires a binary fingerprint for builds without a reliable version.
-func TestGeneratorVersionFallback(t *testing.T) {
-	if generatorVersion(nil) != "" {
-		t.Fatal("missing build info should use the executable")
-	}
-	for _, version := range []string{"", "(devel)", "v1.4.0+dirty"} {
-		if generatorVersion(&debug.BuildInfo{Main: debug.Module{Version: version}}) != "" {
-			t.Fatalf("version %q should use the executable", version)
-		}
 	}
 }
 

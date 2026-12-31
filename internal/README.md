@@ -10,7 +10,7 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.
 
-Before caching a selection, Wire checks that the current files still match it. If they disagree, Wire asks the active Go toolchain for its release tags and checks again. This lets an older Wire binary reuse a compatible file selected by a newer tag such as `//go:build go1.27`.
+Before caching a selection, Wire checks that the current files still match it. It reuses the build settings from the local scan. When Go selected the files, Wire asks that toolchain for the active build tags. This prevents an edit to a constraint such as `//go:build go1.27` from saving the wrong provider after you upgrade Go.
 
 A directory containing only `_test.go` files can match `./...`. It contributes no injectors to `check` or `show`. As on previous releases, `gen` reports that it cannot determine an output directory for that package and still writes valid sibling injectors. Target the injector directory to avoid that diagnostic.
 
@@ -41,6 +41,8 @@ For an imported function such as `func Read() int`, Wire can use the signature e
 ## What happens after an edit
 
 [output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, Go executable, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, package metadata, and checked declarations in one file. The saved declarations include the types of direct external imports.
+
+For a release build, Wire uses its module version as the generator identity. If the build contains a module replacement or local edits, Wire fingerprints the executable so two builds with the same reported version cannot share generated output.
 
 On a cache hit, Wire checks local files without holding all their contents in memory. If generation needs to read a file again, Wire checks its contents against the earlier fingerprint. A change between reads prevents Wire from caching that result.
 

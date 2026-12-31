@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/build"
 	"io"
 	"maps"
 	"os"
@@ -54,7 +55,8 @@ func wireBuildTags(tags string) []string {
 // runGoList shares input validation with generation for callers that only need metadata.
 func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
 	if req.Fresh {
-		return listPackages(ctx, req)
+		meta, _, err := listPackages(ctx, req)
+		return meta, err
 	}
 	cache, err := discover[struct{}](ctx, req, "", nil)
 	if err != nil {
@@ -66,25 +68,26 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 	return cache.snapshot.meta, nil
 }
 
-// listPackages walks local imports in process when the active Go toolchain
-// and build settings agree with go/build. Go handles other package patterns.
-func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
+// listPackages returns the build context that selected local files in process.
+// A nil context means the Go command owns file selection.
+func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, *build.Context, error) {
 	if req.SkipCompiled && ModeFromEnv(req.Env) == ModeAuto && nativeDeclarationSizes(req.Env) {
-		meta, err := listModule(ctx, req)
+		graph, err := listModule(ctx, req)
 		if err == nil {
-			return meta, nil
+			return graph.packages, &graph.build, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		debugf(ctx, "loader.discovery.full=%q", err)
 	}
 	if req.sourceOnly && req.SkipCompiled {
 		if err := validateTarget(ctx, req); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return goList(ctx, req)
+	meta, err := goList(ctx, req)
+	return meta, nil, err
 }
 
 // validateTarget restores the target check Go skips when listing metadata

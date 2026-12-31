@@ -19,12 +19,8 @@ import (
 	"context"
 	"errors"
 	"go/parser"
-	"go/scanner"
 	"go/types"
-	"go/version"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -68,122 +64,6 @@ func (hidden) Read() int { return 42 }
 		writeTestFile(t, m.GoFiles[0], src)
 	}
 	return newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}, meta)
-}
-
-// TestDependencyReleaseTag keeps Go's file selection authoritative without
-// allowing a tag that even the active toolchain cannot satisfy.
-func TestDependencyReleaseTag(t *testing.T) {
-	for _, active := range []string{"go1.98", "go1.99"} {
-		l := sourceFixture(t)
-		l.activeGo = func() projectGo { return projectGo{GOVERSION: active} }
-		path := l.meta["example.org/dep"].GoFiles[0]
-		writeTestFile(t, path, `//go:build go1.99
-
-package dep
-import "example.org/dep/model"
-func New() model.Value { return model.Value{} }
-`)
-		err := l.checkSourceGraph()
-		if active == "go1.98" {
-			if err == nil || !strings.Contains(err.Error(), "requires newer Go version") {
-				t.Fatalf("accepted a future release tag: %v", err)
-			}
-		} else if err != nil || len(l.packages["example.org/app"].Errors) != 0 {
-			t.Fatalf("active release tag: %v", err)
-		}
-	}
-}
-
-// TestDependencyLanguageVersions exercises cases where rewriting expressions
-// or dropping method type parameters would give the wrong dependency API.
-func TestDependencyLanguageVersions(t *testing.T) {
-	for _, tc := range []struct{ since, src string }{
-		{"go1.26", "var P = new(new(int))\nvar Check **int = P"},
-		{"go1.27", `type Box[A any] struct{}
-func (b Box[A]) Map[B ~[]A](x B) B { return x }
-var Check = Box[int]{}.Map([]int{1})`},
-	} {
-		t.Run(tc.since, func(t *testing.T) {
-			l := sourceFixture(t)
-			l.activeGo = func() projectGo { return projectGo{GOVERSION: "go1.27.5"} }
-			writeTestFile(t, l.meta["example.org/dep"].GoFiles[0], "package dep\n"+tc.src+"\n")
-			writeTestFile(t, l.meta["example.org/app"].GoFiles[0], "package app\nimport \"example.org/dep\"\nvar _ = dep.Check\n")
-			err := l.checkSourceGraph()
-			if version.Compare(runtime.Version(), tc.since) >= 0 {
-				if err != nil || len(l.packages["example.org/app"].Errors) != 0 {
-					t.Fatalf("valid dependency: %v", err)
-				}
-				return
-			}
-			var parse scanner.ErrorList
-			var check types.Error
-			if !errors.As(err, &parse) && !errors.As(err, &check) {
-				t.Fatalf("lost checker error: %v", err)
-			}
-			for _, want := range []string{"dep.go:", runtime.Version(), "go1.27.5", "rebuild Wire"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("missing %q in %v", want, err)
-				}
-			}
-		})
-	}
-}
-
-// TestRebuildHint avoids blaming toolchain selection for ordinary type errors
-// when the project uses an older, identical or unknown Go language version.
-func TestRebuildHint(t *testing.T) {
-	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: filepath.Join(t.TempDir(), "missing")}, nil)
-	if got := l.rebuildHint(); got != "" {
-		t.Errorf("unexpected guidance after failed Go query: %s", got)
-	}
-	for _, active := range []string{"", "go1.24.0", runtime.Version(), version.Lang(runtime.Version()) + ".999"} {
-		l := customTypedGraphLoader{activeGo: func() projectGo { return projectGo{GOVERSION: active} }}
-		if got := l.rebuildHint(); got != "" {
-			t.Errorf("active %q: unexpected %s", active, got)
-		}
-	}
-}
-
-// TestRebuildMessage keeps the suggested command pinned and avoids guessing
-// which release a local build or a custom executable came from.
-func TestRebuildMessage(t *testing.T) {
-	const path = "github.com/goforj/wire/cmd/wire"
-	info := &debug.BuildInfo{Path: path, Main: debug.Module{Path: "github.com/goforj/wire", Version: "v1.5.0"}}
-	active := projectGo{GOVERSION: "go1.27.5"}
-	got := active.rebuildMessage("go1.25.1", info)
-	cmd := "GOTOOLCHAIN=go1.27.5 go install " + path + "@v1.5.0"
-	if runtime.GOOS == "windows" {
-		cmd = `cmd /c "set GOTOOLCHAIN=go1.27.5&& go install ` + path + `@v1.5.0"`
-	}
-	if !strings.HasSuffix(got, "\n"+cmd) {
-		t.Errorf("unexpected command: %s", got)
-	}
-	cross := projectGo{GOVERSION: "go1.27.5", GOOS: "linux", GOARCH: "amd64", GOHOSTOS: "darwin", GOHOSTARCH: "arm64"}
-	if msg := cross.rebuildMessage("go1.25.1", info); !strings.Contains(msg, "GOOS=darwin") || !strings.Contains(msg, "GOARCH=arm64") {
-		t.Errorf("command would build Wire for the target: %s", msg)
-	}
-	if msg := active.rebuildMessage("go1.25.1", nil); strings.Contains(msg, "go install") {
-		t.Errorf("unexpected command without build info: %s", msg)
-	}
-	for _, replacement := range []debug.Module{{Path: "../wire"}, {Path: "example.org/fork", Version: "v1.0.0"}} {
-		info.Main.Replace = &replacement
-		if msg := active.rebuildMessage("go1.25.1", info); strings.Contains(msg, "go install") {
-			t.Errorf("upstream command would discard %s: %s", replacement.Path, msg)
-		}
-	}
-	info.Main.Replace = nil
-	for _, tc := range []struct{ path, release, active string }{
-		{path, "(devel)", "go1.27.5"},
-		{path, "v1.5.0+dirty", "go1.27.5"},
-		{"example.org/other", "v1.5.0", "go1.27.5"},
-		{path, "v1.5.0", "go1.27.5-custom"},
-	} {
-		info.Path, info.Main.Version = tc.path, tc.release
-		active.GOVERSION = tc.active
-		if msg := active.rebuildMessage("go1.25.1", info); strings.Contains(msg, "go install") {
-			t.Errorf("unexpected command for %+v: %s", tc, msg)
-		}
-	}
 }
 
 // TestCheckedTypeErrors prevents a failed import or parser from being

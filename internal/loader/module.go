@@ -51,7 +51,7 @@ type moduleGraph struct {
 }
 
 // listModule checks local and downloaded sources in one module when selection is unambiguous.
-func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
+func listModule(ctx context.Context, req goListRequest) (*moduleGraph, error) {
 	start := time.Now()
 	graph, err := newModuleGraph(ctx, req)
 	if err != nil {
@@ -72,7 +72,7 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 		projected := *graph
 		projected.packages = maps.Clone(graph.packages)
 		if err := projected.loadDependencies(ctx); err == nil {
-			return projected.packages, nil
+			return &projected, nil
 		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
 		} else {
@@ -106,7 +106,7 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 			return nil, fmt.Errorf("unresolved external imports")
 		}
 	}
-	return graph.packages, nil
+	return graph, nil
 }
 
 // matchesReplacement checks local source independently of Go's directory

@@ -33,13 +33,14 @@ import (
 // from the host that needs to run a rebuilt Wire binary.
 type projectGo struct {
 	GOVERSION, GOOS, GOARCH, GOHOSTOS, GOHOSTARCH string
+	GOFLAGS, GO111MODULE                          string
 }
 
 // projectToolchain shares a lazy query between dependency workers. Matching
 // release tags and successful checks need no additional Go command.
 func projectToolchain(ctx context.Context, req goListRequest) func() projectGo {
 	return sync.OnceValue(func() projectGo {
-		out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH").Output()
+		out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "GOFLAGS", "GO111MODULE").Output()
 		var env projectGo
 		if err != nil || json.Unmarshal(out, &env) != nil {
 			return projectGo{}
@@ -90,22 +91,42 @@ func (l *customTypedGraphLoader) rebuildHint() string {
 	return active.rebuildMessage(runtime.Version(), info)
 }
 
+// GeneratorVersion returns an empty string when the module version cannot
+// identify the running generator for cache reuse or a versioned reinstall.
+func GeneratorVersion(info *debug.BuildInfo) string {
+	if info == nil || info.Main.Replace != nil || !semver.IsValid(info.Main.Version) || strings.HasSuffix(info.Main.Version, "+dirty") {
+		return ""
+	}
+	for _, dep := range info.Deps {
+		if dep.Replace != nil {
+			return ""
+		}
+	}
+	return info.Main.Version
+}
+
 // rebuildMessage pins the installed release so rebuilding Wire with a newer
 // compiler cannot silently change which generator the project uses.
 func (g projectGo) rebuildMessage(built string, info *debug.BuildInfo) string {
 	msg := fmt.Sprintf("Wire was built with %s. This project uses %s.\nFor newer Go syntax, rebuild Wire with the project's toolchain.", built, g.GOVERSION)
 	const module = "github.com/goforj/wire"
-	if info == nil || info.Path != module+"/cmd/wire" || info.Main.Path != module || info.Main.Replace != nil {
-		return msg
-	}
-	if !semver.IsValid(info.Main.Version) || strings.HasSuffix(info.Main.Version, "+dirty") || strings.Contains(g.GOVERSION, "-") {
+	release := GeneratorVersion(info)
+	if release == "" || info.Path != module+"/cmd/wire" || info.Main.Path != module || strings.Contains(g.GOVERSION, "-") {
 		return msg
 	}
 	env := []string{"GOTOOLCHAIN=" + g.GOVERSION}
+	// A versioned install needs module resolution outside the project's
+	// vendor directory, alternate module file or GOPATH.
+	if strings.Contains(g.GOFLAGS, "-mod=vendor") || strings.Contains(g.GOFLAGS, "-modfile") {
+		env = append(env, "GOFLAGS=-mod=readonly")
+	}
+	if g.GO111MODULE == "off" {
+		env = append(env, "GO111MODULE=on")
+	}
 	if g.GOOS != g.GOHOSTOS || g.GOARCH != g.GOHOSTARCH {
 		env = append(env, "GOOS="+g.GOHOSTOS, "GOARCH="+g.GOHOSTARCH)
 	}
-	install := "go install " + info.Path + "@" + info.Main.Version
+	install := "go install " + info.Path + "@" + release
 	if runtime.GOOS == "windows" {
 		return msg + "\n" + `cmd /c "set ` + strings.Join(env, "&& set ") + "&& " + install + `"`
 	}

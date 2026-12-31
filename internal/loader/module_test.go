@@ -65,10 +65,11 @@ func TestDeclarationModuleSelection(t *testing.T) {
 		{"./other/testdata", "./other/.test", "./other/_test"},
 	} {
 		req.Patterns = patterns
-		got, err := listModule(t.Context(), req)
+		graph, err := listModule(t.Context(), req)
 		if err != nil {
 			t.Fatalf("%v: %v", patterns, err)
 		}
+		got := graph.packages
 		want, err := goList(t.Context(), req)
 		if err != nil {
 			t.Fatal(err)
@@ -170,10 +171,11 @@ import (
 	_ "example.org/app/internal/a"
 )
 `)
-	meta, err := listModule(t.Context(), req)
+	graph, err := listModule(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	meta := graph.packages
 	for _, name := range []string{"example.org/app", "example.org/app/library", "example.org/app/internal/a"} {
 		if m := meta[name]; m == nil || !m.Module.Main || m.Export != "" {
 			t.Fatalf("expected local source for %s, got %+v", name, m)
@@ -241,7 +243,7 @@ func TestDeclarationModuleStartupTags(t *testing.T) {
 	req.Env = append(req.Env, "GOARCH="+runtime.GOARCH)
 	writeTestFile(t, filepath.Join(req.WD, "host.go"), "//go:build !"+tag+"\n\npackage app\n")
 	writeTestFile(t, filepath.Join(req.WD, "other.go"), "//go:build "+tag+"\n\npackage app\n")
-	meta, err := listPackages(t.Context(), req)
+	meta, _, err := listPackages(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,11 +256,12 @@ func TestDeclarationModuleStartupTags(t *testing.T) {
 // selected files even when Wire adds its own tag.
 func TestDeclarationModuleTags(t *testing.T) {
 	req := moduleRequest(t, ".")
+	req.Fresh = true
 	want := filepath.Join(req.WD, "app.go")
 	writeTestFile(t, want, "//go:build wireinject && first && second\n\npackage app\n")
 	for _, tags := range []string{"first,second", "first second"} {
 		req.Tags = tags
-		for _, list := range []func(context.Context, goListRequest) (map[string]*packageMeta, error){listPackages, goList} {
+		for _, list := range []func(context.Context, goListRequest) (map[string]*packageMeta, error){runGoList, goList} {
 			meta, err := list(t.Context(), req)
 			if got := meta["example.org/app"]; err != nil || got == nil || !slices.Equal(got.GoFiles, []string{want}) {
 				t.Fatalf("tags=%q: selected %+v, error %v", tags, got, err)

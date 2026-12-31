@@ -186,7 +186,7 @@ func TestDeclarationModuleSources(t *testing.T) {
 	req := goListRequest{WD: dir, Env: env, Patterns: []string{"."}, SkipCompiled: true}
 	list := func(wantRoot, wantDep bool) map[string]*packageMeta {
 		t.Helper()
-		meta, err := listPackages(t.Context(), req)
+		meta, _, err := listPackages(t.Context(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +267,7 @@ func TestDeclarationCanceledDiscovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	req := goListRequest{WD: t.TempDir(), Env: []string{"GOENV=off"}, Patterns: []string{"."}, SkipCompiled: true}
-	if _, err := listPackages(ctx, req); !errors.Is(err, context.Canceled) {
+	if _, _, err := listPackages(ctx, req); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }
@@ -277,10 +277,11 @@ func TestDeclarationCanceledDiscovery(t *testing.T) {
 func TestDeclarationInvalidBundle(t *testing.T) {
 	req := moduleRequest(t, ".")
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nvar V = 1\n")
-	meta, err := listModule(t.Context(), req)
+	graph, err := listModule(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	meta := graph.packages
 	d := &DiscoverySnapshot{meta: meta, cacheTypes: true, localTypes: declarationBundle{Data: []byte{0xff}}}
 	load := PackageLoadRequest{WD: req.WD, Env: req.Env, Discovery: d}
 	if _, err := loadInjectorDeclarations(t.Context(), load); err == nil || d.localTypes.Data != nil {
@@ -303,10 +304,11 @@ func TestDeclarationInvalidBundle(t *testing.T) {
 func TestDeclarationImports(t *testing.T) {
 	req := moduleRequest(t, ".")
 	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport \"cmp\"\nvar Value = cmp.Or(0,1)\n")
-	meta, err := listModule(t.Context(), req)
+	graph, err := listModule(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	meta := graph.packages
 	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}, meta)
 	if err := l.useDeclarations(PackageLoadRequest{}); err != nil {
 		t.Fatal(err)

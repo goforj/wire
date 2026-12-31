@@ -1,6 +1,8 @@
 package loader
 
 import (
+	"go/build"
+	"go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,16 +255,16 @@ func TestReleaseTagMismatch(t *testing.T) {
 		Files: []sourceInput{{Path: path, Role: target, source: []byte(src), checkBuild: true}},
 	}
 	start := time.Now().Add(time.Hour)
-	if !in.selectionChanged(t.Context(), req, start, nil) {
+	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
 		t.Fatal("accepted a file requiring a future release")
 	}
 	req.WD = filepath.Join(req.WD, "missing")
-	if !in.selectionChanged(t.Context(), req, start, nil) {
+	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
 		t.Fatal("accepted the listing without confirming release tags")
 	}
 	in.Files[0].Role = ignored
-	if in.selectionChanged(t.Context(), req, start, nil) {
-		t.Fatal("ordinary matches should not need a Go command")
+	if in.selectionChanged(t.Context(), req, &build.Default, start, nil) {
+		t.Fatal("an in-process selection should reuse its original build context")
 	}
 }
 
@@ -388,19 +390,30 @@ func TestRestoredReplacementImports(t *testing.T) {
 // TestDiscoveryDuringSave forces an edit between selection and fingerprinting.
 // Once writes settle, the cached file set must match a fresh selection.
 func TestDiscoveryDuringSave(t *testing.T) {
-	for _, scenario := range []string{"module", "golist", "continuous"} {
+	for _, scenario := range []string{"module", "golist", "release", "continuous"} {
 		t.Run(scenario, func(t *testing.T) {
 			req := moduleRequest(t, ".")
 			req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
 			if scenario == "golist" {
 				req.Env = append(req.Env, "GOFLAGS=-trimpath")
 			}
+			activeTag := "wireinject"
+			if scenario == "release" {
+				// An older Wire binary could mistake the edited headers
+				// for a valid selection using its own Go release tags.
+				req.sourceOnly = true
+				out, err := goCommand(t.Context(), req, "env", "GOVERSION").Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				activeTag = version.Lang(strings.TrimSpace(string(out)))
+			}
 			selectFile := func(name string) {
 				t.Helper()
 				for _, file := range []string{"a.go", "b.go"} {
-					tag := "!wireinject"
-					if name == file {
-						tag = "wireinject"
+					tag := activeTag
+					if name != file {
+						tag = "!" + tag
 					}
 					path := filepath.Join(req.WD, file)
 					writeTestFile(t, path, "//go:build "+tag+"\n\npackage app\n")

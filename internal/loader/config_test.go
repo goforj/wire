@@ -168,7 +168,7 @@ func TestDiscoveryTargetRetry(t *testing.T) {
 	if err := got.Store(nil); err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := listPackages(t.Context(), req)
+	fresh, _, err := listPackages(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
