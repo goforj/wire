@@ -178,6 +178,51 @@ func TestDiscoveryTargetRetry(t *testing.T) {
 	}
 }
 
+// TestUnsupportedTarget catches invalid platform pairs even when the
+// injector has no imports that would otherwise reveal the mismatch.
+func TestUnsupportedTarget(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	path := filepath.Join(req.WD, "goenv")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	writeTestFile(t, path, "GOOS=darwin\nGOARCH=386\n")
+	for _, env := range [][]string{
+		{"GOOS=darwin", "GOARCH=386"},
+		{"GOENV=" + path, "GOOS=", "GOARCH="},
+	} {
+		r := req
+		r.Env = append(req.Env, env...)
+		for _, fresh := range []bool{false, true} {
+			r.Fresh = fresh
+			if _, err := runGoList(t.Context(), r); err == nil || !strings.Contains(err.Error(), "unsupported GOOS/GOARCH pair darwin/386") {
+				t.Errorf("fresh=%v %v: expected an unsupported target error, got %v", fresh, env, err)
+			}
+		}
+	}
+}
+
+// TestTargetQueries checks that native targets require no subprocess and
+// that a failed platform lookup cannot silently authorize a cross-build.
+func TestTargetQueries(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "GOOS=bad os", "GOARCH=")
+	if err := validateTarget(t.Context(), req); err == nil || !strings.Contains(err.Error(), "unexpected go env") {
+		t.Fatalf("malformed target: %v", err)
+	}
+	req.WD = filepath.Join(req.WD, "absent")
+	if err := validateTarget(t.Context(), req); err == nil || !strings.Contains(err.Error(), "go env GOOS GOARCH") {
+		t.Fatalf("failed target query: %v", err)
+	}
+	req.Env = append(req.Env, "GOOS=unknown", "GOARCH=amd64")
+	if err := validateTarget(t.Context(), req); err == nil || !strings.Contains(err.Error(), "go tool dist list") {
+		t.Fatalf("failed port lookup: %v", err)
+	}
+	req.Env = append(req.Env, "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH)
+	if err := validateTarget(t.Context(), req); err != nil {
+		t.Fatalf("queried Go for a known native target: %v", err)
+	}
+}
+
 // TestRequestModuleReplacement requires a fresh selection when an editor
 // preserves both size and modification time across a local replacement.
 func TestRequestModuleReplacement(t *testing.T) {

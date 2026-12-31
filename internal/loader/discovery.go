@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -78,7 +79,42 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 		}
 		debugf(ctx, "loader.discovery.full=%q", err)
 	}
+	if req.sourceOnly && req.SkipCompiled {
+		if err := validateTarget(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	return goList(ctx, req)
+}
+
+// validateTarget restores the target check Go skips when listing metadata
+// without compiler exports. Only cross-builds need the toolchain's port list.
+func validateTarget(ctx context.Context, req goListRequest) error {
+	goos, arch := envValue(req.Env, "GOOS"), envValue(req.Env, "GOARCH")
+	if goos == "" || arch == "" {
+		out, err := goCommand(ctx, req, "env", "GOOS", "GOARCH").Output()
+		if err != nil {
+			return fmt.Errorf("go env GOOS GOARCH: %w", err)
+		}
+		fields := strings.Fields(string(out))
+		if len(fields) != 2 {
+			return fmt.Errorf("unexpected go env GOOS GOARCH output %q", out)
+		}
+		goos, arch = fields[0], fields[1]
+	}
+	if goos == runtime.GOOS && arch == runtime.GOARCH {
+		return nil
+	}
+	// The Go builder also recognizes ports marked as broken by dist.
+	out, err := goCommand(ctx, req, "tool", "dist", "list", "-broken").Output()
+	if err != nil {
+		return fmt.Errorf("go tool dist list: %w", err)
+	}
+	target := goos + "/" + arch
+	if !slices.Contains(strings.Fields(string(out)), target) {
+		return fmt.Errorf("go: unsupported GOOS/GOARCH pair %s", target)
+	}
+	return nil
 }
 
 // goCommand keeps each query in the caller's build environment and directory.
