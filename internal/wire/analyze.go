@@ -94,6 +94,22 @@ type call struct {
 	ptrToField bool
 }
 
+// inaccessibleName checks the call emitted in the injector package. An
+// exported variable or provider set can hide a private function or receiver.
+func (p *Provider) inaccessibleName(from string) string {
+	if p.Pkg != nil && p.Pkg.Path() != from {
+		for name := range strings.SplitSeq(p.Name, ".") {
+			if !token.IsExported(name) {
+				return name
+			}
+		}
+	}
+	if name := p.privateReceiver; name != nil && name.Pkg().Path() != from {
+		return name.Name()
+	}
+	return ""
+}
+
 // solve finds the sequence of calls required to produce an output type
 // with an optional set of provided inputs.
 func solve(fset *token.FileSet, out types.Type, given *types.Tuple, set *ProviderSet) ([]call, []error) {
@@ -181,6 +197,12 @@ dfs:
 			// Continue, already added to stk.
 		case pv.IsProvider():
 			p := pv.Provider()
+			if name := p.inaccessibleName(set.PkgPath); name != "" {
+				err := fmt.Errorf("provider %s uses unexported identifier %s", p.Name, name)
+				ec.add(providerError(fset.Position(p.Pos), p.Pkg, err))
+				index.Set(curr.t, errAbort)
+				continue
+			}
 			// Ensure that all argument types have been visited. If not, push them
 			// on the stack in reverse order so that calls are added in argument
 			// order.

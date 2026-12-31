@@ -161,6 +161,10 @@ type Provider struct {
 	// It is nil for package-level function providers.
 	MethodExprRecv types.Type
 
+	// privateReceiver is the first private type named by a method expression.
+	// A bound method calls the variable directly and never names its type.
+	privateReceiver *types.TypeName
+
 	// Pos is the source position of the func keyword or type spec
 	// defining this provider.
 	Pos token.Pos
@@ -603,6 +607,10 @@ func (oc *objectCache) registerPackages(pkgs []*packages.Package, replace bool) 
 // get converts a Go object into a Wire structure. It may return a *Provider, an
 // *IfaceBinding, a *ProviderSet, a *Value, or a []*Field.
 func (oc *objectCache) get(obj types.Object) (val interface{}, errs []error) {
+	// Predeclared values such as nil and true have no package to look up.
+	if obj.Pkg() == nil {
+		return nil, []error{fmt.Errorf("%s is not a provider or a provider set", obj.Name())}
+	}
 	ref := objRef{
 		importPath: obj.Pkg().Path(),
 		name:       obj.Name(),
@@ -997,23 +1005,37 @@ func processMethodProvider(fset *token.FileSet, info *types.Info, expr *ast.Sele
 		}
 		return processProviderSignature(fset, receiver.Pkg(), receiver.Name()+"."+obj.Name(), nil, expr.Pos(), sig)
 	}
-	return processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
+	p, errs := processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
+	if len(errs) != 0 {
+		return nil, errs
+	}
+	// A method expression can also name a private type in a type argument,
+	// as in Builder[option].Make. Builtin types have no declaring package.
+	for node := range ast.Preorder(expr.X) {
+		if id, ok := node.(*ast.Ident); ok && !id.IsExported() {
+			if name, ok := info.Uses[id].(*types.TypeName); ok && name.Pkg() != nil {
+				p.privateReceiver = name
+				break
+			}
+		}
+	}
+	return p, nil
 }
 
-// signatureError requests an exact column when cached declarations retain
+// providerError requests an exact column when cached declarations retain
 // only the line number of the invalid provider.
-func signatureError(pos token.Position, pkg *types.Package, err error) []error {
+func providerError(pos token.Position, pkg *types.Package, err error) error {
 	if pkg != nil && pos.Column <= 1 {
 		err = providerSourceError{err, providerPositions{pkg.Path()}}
 	}
-	return []error{notePosition(pos, err)}
+	return notePosition(pos, err)
 }
 
 // processProviderSignature verifies that a function can supply a single value.
 func processProviderSignature(fset *token.FileSet, pkg *types.Package, name string, recv types.Type, pos token.Pos, sig *types.Signature) (*Provider, []error) {
 	providerSig, err := funcOutput(sig)
 	if err != nil {
-		return nil, signatureError(fset.Position(pos), pkg, fmt.Errorf("wrong signature for provider %s: %v", name, err))
+		return nil, []error{providerError(fset.Position(pos), pkg, fmt.Errorf("wrong signature for provider %s: %v", name, err))}
 	}
 	params := sig.Params()
 	provider := &Provider{
@@ -1033,7 +1055,7 @@ func processProviderSignature(fset *token.FileSet, pkg *types.Package, name stri
 		}
 		for j := 0; j < i; j++ {
 			if types.Identical(provider.Args[i].Type, provider.Args[j].Type) {
-				return nil, signatureError(fset.Position(pos), pkg, fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))
+				return nil, []error{providerError(fset.Position(pos), pkg, fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))}
 			}
 		}
 	}

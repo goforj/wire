@@ -249,7 +249,9 @@ func (g *moduleGraph) targets(req goListRequest) error {
 				return err
 			}
 			name := d.Name()
-			if path == dir {
+			// Go walks the working directory for ./... even inside testdata,
+			// but ./testdata/... applies the normal directory exclusions.
+			if path == dir && filepath.Clean(pattern) == "." {
 				return nil
 			}
 			if d.IsDir() {

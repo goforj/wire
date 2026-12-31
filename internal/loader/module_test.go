@@ -59,7 +59,11 @@ func TestDeclarationModuleSelection(t *testing.T) {
 	for name, src := range files {
 		writeTestFile(t, filepath.Join(req.WD, name), src)
 	}
-	for _, patterns := range [][]string{{"./app"}, {"./..."}, {"./app", "./lib"}, {"./other/..."}} {
+	for _, patterns := range [][]string{
+		{"./app"}, {"./..."}, {"./app", "./lib"}, {"./other/..."},
+		{"./app", "./other/testdata/...", "./other/.test/...", "./other/_test/..."},
+		{"./other/testdata", "./other/.test", "./other/_test"},
+	} {
 		req.Patterns = patterns
 		got, err := listModule(t.Context(), req)
 		if err != nil {
