@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
@@ -95,10 +96,10 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		return nil, err
 	}
 	req.WD = wd
-	path := requestCachePath(req, generator, options)
+	path, tool := requestCachePath(req, generator, options)
 	c := readRequest[T](path)
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
-	if c != nil {
+	if c != nil && (c.inputs.LauncherDigest == "" || c.inputs.LauncherDigest == launcherDigest(ctx, req)) {
 		c.reused = true
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
@@ -108,6 +109,17 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	var before discoveryInputs
 	if path != "" && !before.captureConfig(req, map[string]bool{detectModuleRoot(req.WD): true}) {
 		path = ""
+	}
+	var launcher string
+	if path != "" {
+		// Only inspect the executable on a miss. The request key already
+		// identifies the file on PATH, even when a symlink is retargeted.
+		if info, err := buildinfo.ReadFile(tool); err != nil || info.Path != "cmd/go" {
+			launcher = launcherDigest(ctx, req)
+			if launcher == "" {
+				path = ""
+			}
+		}
 	}
 	for range 2 {
 		since := time.Now()
@@ -142,6 +154,11 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		// Local selection requires the project and Wire to use the same Go
 		// version. A validated repeat can reuse that fact on a type error.
 		inputs.SameGoVersion = buildContext != nil
+		// A switch during discovery must not be saved under either version.
+		if launcher != "" && launcherDigest(ctx, req) != launcher {
+			return c, nil
+		}
+		inputs.LauncherDigest = launcher
 		c.inputs, c.path = inputs, path
 		break
 	}
@@ -162,43 +179,54 @@ func (in *discoveryInputs) targetEnv(env []string) []string {
 	return env
 }
 
-// requestCachePath separates tools, build targets and output options. Ordinary
-// edits replace the current entry instead of leaving an entry for each change.
-func requestCachePath(req goListRequest, generator string, options any) string {
+// launcherDigest asks a version manager which toolchain it selects for
+// this directory. The launcher can stay in place across project upgrades.
+func launcherDigest(ctx context.Context, req goListRequest) string {
+	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT").Output()
+	var sdk struct{ GOVERSION, GOROOT string }
+	if err != nil || json.Unmarshal(out, &sdk) != nil || sdk.GOVERSION == "" || sdk.GOROOT == "" {
+		return ""
+	}
+	return contentDigest(out)
+}
+
+// requestCachePath returns the entry and the resolved Go executable used
+// to identify it. Ordinary edits replace the same entry.
+func requestCachePath(req goListRequest, generator string, options any) (string, string) {
 	dirEnv, subdir := cachepaths.DiscoveryCacheDirEnv, "discovery-cache"
 	if generator != "" {
 		dirEnv, subdir = cachepaths.OutputCacheDirEnv, "output-cache"
 	}
 	dir, err := cachepaths.Dir(req.Env, dirEnv, subdir)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	build := buildEnvironment(req.Env)
 	if indirectFlags(build["GOFLAGS"]) {
-		return ""
+		return "", ""
 	}
 	// A package manager can replace Go or retarget a symlink without
 	// changing PATH. Its release tags determine which files are active.
 	tool, err := exec.LookPath("go")
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	tool = canonicalLoaderPath(tool)
 	info, err := os.Stat(tool)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v14", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v15", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
 	})
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	digest := sha256.Sum256(data)
-	return filepath.Join(dir, hex.EncodeToString(digest[:])+".gob")
+	return filepath.Join(dir, hex.EncodeToString(digest[:])+".gob"), tool
 }
 
 // indirectFlags identifies build inputs outside the listed source directories.

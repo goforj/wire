@@ -527,7 +527,8 @@ func TestRequestCachePath(t *testing.T) {
 	dir := t.TempDir()
 	key := func(version, header string, env ...string) string {
 		req := goListRequest{WD: dir, Env: append([]string{"WIRE_CACHE_DIR=" + dir}, env...), Patterns: []string{"."}}
-		return requestCachePath(req, version, header)
+		path, _ := requestCachePath(req, version, header)
+		return path
 	}
 	base := key("v1.4.0", "")
 	if base == "" || base != key("v1.4.0", "", "EDITOR=vim") {
@@ -669,6 +670,84 @@ func TestOutputPathCollision(t *testing.T) {
 	}
 }
 
+// TestGoLauncher switches SDKs behind one executable without changing PATH.
+// Alternate roots for the same SDK keep the test independent of downloads.
+func TestGoLauncher(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	root, err := goCommand(t.Context(), req, "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdk := strings.TrimSpace(string(root))
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.Symlink(sdk, other); err != nil {
+		t.Skip(err)
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+IFS= read -r GOROOT < .sdk || exit 1
+export GOROOT
+if [ -f .reply ] && [ "$*" = "env -json GOVERSION GOROOT" ]; then
+	cat .reply
+	exit 0
+fi
+if [ -f .switch ]; then
+	mv .switch .sdk
+fi
+exec "$GOROOT/bin/go" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "GOTOOLCHAIN=local", "WIRE_CACHE_DIR="+t.TempDir())
+	selectSDK := func(dir string, wantHit bool) {
+		t.Helper()
+		writeTestFile(t, filepath.Join(req.WD, ".sdk"), dir+"\n")
+		cache, err := discover[string](t.Context(), req, "test", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cache.reused != wantHit {
+			t.Fatalf("SDK %s: hit=%t, want %t", dir, cache.reused, wantHit)
+		}
+		if err := cache.Store([]string{"ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectSDK(sdk, false)
+	selectSDK(sdk, true)
+	selectSDK(other, false)
+	selectSDK(other, true)
+	reply := filepath.Join(req.WD, ".reply")
+	for _, body := range []string{"invalid", `{"GOVERSION":"go1.25"}`, `{"GOROOT":"/sdk"}`} {
+		writeTestFile(t, reply, body)
+		selectSDK(other, false)
+		selectSDK(other, false)
+	}
+	if err := os.Remove(reply); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(req.WD, ".sdk")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := discover[string](t.Context(), req, "test", nil); err == nil {
+		t.Fatal("a failed launcher query reused cached files")
+	}
+	// Switch again during a fresh selection. Reverting the switch must
+	// not recover an entry made while the project used the other SDK.
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	writeTestFile(t, filepath.Join(req.WD, ".switch"), other+"\n")
+	selectSDK(sdk, false)
+	selectSDK(sdk, false)
+	selectSDK(sdk, true)
+}
+
 // TestRequestCacheGoTool replaces Go at a stable PATH entry. The command's
 // release tags can select different files even with identical source inputs.
 func TestRequestCacheGoTool(t *testing.T) {
@@ -680,7 +759,8 @@ func TestRequestCacheGoTool(t *testing.T) {
 	tool := filepath.Join(dir, name)
 	t.Setenv("PATH", dir)
 	key := func() string {
-		return requestCachePath(goListRequest{WD: dir, Env: []string{"WIRE_CACHE_DIR=" + dir}}, "v1.5.0", nil)
+		path, _ := requestCachePath(goListRequest{WD: dir, Env: []string{"WIRE_CACHE_DIR=" + dir}}, "v1.5.0", nil)
+		return path
 	}
 	if key() != "" {
 		t.Fatal("cached a request without a Go command")
