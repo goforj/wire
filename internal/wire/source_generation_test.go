@@ -47,6 +47,16 @@ func FieldsOf(any, ...string) any { return nil }
 import "C"
 func Read() int { return int(C.count()) }
 `,
+		"native/width.h": "typedef char Number;\n",
+		"native/native.go": `package native
+
+// #include "width.h"
+import "C"
+import "unsafe"
+type Value struct { count C.Number }
+const Width = unsafe.Sizeof(Value{})
+func New() [Width]byte { return [Width]byte{} }
+`,
 		"model/model.go": `package model
 
 type Box[T any] struct { Item T }
@@ -132,6 +142,39 @@ func Init() int { wire.Build(metrics.Read); return 0 }
 		gens, errs := Generate(ctx, root, env, []string{"."}, nil)
 		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("metrics.Read()")) || hit != (i == 1) {
 			t.Fatalf("generation %d: hit=%v, %v, %+v", i, hit, errs, gens)
+		}
+	}
+}
+
+// TestImportedCgoHeader changes only a native header in the fixture's private
+// module cache. Reusing the original constructor would produce invalid Go.
+func TestImportedCgoHeader(t *testing.T) {
+	requireCgo(t)
+	root, _, env := dependencySourceFixture(t)
+	env = append(env, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	writeTestSourceFile(t, filepath.Join(root, "wire.go"), `//go:build wireinject
+
+package app
+import ("github.com/goforj/wire"; "example.org/dep/native")
+func Init() [1]byte { wire.Build(native.New); return [1]byte{} }
+`)
+	header := filepath.Join(envValue(env, "GOMODCACHE"), "example.org", "dep@v1.0.0", "native", "width.h")
+	if err := os.Chmod(header, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, number := range []string{"char", "long long", "char"} {
+		writeTestSourceFile(t, header, "typedef "+number+" Number;\n")
+		gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 {
+			t.Fatalf("C type %s: %v, %+v", number, errs, gens)
+		}
+		gen := gens[0]
+		if number == "long long" {
+			if len(gen.Errs) != 1 || !strings.Contains(gen.Errs[0].Error(), "no provider found for [1]byte") {
+				t.Fatalf("widened C field: got errors %v, want missing [1]byte provider", gen.Errs)
+			}
+		} else if len(gen.Errs) != 0 || !bytes.Contains(gen.Content, []byte("native.New()")) {
+			t.Fatalf("one-byte C field: %v\n%s", gen.Errs, gen.Content)
 		}
 	}
 }
@@ -394,9 +437,9 @@ func TestCheckAndShowFromSource(t *testing.T) {
 	}
 }
 
-// TestCgoInjectorDirectory keeps wire_gen.go next to the injector when Go
-// supplies additional type-checking files from its build cache.
-func TestCgoInjectorDirectory(t *testing.T) {
+// requireCgo skips native layout checks when the selected toolchain disables cgo.
+func requireCgo(t *testing.T) {
+	t.Helper()
 	enabled, err := exec.CommandContext(t.Context(), "go", "env", "CGO_ENABLED").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -404,6 +447,12 @@ func TestCgoInjectorDirectory(t *testing.T) {
 	if strings.TrimSpace(string(enabled)) != "1" {
 		t.Skip("cgo is disabled")
 	}
+}
+
+// TestCgoInjectorDirectory keeps wire_gen.go next to the injector when Go
+// supplies additional type-checking files from its build cache.
+func TestCgoInjectorDirectory(t *testing.T) {
+	requireCgo(t)
 	root, write := declarationFixture(t)
 	write("native.go", "package app\n/* static int value(void) { return 7; } */\nimport \"C\"\nfunc Number() int { return int(C.value()) }\n")
 	write("wire.go", "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Init() int { wire.Build(Number); return 0 }\n")
