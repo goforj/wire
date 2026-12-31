@@ -150,9 +150,9 @@ func (in *discoveryInputs) captureMainModule(dir string, standalone bool) bool {
 	if file.Module != nil {
 		in.mainDirs[file.Module.Mod.Path] = dir
 	}
-	// Workspaces can select a higher transitive version even with one member.
-	// Use the explicit requirements only for a standalone, pruned graph.
-	if standalone && file.Go != nil && version.Compare("go"+file.Go.Version, "go1.17") >= 0 {
+	// Workspaces and exclusions can override explicit requirements.
+	// Trust them only in a standalone, pruned graph without exclusions.
+	if standalone && len(file.Exclude) == 0 && file.Go != nil && version.Compare("go"+file.Go.Version, "go1.17") >= 0 {
 		in.versions = make(map[string]string, len(file.Require))
 		for _, req := range file.Require {
 			in.versions[req.Mod.Path] = req.Mod.Version

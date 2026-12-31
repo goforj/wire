@@ -513,8 +513,8 @@ func TestRequestCachePath(t *testing.T) {
 	}
 }
 
-// TestLocalSourcePackage covers both workspace modules and local replacements.
-// Versioned dependencies use Go's immutable module cache.
+// TestLocalSourcePackage distinguishes editable sources, including vendored
+// versions, from packages in Go's immutable module cache.
 func TestLocalSourcePackage(t *testing.T) {
 	root := canonicalLoaderPath(t.TempDir())
 	app, sibling := filepath.Join(root, "app"), filepath.Join(root, "sibling")
@@ -528,6 +528,7 @@ func TestLocalSourcePackage(t *testing.T) {
 		{sibling, &goListModule{Replace: &goListModule{Dir: sibling}}, true},
 		{sibling, &goListModule{Replace: &goListModule{Dir: sibling, Version: "v1.0.0"}}, false},
 		{sibling, &goListModule{Dir: sibling, Version: "v1.0.0"}, false},
+		{filepath.Join(root, "vendor/example.org/lib"), &goListModule{Version: "v1.0.0"}, true},
 		{sibling + "-other", &goListModule{Main: true, Dir: sibling}, false},
 		{sibling, &goListModule{Main: true}, false},
 	} {

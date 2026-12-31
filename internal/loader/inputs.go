@@ -84,7 +84,7 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		if m == nil || m.Error != nil {
 			return inputs, false
 		}
-		if m.DepOnly && localSourceModule(m.Module) == nil && !isWorkspacePackage(root, m.Dir) {
+		if m.DepOnly && !isLocalSourcePackage(root, m) {
 			continue
 		}
 		// Go resolves the package through its import directory. Watching only

@@ -804,11 +804,18 @@ func isWorkspacePackage(workspaceRoot, dir string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// isLocalSourcePackage keeps source checks and cache invalidation in sync
+// for packages that can change independently of their module version.
 func isLocalSourcePackage(workspaceRoot string, meta *packageMeta) bool {
 	if meta == nil {
 		return false
 	}
 	if isWorkspacePackage(workspaceRoot, meta.Dir) {
+		return true
+	}
+	// Go leaves the module directory empty for vendored packages. A workspace
+	// can share a vendor tree above the module containing the injector.
+	if mod := meta.Module; mod != nil && mod.Version != "" && mod.Dir == "" {
 		return true
 	}
 	mod := localSourceModule(meta.Module)

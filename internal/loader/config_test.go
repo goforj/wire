@@ -228,6 +228,37 @@ func checkModuleUndo(t *testing.T, req goListRequest, path, original, temporary 
 	}
 }
 
+// TestWorkspaceVendorEdit checks the vendor tree above a workspace member.
+// A changed provider must invalidate generated output even without a go.mod edit.
+func TestWorkspaceVendorEdit(t *testing.T) {
+	req := moduleRequest(t, ".")
+	root := req.WD
+	work := filepath.Join(root, "go.work")
+	req.WD = filepath.Join(root, "app")
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir(), "GOWORK="+work, "GOPROXY=off")
+	req.sourceOnly = true
+	writeTestFile(t, work, "go 1.25.0\nuse ./app\n")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\n")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+	writeTestFile(t, filepath.Join(root, "vendor/modules.txt"), "## workspace\n# example.org/lib v1.0.0\n## explicit; go 1.25.0\nexample.org/lib\n")
+	provider := filepath.Join(root, "vendor/example.org/lib/lib.go")
+	writeTestFile(t, provider, "package lib\nfunc New(n int) int { return n }\n")
+	c, err := discover[string](t.Context(), req, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store([]string{"generated"}); err != nil {
+		t.Fatal(err)
+	}
+	if hit := readRequest[string](c.path); hit == nil || len(hit.Results) == 0 {
+		t.Fatal("unchanged workspace vendor did not reuse generated output")
+	}
+	writeTestFile(t, provider, "package lib\nfunc New() int { return 0 }\n")
+	if hit := readRequest[string](c.path); hit != nil && len(hit.Results) != 0 {
+		t.Fatal("reused generated output after a vendored signature changed")
+	}
+}
+
 // TestWorkspaceRelativeReplacement protects cache hits when Go reports a
 // module's relative replacement from the enclosing workspace directory.
 func TestWorkspaceRelativeReplacement(t *testing.T) {
@@ -369,6 +400,22 @@ func TestModuleDirectoryAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+// TestExcludedRequirement rejects the version Go saw while an exclusion
+// was temporarily absent, even if that version is still listed in require.
+func TestExcludedRequirement(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "GOPROXY=off", "GOFLAGS=-mod=readonly")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module example.org/app\ngo 1.25.0\nrequire example.org/lib v1.0.0\nexclude example.org/lib v1.0.0\n")
+	var inputs discoveryInputs
+	if !inputs.captureConfig(req, nil) {
+		t.Fatal("could not capture module settings")
+	}
+	m := &goListModule{Path: "example.org/lib", Version: "v1.0.0"}
+	if inputs.matchesModules(t.Context(), req, map[string]*packageMeta{m.Path: {Module: m}}) {
+		t.Fatal("trusted a requirement that go.mod excludes")
+	}
 }
 
 // TestSelectedModuleVersion rejects a transient upgrade even when neither
