@@ -937,7 +937,7 @@ func TestModuleEnvironmentSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if graph.build.GOROOT != req.active.GOROOT || graph.build.GOARCH != req.active.GOARCH {
+	if graph.build.GOROOT != canonicalLoaderPath(req.active.GOROOT) || graph.build.GOARCH != req.active.GOARCH {
 		t.Fatal("the module scan changed the selected SDK")
 	}
 }

@@ -70,7 +70,9 @@ A change invalidates the saved types for that package and every package that imp
 
 With a direct Go installation or a link to a standard SDK, an unchanged request can skip starting Go. Wire checks the executable's path, link destination, size, and modification time. It also checks the `pkg/tool` directories Go uses to locate the SDK. Adding or removing one can switch SDKs without changing the executable.
 
-Wire tracks the SDK's `go.env` because changing `GOTOOLCHAIN` there can select a different provider. If you set `GOROOT=../go`, Wire resolves it from the physical project directory, even when you entered through a symlink.
+When you enter the same checkout through two directory links, Go can find a different `go.work` above each one. Wire keeps those workspace selections separate and watches for a new `go.work` along the path Go searches.
+
+Wire tracks the SDK's `go.env` and the installation that `GOROOT` points to. Changing either one can select a different provider. If you set `GOROOT=../go`, Wire resolves it from the physical project directory, even when you entered through a symlink.
 
 On a fresh scan, Wire uses one `go env` response for the module, toolchain, build flags, and target. Before saving the selection, Wire checks that the executable, SDK layout, and effective settings still match. It also checks that the standard library came from that SDK. When a launcher runs `go list`, Wire verifies the dependency files against the selected target before caching them. For example, a Linux build of `syscall` exposes different constants than a macOS build.
 

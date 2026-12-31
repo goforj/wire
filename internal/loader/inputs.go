@@ -105,10 +105,7 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		// Go resolves the package through its import directory. Watching only
 		// the resolved files misses a symlink that moves to another checkout.
 		if m.ImportDir != "" {
-			if inputs.Links == nil {
-				inputs.Links = make(map[string]string)
-			}
-			inputs.Links[m.ImportDir] = m.Dir
+			inputs.trackLink(m.ImportDir, m.Dir)
 		}
 		// C headers and compiler flags can affect types without a Go edit.
 		if m.needsGeneratedGo() {
@@ -138,6 +135,15 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 		return inputs, false
 	}
 	return inputs, inputs.checkSources(false) != rediscover
+}
+
+// trackLink invalidates the selection if a path starts resolving to a
+// different checkout or Go installation.
+func (in *discoveryInputs) trackLink(path, resolved string) {
+	if in.Links == nil {
+		in.Links = make(map[string]string)
+	}
+	in.Links[path] = resolved
 }
 
 // captureDirs scans wildcard roots first so matching packages and empty

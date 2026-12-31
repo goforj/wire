@@ -195,7 +195,7 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if strings.ContainsAny(req.Tags, "\"'") {
 		return nil, fmt.Errorf("complex build tags")
 	}
-	bc.GOROOT = env.GOROOT
+	bc.GOROOT = canonicalLoaderPath(env.GOROOT)
 	bc.CgoEnabled = env.CGO_ENABLED == "1"
 	bc.BuildTags = wireBuildTags(req.Tags)
 	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,

@@ -21,6 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -44,6 +45,18 @@ func goEnvFile(env []string) (string, bool) {
 	return filepath.Join(dir, "go", "env"), err == nil
 }
 
+// workspaceDir follows os.Getwd in the Go command. On Unix, PWD can
+// name a symlink to the checkout with a different go.work above it.
+func (req goListRequest) workspaceDir() string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		return req.WD
+	}
+	if pwd := envValue(req.Env, "PWD"); filepath.IsAbs(pwd) && sameDirectory(pwd, req.WD) {
+		return pwd
+	}
+	return canonicalLoaderPath(req.WD)
+}
+
 // captureConfig includes local replacements, the active workspace, and
 // absent files that would change Go's search if they were created.
 func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
@@ -64,12 +77,11 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 			config[mod] = ""
 		}
 	}
-	if len(req.Env) == 0 {
-		req.Env = os.Environ()
-	}
+	req.Env = req.commandEnv()
+	wd := req.workspaceDir()
 	work := envValue(req.Env, "GOWORK")
 	if work == "" || work == "auto" {
-		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
+		for dir := wd; ; dir = filepath.Dir(dir) {
 			work = filepath.Join(dir, "go.work")
 			config[work] = ""
 			if _, err := os.Stat(work); err == nil || dir == filepath.Dir(dir) {
@@ -78,7 +90,7 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 		}
 	}
 	// A launcher can select a workspace outside the normal search path.
-	if !in.captureWorkspace(cmp.Or(req.active.GOWORK, work), req.WD) {
+	if !in.captureWorkspace(cmp.Or(req.active.GOWORK, work), wd) {
 		return false
 	}
 	for path := range config {
@@ -124,8 +136,12 @@ func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 	if root := cmp.Or(savedRoot, envValue(env, "GOROOT")); root != "" {
 		roots = []string{root}
 	}
-	if root := req.active.GOROOT; root != "" && !slices.Contains(roots, root) {
-		roots = append(slices.Clip(roots), root)
+	if root := req.active.GOROOT; root != "" {
+		// Two installations can have identical default settings.
+		in.trackLink(root, canonicalLoaderPath(root))
+		if !slices.Contains(roots, root) {
+			roots = append(slices.Clip(roots), root)
+		}
 	}
 	for _, root := range roots {
 		if !filepath.IsAbs(root) {
@@ -279,9 +295,12 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 	for _, pkg := range meta {
 		if m := pkg.Module; m != nil {
 			selected[m.Path] = m
-		} else if cmp.Or(pkg.ImportDir, pkg.Dir) != filepath.Join(req.active.GOROOT, "src", pkg.ImportPath) {
-			// In a module build, packages without a module come from Go.
-			// A launcher can switch SDKs just for the listing.
+			continue
+		}
+		// Match the SDK used for go list even if a version manager
+		// has already switched a directory link back to its old target.
+		want := filepath.Join(req.active.GOROOT, "src", pkg.ImportPath)
+		if (pkg.ImportDir != "" && pkg.ImportDir != want) || !sameDirectory(pkg.Dir, want) {
 			return false
 		}
 	}
@@ -313,7 +332,7 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 // 1.16 in a standalone module and leaving it empty in a workspace.
 func (m *goListModule) matchesMain(want *goListModule) bool {
 	const implicit = "1.16"
-	return m.Main && want != nil && sameModuleDir(m.Dir, want.Dir) &&
+	return m.Main && want != nil && sameDirectory(m.Dir, want.Dir) &&
 		cmp.Or(m.GoVersion, implicit) == cmp.Or(want.GoVersion, implicit)
 }
 
@@ -346,12 +365,21 @@ func (in *discoveryInputs) replacementMatches(m *goListModule) bool {
 		return false
 	}
 	if want.Version == "" {
-		return sameModuleDir(m.Replace.Dir, want.Path)
+		return sameDirectory(m.Replace.Dir, want.Path)
 	}
 	return m.Replace.Path == want.Path
 }
 
-// sameModuleDir resolves aliases only when Go and Wire use different paths.
-func sameModuleDir(a, b string) bool {
-	return a != "" && b != "" && (a == b || canonicalLoaderPath(a) == canonicalLoaderPath(b))
+// sameDirectory uses the same identity check as os.Getwd when a path
+// can have more than one spelling, including on case-insensitive volumes.
+func sameDirectory(a, b string) bool {
+	if a == b {
+		return a != ""
+	}
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
 }

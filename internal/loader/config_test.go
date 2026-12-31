@@ -98,6 +98,97 @@ func TestRequestConfig(t *testing.T) {
 	}
 }
 
+// TestWorkspaceLinks uses two logical paths to one checkout. Go walks
+// upward from a matching PWD, so each link can select a different provider.
+func TestWorkspaceLinks(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("Go does not use PWD on this platform")
+	}
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	req.Env = append(req.Env, "GOWORK=auto", "GOPROXY=off", "WIRE_CACHE_DIR="+t.TempDir())
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\n")
+	workspace := func() string {
+		t.Helper()
+		dir := canonicalLoaderPath(t.TempDir())
+		if err := os.Symlink(req.WD, filepath.Join(dir, "app")); err != nil {
+			t.Skip(err)
+		}
+		writeTestFile(t, filepath.Join(dir, "go.work"), "go 1.25.0\nuse (\n./app\n./lib\n)\n")
+		writeTestFile(t, filepath.Join(dir, "lib", "go.mod"), "module example.org/lib\ngo 1.25.0\n")
+		writeTestFile(t, filepath.Join(dir, "lib", "lib.go"), "package lib\n")
+		return dir
+	}
+	a, b := workspace(), workspace()
+	for _, enter := range []struct {
+		dir string
+		hit bool
+	}{{a, false}, {a, true}, {b, false}, {b, true}, {a, true}} {
+		r := req
+		link := filepath.Join(enter.dir, "app")
+		r.Env = append(req.Env, "PWD="+link)
+		if !enter.hit {
+			r.WD = link
+		}
+		c, err := discover[string](t.Context(), r, "test", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := c.snapshot.meta["example.org/lib"]
+		if c.reused != enter.hit || m == nil || m.Dir != filepath.Join(enter.dir, "lib") {
+			t.Fatalf("workspace %s: hit=%t, want %t, dependency %+v", enter.dir, c.reused, enter.hit, m)
+		}
+		if err := c.Store(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GOWORK", "auto")
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("WIRE_CACHE_DIR", t.TempDir())
+	req.WD, req.Env = filepath.Join(b, "app"), nil
+	for _, fresh := range []bool{false, true} {
+		req.Fresh = fresh
+		meta, err := runGoList(t.Context(), req)
+		m := meta["example.org/lib"]
+		if err != nil || m == nil || m.Dir != filepath.Join(b, "lib") {
+			t.Fatalf("implicit environment, fresh=%t: dependency %+v, err %v", fresh, m, err)
+		}
+	}
+}
+
+// TestWorkspaceCreatedAboveLink protects the first run after a workspace
+// appears outside the physical checkout, without any local source edit.
+func TestWorkspaceCreatedAboveLink(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("Go does not use PWD on this platform")
+	}
+	req := moduleRequest(t, ".")
+	root := canonicalLoaderPath(t.TempDir())
+	link := filepath.Join(root, "app")
+	if err := os.Symlink(req.WD, link); err != nil {
+		t.Skip(err)
+	}
+	// A subprocess can inherit PWD from a different working directory.
+	for _, pwd := range []string{root, filepath.Join(root, "missing")} {
+		r := req
+		r.Env = append(req.Env, "PWD="+pwd)
+		if got := r.workspaceDir(); got != req.WD {
+			t.Fatalf("unrelated PWD selected %q instead of %q", got, req.WD)
+		}
+	}
+	req.Env = append(req.Env, "GOWORK=auto", "PWD="+link)
+	var in discoveryInputs
+	if !in.captureConfig(req, map[string]bool{req.WD: true}) || in.validate() != unchanged {
+		t.Fatal("cannot capture initial module")
+	}
+	writeTestFile(t, filepath.Join(root, "go.work"), "go 1.25.0\nuse ./app\n")
+	if in.validate() != rediscover {
+		t.Fatal("missed a new workspace above the link")
+	}
+}
+
 // TestLauncherWorkspace covers a workspace selected outside the caller's
 // environment. Changes to its unused members can alter dependency versions.
 func TestLauncherWorkspace(t *testing.T) {
@@ -157,6 +248,44 @@ func TestLinkedProjectDefaults(t *testing.T) {
 	req.WD = link
 	req.Env = append(req.Env, "GOROOT=../sdk")
 	checkSDKChange(t, req, root)
+}
+
+// TestSDKLinkTarget covers a version manager that switches a current
+// directory link while leaving the GOROOT spelling and go.env unchanged.
+func TestSDKLinkTarget(t *testing.T) {
+	req := moduleRequest(t, ".")
+	link := filepath.Join(t.TempDir(), "current")
+	req.active.GOROOT = link
+	root := canonicalLoaderPath(t.TempDir())
+	other := canonicalLoaderPath(t.TempDir())
+	for _, dir := range []string{root, other} {
+		writeTestFile(t, filepath.Join(dir, "src", "bytes", "bytes.go"), "package bytes\n")
+	}
+	if err := os.Symlink(root, link); err != nil {
+		t.Skip(err)
+	}
+	var in discoveryInputs
+	if !in.captureConfig(req, map[string]bool{req.WD: true}) || in.validate() != unchanged {
+		t.Fatal("failed to capture the stable SDK")
+	}
+	pkg := &packageMeta{ImportPath: "bytes", ImportDir: filepath.Join(link, "src", "bytes"), Dir: filepath.Join(root, "src", "bytes")}
+	meta := map[string]*packageMeta{"bytes": pkg}
+	if !in.matchesModules(t.Context(), req, meta) {
+		t.Fatal("rejected a matching SDK link")
+	}
+	pkg.Dir = filepath.Join(other, "src", "bytes")
+	if in.matchesModules(t.Context(), req, meta) {
+		t.Error("accepted files from an SDK selected only during go list")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	if in.validate() != rediscover {
+		t.Error("reused declarations after a persistent SDK switch")
+	}
 }
 
 // TestLinkedGoDefaults covers an SDK that has its own go.env but

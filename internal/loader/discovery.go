@@ -132,6 +132,15 @@ func validateTarget(ctx context.Context, req goListRequest) error {
 	return nil
 }
 
+// commandEnv preserves the PWD that os/exec sets for a command with an
+// implicit environment. Adding build flags must not change its workspace.
+func (req goListRequest) commandEnv() []string {
+	if len(req.Env) != 0 {
+		return req.Env
+	}
+	return (&exec.Cmd{Dir: req.WD}).Environ()
+}
+
 // goCommand keeps each query in the caller's build environment and directory.
 func goCommand(ctx context.Context, req goListRequest, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "go", args...)
@@ -220,10 +229,7 @@ func packageSelectionEnv(env []string) []string {
 // goList can resolve workspace, replacement and vendor layouts without
 // asking the compiler to build archives just to discover the selected files.
 func goList(ctx context.Context, req goListRequest) (map[string]*packageMeta, error) {
-	if len(req.Env) == 0 {
-		req.Env = os.Environ()
-	}
-	req.Env = packageSelectionEnv(req.Env)
+	req.Env = packageSelectionEnv(req.commandEnv())
 	return queryGoList(ctx, req)
 }
 

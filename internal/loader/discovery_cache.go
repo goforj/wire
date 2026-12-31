@@ -96,6 +96,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		return nil, err
 	}
 	req.WD = wd
+	req.Env = req.commandEnv()
 	path, tool := requestCachePath(req, generator, options)
 	c := readRequest[T](path)
 	launcher := c.usesLauncher(tool)
@@ -258,10 +259,10 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v23", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v24", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
-		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
+		canonicalLoaderPath(req.WD), req.workspaceDir(), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
 	})
 	if err != nil {
 		return "", goTool{}
