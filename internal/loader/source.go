@@ -109,20 +109,21 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 // recordSource combines per-package measurements after all concurrent work
 // has stopped. Cumulative read and check times can exceed elapsed time.
 func (s *typedLoadStats) recordSource(n *sourcePackage) {
+	files := len(n.meta.GoFiles) + len(n.meta.CgoFiles)
 	s.packages++
-	s.filesRead += len(n.meta.GoFiles)
+	s.filesRead += files
 	s.read += n.read
 	s.parse += n.parse
 	s.typecheck += n.typecheck
 	if n.full {
 		s.localPackages++
-		s.localFilesRead += len(n.meta.GoFiles)
+		s.localFilesRead += files
 		s.localRead += n.read
 		s.localParse += n.parse
 		s.localTypecheck += n.typecheck
 	} else {
 		s.externalPackages++
-		s.externalFilesRead += len(n.meta.GoFiles)
+		s.externalFilesRead += files
 		s.externalRead += n.read
 		s.externalParse += n.parse
 		s.externalTypecheck += n.typecheck
@@ -203,10 +204,12 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 		return err
 	}
 	m := n.meta
-	if m.needsGeneratedGo() {
+	// SWIG creates declarations that are absent from Go source. A dependency
+	// using cgo may need C only inside function bodies that we can omit.
+	if len(m.SwigFiles)+len(m.SwigCXXFiles) > 0 || n.full && len(m.CgoFiles) > 0 {
 		return errNative
 	}
-	if len(m.GoFiles) == 0 {
+	if len(m.GoFiles)+len(m.CgoFiles) == 0 {
 		if m.Error == nil {
 			return fmt.Errorf("no readable source for %s", m.ImportPath)
 		}
@@ -271,6 +274,9 @@ func (g *sourceGraph) outline(n *sourcePackage) ([]*ast.File, []string, error) {
 			}
 			if name == "unsafe" {
 				continue
+			}
+			if name == "C" {
+				return nil, nil, errNative
 			}
 			path := resolvedImportTarget(m, name)
 			dep := g.nodes[path]

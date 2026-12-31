@@ -24,7 +24,7 @@ After selecting local files itself, Wire can use Go's index to resolve exact dep
 
 An imported package can define a provider set or re-export one from another module. For a variable such as `var New = service.New`, the type alone cannot tell Wire which constructor to call. Wire reads the initializer and follows it back to the original function or provider set.
 
-If Wire reaches a declaration that needs cgo or SWIG, it asks `go list -compiled` for the generated Go files. This step can run native build tools. Wire checks those files with the same type checker and writes `wire_gen.go` next to the original injector.
+For an imported function such as `func Read() int`, Wire can use the signature even if the body calls C. If the API itself uses a C type, or a package needs SWIG bindings, Wire asks `go list -compiled` for the generated Go files. Local cgo packages also need this step because Wire checks their function bodies. This can run native build tools. Wire checks the generated files with the same type checker and writes `wire_gen.go` next to the original injector.
 
 [parse.go](./wire/parse.go) builds a `ProviderSet` from providers, interface bindings, values, fields, and injector arguments. [analyze.go](./wire/analyze.go) resolves dependencies. [wire.go](./wire/wire.go) renders the calls and cleanup functions, copies the injector file's other declarations, and formats the output.
 

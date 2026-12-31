@@ -41,6 +41,12 @@ func FieldsOf(any, ...string) any { return nil }
 `,
 	})
 	writeTestModuleProxy(t, proxy, "example.org/dep", "v1.0.0", map[string]string{
+		"metrics/metrics.go": `package metrics
+
+/* static int count(void) { return 42; } */
+import "C"
+func Read() int { return int(C.count()) }
+`,
 		"model/model.go": `package model
 
 type Box[T any] struct { Item T }
@@ -105,6 +111,29 @@ func Init() int {wire.Build(service.New, consumer.Use);return 0}
 		t.Fatalf("populate module cache: %v\n%s", err, out)
 	}
 	return root, src, append(env, "GOPROXY=off")
+}
+
+// TestImportedCgoBody protects the warm path for packages whose exported
+// functions use native code without exposing any C types to their callers.
+func TestImportedCgoBody(t *testing.T) {
+	root, _, env := dependencySourceFixture(t)
+	env = append(env, "CGO_ENABLED=1", "CC=wire-no-compiler", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	writeTestSourceFile(t, filepath.Join(root, "wire.go"), `//go:build wireinject
+
+package app
+import ("github.com/goforj/wire"; "example.org/dep/metrics")
+func Init() int { wire.Build(metrics.Read); return 0 }
+`)
+	for i := range 2 {
+		hit := false
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			hit = hit || label == "generate.output_cache=hit"
+		})
+		gens, errs := Generate(ctx, root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("metrics.Read()")) || hit != (i == 1) {
+			t.Fatalf("generation %d: hit=%v, %v, %+v", i, hit, errs, gens)
+		}
+	}
 }
 
 // TestImportedProviderSource checks that saved declarations can recover

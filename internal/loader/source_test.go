@@ -130,6 +130,43 @@ func TestSourceGraphAliasMethods(t *testing.T) {
 	}
 }
 
+// TestExternalCgoDeclarations distinguishes a call in an imported function
+// body from an API whose types actually depend on native headers.
+func TestExternalCgoDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, declaration string
+		native            bool
+	}{
+		{"body only", "", false},
+		{"unreachable type", "type unused C.int", false},
+		{"exported alias", "type Count = C.int", true},
+		{"inferred variable", "var Count = C.count()", true},
+		{"private field", "type Meter struct{ value C.int }", true},
+		{"transitive type", "type count C.int\ntype Meter struct{ Value count }", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := sourceFixture(t)
+			l.reusable = make(map[string]*types.Package)
+			m := l.meta["example.org/dep"]
+			m.Imports = []string{"C", "example.org/dep/model"}
+			m.CgoFiles, m.GoFiles = m.GoFiles, nil
+			writeTestFile(t, m.CgoFiles[0], `package dep
+import "C"
+import "example.org/dep/model"
+func New() model.Value { C.count(); return model.Value{} }
+`+tc.declaration)
+			err := l.checkSourceGraph()
+			if tc.native {
+				if !errors.Is(err, errNative) || len(m.Declarations) != 0 {
+					t.Fatalf("native declarations cached or not requested: %v", err)
+				}
+			} else if err != nil || len(m.Declarations) == 0 || len(l.packages["example.org/app"].Errors) != 0 {
+				t.Fatalf("could not cache the Go signature: %v", err)
+			}
+		})
+	}
+}
+
 // TestSourceGraphDiagnostics keeps a type error on the affected package
 // without allowing the incomplete package to supply cached declarations.
 func TestSourceGraphDiagnostics(t *testing.T) {
