@@ -38,8 +38,8 @@ const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,SwigFi
 type goListRequest struct {
 	// sourceOnly asks for package membership without building compiler exports.
 	sourceOnly bool
-	// tool retains the path used to invoke Go before symlink resolution.
-	tool         string
+	// toolRoots lists the SDKs whose defaults can affect this selection.
+	toolRoots    []string
 	Fresh        bool
 	WD           string
 	Env          []string

@@ -142,19 +142,7 @@ func (req goListRequest) sdkRoots(saved []string) []string {
 		}
 		return []string{root}
 	}
-	if req.tool == "" {
-		return nil
-	}
-	root, resolved := goToolRoots(req.tool)
-	if root == resolved {
-		return []string{root}
-	}
-	return []string{root, resolved}
-}
-
-// goToolRoots keeps the SDK around a link distinct from the SDK it points to.
-func goToolRoots(tool string) (invoked, resolved string) {
-	return filepath.Dir(filepath.Dir(tool)), filepath.Dir(filepath.Dir(canonicalLoaderPath(tool)))
+	return req.toolRoots
 }
 
 // captureWorkspace includes modules outside the import graph because their

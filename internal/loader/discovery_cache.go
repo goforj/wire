@@ -105,7 +105,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 			path = ""
 		}
 	} else {
-		req.tool = tool
+		req.toolRoots = tool.roots
 	}
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
 	if c != nil && c.inputs.Launcher == launcher {
@@ -178,28 +178,47 @@ func (in *discoveryInputs) targetEnv(env []string) []string {
 	return env
 }
 
-// usesLauncher inspects the executable only on a miss. The standard
-// GOROOT/bin/go layout lets us locate the SDK defaults directly.
-func (c *CachedRequest[T]) usesLauncher(tool string) bool {
+// goTool identifies the command on PATH and the SDKs that can supply
+// its defaults. Unknown layouts require a query before cache reuse.
+type goTool struct {
+	path  string
+	roots []string
+}
+
+// usesLauncher inspects the executable only on a miss. The request key
+// already accounts for changes in the executable and its SDK directories.
+func (c *CachedRequest[T]) usesLauncher(tool goTool) bool {
 	if c != nil {
 		return c.inputs.Launcher.GOROOT != ""
 	}
-	if tool == "" {
+	if tool.path == "" {
 		return false
 	}
-	info, err := buildinfo.ReadFile(tool)
-	return err != nil || info.Path != "cmd/go" || !standardGoLayout(tool)
+	if len(tool.roots) == 0 {
+		return true
+	}
+	info, err := buildinfo.ReadFile(tool.path)
+	return err != nil || info.Path != "cmd/go"
 }
 
-// standardGoLayout keeps ordinary links fast. A loose copy of Go can use
-// a built-in SDK. A link can also find a cross-installed SDK one level
-// higher, as in bin/GOOS_GOARCH/go. Let Go resolve those cases.
-func standardGoLayout(tool string) bool {
-	if filepath.Base(filepath.Dir(tool)) != "bin" {
-		return false
+// goToolRoots keeps ordinary links fast. A linked bin/go can use either
+// installation's defaults. Let Go resolve loose copies and cross-installs
+// that can find a different SDK one directory higher.
+func goToolRoots(tool, resolved string) []string {
+	root := filepath.Dir(filepath.Dir(tool))
+	sdk := filepath.Dir(filepath.Dir(resolved))
+	if filepath.Base(filepath.Dir(tool)) != "bin" || !hasGoTools(sdk) {
+		return nil
 	}
-	root, resolved := goToolRoots(tool)
-	return hasGoTools(resolved) && (root == resolved || !hasGoTools(filepath.Dir(root)))
+	if root != sdk {
+		if hasGoTools(root) {
+			return []string{root, sdk}
+		}
+		if hasGoTools(filepath.Dir(root)) {
+			return nil
+		}
+	}
+	return []string{sdk}
 }
 
 // hasGoTools uses the same directory marker as cmd/go's GOROOT search.
@@ -220,43 +239,44 @@ func launcherSDK(ctx context.Context, req goListRequest) goSDK {
 	return sdk
 }
 
-// requestCachePath tracks both the invoked command and its destination.
-// A symlink can keep the same destination but select another SDK root.
-func requestCachePath(req goListRequest, generator string, options any) (string, string) {
+// requestCachePath includes the current SDK roots. Adding or removing a
+// pkg/tool directory can switch SDKs without changing the executable.
+func requestCachePath(req goListRequest, generator string, options any) (string, goTool) {
 	dirEnv, subdir := cachepaths.DiscoveryCacheDirEnv, "discovery-cache"
 	if generator != "" {
 		dirEnv, subdir = cachepaths.OutputCacheDirEnv, "output-cache"
 	}
 	dir, err := cachepaths.Dir(req.Env, dirEnv, subdir)
 	if err != nil {
-		return "", ""
+		return "", goTool{}
 	}
 	build := buildEnvironment(req.Env)
 	if indirectFlags(build["GOFLAGS"]) {
-		return "", ""
+		return "", goTool{}
 	}
 	// A package manager can replace Go or retarget a symlink without
 	// changing PATH. Its release tags determine which files are active.
 	tool, err := exec.LookPath("go")
 	if err != nil {
-		return "", ""
+		return "", goTool{}
 	}
 	resolved := canonicalLoaderPath(tool)
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", ""
+		return "", goTool{}
 	}
+	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v19", generator, options, cachepolicy.ModeLabel(),
-		tool, resolved, info.Size(), info.ModTime().UnixNano(),
+		"wire-request-v20", generator, options, cachepolicy.ModeLabel(),
+		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
 	})
 	if err != nil {
-		return "", ""
+		return "", goTool{}
 	}
 	digest := sha256.Sum256(data)
-	return filepath.Join(dir, hex.EncodeToString(digest[:])+".gob"), tool
+	return filepath.Join(dir, hex.EncodeToString(digest[:])+".gob"), goTool{path: tool, roots: roots}
 }
 
 // indirectFlags identifies build inputs outside the listed source directories.

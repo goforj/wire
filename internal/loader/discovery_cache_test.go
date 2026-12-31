@@ -670,33 +670,17 @@ func TestOutputPathCollision(t *testing.T) {
 	}
 }
 
-// TestGoToolLayout distinguishes a package manager's link to a standard SDK
-// from a cross-install and a loose copy of the same executable.
+// TestGoToolLayout checks the boundary between a direct SDK and the query
+// needed for a loose copy of Go or a nonstandard executable location.
 func TestGoToolLayout(t *testing.T) {
-	sdk := canonicalLoaderPath(t.TempDir())
+	sdk := t.TempDir()
 	tool := filepath.Join(sdk, "bin", "go")
-	writeTestFile(t, tool, "go")
-	if standardGoLayout(tool) {
+	if goToolRoots(tool, tool) != nil {
 		t.Fatal("trusted a bin directory outside an SDK")
 	}
 	writeTestFile(t, filepath.Join(sdk, "pkg", "tool", "compile"), "tool")
-	if !standardGoLayout(tool) || standardGoLayout(filepath.Join(sdk, "tools", "go")) {
+	if !slices.Equal(goToolRoots(tool, tool), []string{sdk}) || goToolRoots(filepath.Join(sdk, "tools", "go"), tool) != nil {
 		t.Fatal("expected only the standard bin directory to identify the SDK")
-	}
-	other := t.TempDir()
-	link := filepath.Join(other, "tools", "bin", "go")
-	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(tool, link); err != nil {
-		t.Skip(err)
-	}
-	if !standardGoLayout(link) {
-		t.Fatal("unnecessary query for a link to a standard SDK")
-	}
-	writeTestFile(t, filepath.Join(other, "pkg", "tool", "compile"), "tool")
-	if standardGoLayout(link) {
-		t.Fatal("ignored the SDK above the link")
 	}
 }
 
@@ -853,5 +837,65 @@ func TestLateInjectorError(t *testing.T) {
 	}
 	if c := readRequest[string](path); c == nil || !slices.Equal(c.Results, []string{"fixed"}) {
 		t.Fatal("a late error replaced the repaired injector")
+	}
+}
+
+// TestSDKLayoutChange toggles only the directories that make Go recognize
+// an SDK. The executable and its link stay unchanged.
+func TestSDKLayoutChange(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	real, alias := canonicalLoaderPath(t.TempDir()), canonicalLoaderPath(t.TempDir())
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	tool := filepath.Join(real, "bin", name)
+	writeTestFile(t, tool, "go")
+	if err := os.Chmod(tool, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(real, "pkg", "tool", "compile"), "tool")
+	bin := filepath.Join(alias, "tools", "bin")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool, filepath.Join(bin, name)); err != nil {
+		t.Skip(err)
+	}
+	t.Setenv("PATH", bin)
+	key := func(want ...string) string {
+		t.Helper()
+		path, tool := requestCachePath(req, "test", nil)
+		if !slices.Equal(tool.roots, want) {
+			t.Errorf("SDK roots = %v, want %v", tool.roots, want)
+		}
+		if path == "" {
+			t.Fatal("missing cache key")
+		}
+		return path
+	}
+	plain := key(real)
+	for _, tc := range []struct {
+		root string
+		want []string
+	}{
+		{filepath.Dir(bin), []string{filepath.Dir(bin), real}},
+		{alias, nil},
+	} {
+		root := tc.root
+		marker := filepath.Join(root, "pkg")
+		if err := os.Symlink(filepath.Join(real, "pkg"), marker); err != nil {
+			t.Fatal(err)
+		}
+		if key(tc.want...) == plain {
+			t.Errorf("missed the SDK at %s", root)
+		}
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		if key(real) != plain {
+			t.Fatalf("failed to restore the original key after removing %s", marker)
+		}
 	}
 }

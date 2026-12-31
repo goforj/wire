@@ -103,7 +103,7 @@ func TestRequestConfig(t *testing.T) {
 func TestToolchainDefaults(t *testing.T) {
 	req := moduleRequest(t, ".")
 	sdk := t.TempDir()
-	req.tool = filepath.Join(sdk, "bin", "go")
+	req.toolRoots = []string{sdk}
 	saved := t.TempDir()
 	goenv := filepath.Join(t.TempDir(), "env")
 	for _, tc := range []struct{ root, saved, want string }{
@@ -146,15 +146,7 @@ func TestLinkedGoDefaults(t *testing.T) {
 	req := moduleRequest(t, ".")
 	req.Env = append(req.Env, "GOROOT=")
 	source, alias := t.TempDir(), t.TempDir()
-	tool := filepath.Join(source, "bin", "go")
-	writeTestFile(t, tool, "go")
-	req.tool = filepath.Join(alias, "bin", "go")
-	if err := os.Mkdir(filepath.Dir(req.tool), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(tool, req.tool); err != nil {
-		t.Skip(err)
-	}
+	req.toolRoots = []string{alias, source}
 	checkSDKChange(t, req, alias)
 	checkSDKChange(t, req, source)
 }
