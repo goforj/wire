@@ -68,6 +68,11 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	if len(env) == 0 {
 		env = os.Environ()
 	}
+	// An explicit SDK root can supply a different default GOTOOLCHAIN
+	// without replacing the Go executable or changing the user's GOENV.
+	if root := envValue(env, "GOROOT"); filepath.IsAbs(root) {
+		config[filepath.Join(root, "go.env")] = ""
+	}
 	work := envValue(env, "GOWORK")
 	if work == "" || work == "auto" {
 		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {

@@ -98,8 +98,15 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	req.WD = wd
 	path, tool := requestCachePath(req, generator, options)
 	c := readRequest[T](path)
+	var launcher goSDK
+	if c.usesLauncher(tool) {
+		launcher = launcherSDK(ctx, req)
+		if launcher.GOROOT == "" {
+			path = ""
+		}
+	}
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
-	if c != nil && (c.inputs.LauncherDigest == "" || c.inputs.LauncherDigest == launcherDigest(ctx, req)) {
+	if c != nil && c.inputs.Launcher == launcher {
 		c.reused = true
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
@@ -109,17 +116,6 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	var before discoveryInputs
 	if path != "" && !before.captureConfig(req, map[string]bool{detectModuleRoot(req.WD): true}) {
 		path = ""
-	}
-	var launcher string
-	if path != "" {
-		// Only inspect the executable on a miss. The request key already
-		// identifies the file on PATH, even when a symlink is retargeted.
-		if info, err := buildinfo.ReadFile(tool); err != nil || info.Path != "cmd/go" {
-			launcher = launcherDigest(ctx, req)
-			if launcher == "" {
-				path = ""
-			}
-		}
 	}
 	for range 2 {
 		since := time.Now()
@@ -146,7 +142,8 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
-		if !inputs.matchesModules(ctx, selection, meta) || before.validate() != unchanged ||
+		if !launcher.matches(buildContext) || !inputs.matchesModules(ctx, selection, meta) ||
+			before.validate() != unchanged ||
 			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) {
 			before = inputs
 			continue
@@ -155,10 +152,10 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		// version. A validated repeat can reuse that fact on a type error.
 		inputs.SameGoVersion = buildContext != nil
 		// A switch during discovery must not be saved under either version.
-		if launcher != "" && launcherDigest(ctx, req) != launcher {
+		if launcher.GOROOT != "" && launcherSDK(ctx, req) != launcher {
 			return c, nil
 		}
-		inputs.LauncherDigest = launcher
+		inputs.Launcher = launcher
 		c.inputs, c.path = inputs, path
 		break
 	}
@@ -179,15 +176,29 @@ func (in *discoveryInputs) targetEnv(env []string) []string {
 	return env
 }
 
-// launcherDigest asks a version manager which toolchain it selects for
-// this directory. The launcher can stay in place across project upgrades.
-func launcherDigest(ctx context.Context, req goListRequest) string {
-	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT").Output()
-	var sdk struct{ GOVERSION, GOROOT string }
-	if err != nil || json.Unmarshal(out, &sdk) != nil || sdk.GOVERSION == "" || sdk.GOROOT == "" {
-		return ""
+// usesLauncher inspects the executable only on a miss. The request key
+// already tracks changes to the resolved Go command on PATH.
+func (c *CachedRequest[T]) usesLauncher(tool string) bool {
+	if c != nil {
+		return c.inputs.Launcher.GOROOT != ""
 	}
-	return contentDigest(out)
+	if tool == "" {
+		return false
+	}
+	info, err := buildinfo.ReadFile(tool)
+	return err != nil || info.Path != "cmd/go"
+}
+
+// launcherSDK checks the current project because a launcher can stay
+// in place across upgrades. An incomplete reply disables cache reuse.
+func launcherSDK(ctx context.Context, req goListRequest) goSDK {
+	defer logTiming(ctx, "loader.discovery.launcher.wall", time.Now())
+	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT").Output()
+	var sdk goSDK
+	if err != nil || json.Unmarshal(out, &sdk) != nil || sdk.GOVERSION == "" || sdk.GOROOT == "" {
+		return goSDK{}
+	}
+	return sdk
 }
 
 // requestCachePath returns the entry and the resolved Go executable used
@@ -217,7 +228,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 		return "", ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v15", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v16", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

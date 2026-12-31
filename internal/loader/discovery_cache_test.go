@@ -691,6 +691,9 @@ func TestGoLauncher(t *testing.T) {
 	bin := t.TempDir()
 	script := `#!/bin/sh
 IFS= read -r GOROOT < .sdk || exit 1
+if [ "$3" = GOMOD ] && [ -f .during ]; then
+	IFS= read -r GOROOT < .during || exit 1
+fi
 export GOROOT
 if [ -f .reply ] && [ "$*" = "env -json GOVERSION GOROOT" ]; then
 	cat .reply
@@ -706,7 +709,7 @@ exec "$GOROOT/bin/go" "$@"
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "GOTOOLCHAIN=local", "WIRE_CACHE_DIR="+t.TempDir())
-	selectSDK := func(dir string, wantHit bool) {
+	selectSDK := func(dir string, wantHit bool) bool {
 		t.Helper()
 		writeTestFile(t, filepath.Join(req.WD, ".sdk"), dir+"\n")
 		cache, err := discover[string](t.Context(), req, "test", nil)
@@ -719,6 +722,7 @@ exec "$GOROOT/bin/go" "$@"
 		if err := cache.Store([]string{"ok"}); err != nil {
 			t.Fatal(err)
 		}
+		return cache.inputs.SameGoVersion
 	}
 	selectSDK(sdk, false)
 	selectSDK(sdk, true)
@@ -744,6 +748,21 @@ exec "$GOROOT/bin/go" "$@"
 	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
 	writeTestFile(t, filepath.Join(req.WD, ".switch"), other+"\n")
 	selectSDK(sdk, false)
+	selectSDK(sdk, false)
+	if !selectSDK(sdk, true) {
+		// A different host toolchain delegates file selection to Go.
+		return
+	}
+
+	// A brief switch can leave both launcher checks in agreement, even
+	// though the module scan used a different SDK for its release tags.
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
+	during := filepath.Join(req.WD, ".during")
+	writeTestFile(t, during, other+"\n")
+	selectSDK(sdk, false)
+	if err := os.Remove(during); err != nil {
+		t.Fatal(err)
+	}
 	selectSDK(sdk, false)
 	selectSDK(sdk, true)
 }

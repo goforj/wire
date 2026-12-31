@@ -33,7 +33,8 @@ func TestRequestConfig(t *testing.T) {
 	app := filepath.Join(base, "app")
 	lib := filepath.Join(base, "lib")
 	goenv := filepath.Join(base, "goenv")
-	req := goListRequest{WD: app, Env: []string{"GOENV=" + goenv}}
+	sdk := filepath.Join(base, "sdk")
+	req := goListRequest{WD: app, Env: []string{"GOENV=" + goenv, "GOROOT=" + sdk}}
 	writeTestFile(t, filepath.Join(app, "go.mod"), "module app\nreplace a.example/mod => ../local\nreplace b.example/mod => b.example/mod v1.0.0\n")
 	writeTestFile(t, filepath.Join(lib, "go.mod"), "module lib\n")
 	writeTestFile(t, goenv, "GOOS=linux\n")
@@ -65,6 +66,8 @@ func TestRequestConfig(t *testing.T) {
 		{filepath.Join(lib, "child", "go.mod"), "module split\n"},
 		{filepath.Join(app, "vendor", "modules.txt"), "# lib\n"},
 		{goenv, "GOOS=windows\n"},
+		{filepath.Join(sdk, "go.env"), "GOTOOLCHAIN=go1.25.1\n"},
+		{filepath.Join(sdk, "go.env"), "GOTOOLCHAIN=go1.27.0\n"},
 	} {
 		in := snapshot()
 		writeTestFile(t, change.name, change.content)

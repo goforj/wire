@@ -60,7 +60,7 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 
 | Change | Next generation |
 |---|---|
-| No inputs changed | Return all results without decoding the package graph or starting Go. |
+| No inputs changed | Return the saved results without decoding the package graph. |
 | Only a local dependency function body changed | Reuse the output if the dependency's declarations stayed the same. |
 | A target file or another package's declaration changed | Check the edited packages and their importers against the same package selection. |
 | A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
@@ -68,7 +68,9 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 
 A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo and SWIG packages bypass this cache because a header can change a Go type.
 
-Wire checks the resolved path, size, and modification time of the Go executable. If one changes, Wire selects files again because Go release tags may have changed.
+With a direct Go installation, an unchanged request can skip starting Go. Wire checks the executable's resolved path, size, and modification time. If you set an absolute `GOROOT`, Wire also tracks its `go.env` file.
+
+A version manager can switch Go versions without changing the launcher on `PATH`. For these installations, Wire runs `go env -json GOVERSION GOROOT` before reusing a result. When selecting files, Wire verifies that the launcher and the module scan agreed on the toolchain. This prevents a temporary switch from caching the wrong provider for a build tag such as `go1.27`.
 
 ## Diagnostics and loader modes
 
@@ -104,6 +106,7 @@ The first command reports how Wire selected the files unless the result was alre
 
 | Trace entry | Meaning |
 |---|---|
+| `loader.discovery.launcher.wall` | Time spent asking a launcher which Go toolchain it selected. |
 | `loader.discovery.module.packages` | Number of local packages Wire selected directly. |
 | `loader.discovery.external.imports` | Number of distinct imports outside the main module. |
 | `loader.discovery.external.wall` | Time Wire spent selecting dependency sources directly. |
