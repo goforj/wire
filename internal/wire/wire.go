@@ -140,16 +140,12 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 			debugf(ctx, "generate.loader=declarations")
 		} else if auto {
 			debugf(ctx, "generate.diagnostics=declarations")
-			if req.SourcePackages == nil {
-				paths := make(map[string]bool)
-				for _, result := range results {
-					needed, _ := diagnosticSources(result.Errs)
-					maps.Copy(paths, needed)
-				}
-				if len(paths) != 0 {
-					req.SourcePackages = paths
-					continue
-				}
+			paths := make(map[string]bool)
+			for _, result := range results {
+				maps.Copy(paths, diagnosticSources(result.Errs))
+			}
+			if requestSources(&req, paths) {
+				continue
 			}
 		}
 		cacheGeneration(ctx, cache, opts, results)
@@ -203,23 +199,22 @@ func mayDeclare(pkg *packages.Package, name string) bool {
 	return false
 }
 
-// diagnosticSources accepts a set of provider errors only when every
-// diagnostic can identify the source it needs. Other errors need full loading.
-func diagnosticSources(errs []error) (map[string]bool, bool) {
+// diagnosticSources collects every recoverable source location, even when
+// another injector in the same package has an unrelated error.
+func diagnosticSources(errs []error) map[string]bool {
 	paths := make(map[string]bool)
 	for _, err := range errs {
 		var issue interface{ requiredSources() []string }
 		if !errors.As(err, &issue) {
-			return nil, false
+			continue
 		}
 		for _, path := range issue.requiredSources() {
-			if path == "" {
-				return nil, false
+			if path != "" {
+				paths[path] = true
 			}
-			paths[path] = true
 		}
 	}
-	return paths, len(errs) > 0
+	return paths
 }
 
 // completeInjectors rejects partial and empty output so neither can enter the cache.

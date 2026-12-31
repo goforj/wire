@@ -23,9 +23,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
-	"time"
 )
 
 // moduleRequest creates a native module that can be selected independently
@@ -248,19 +246,20 @@ func TestDeclarationModuleStartupTags(t *testing.T) {
 	}
 }
 
-// TestDeclarationModuleTags keeps Go's diagnostic for mixed tag separators.
+// TestDeclarationModuleTags checks that module discovery and Go agree on the
+// selected files even when Wire adds its own tag.
 func TestDeclarationModuleTags(t *testing.T) {
 	req := moduleRequest(t, ".")
-	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
-	req.Tags = "first,second"
-	var fallback bool
-	ctx := WithTiming(t.Context(), func(key string, _ time.Duration) {
-		fallback = fallback || strings.HasPrefix(key, "loader.discovery.full=")
-	})
-	_, want := goList(t.Context(), req)
-	_, got := listPackages(ctx, req)
-	if !fallback || want == nil || got == nil || got.Error() != want.Error() {
-		t.Fatalf("fallback=%t, got %v, want %v", fallback, got, want)
+	want := filepath.Join(req.WD, "app.go")
+	writeTestFile(t, want, "//go:build wireinject && first && second\n\npackage app\n")
+	for _, tags := range []string{"first,second", "first second"} {
+		req.Tags = tags
+		for _, list := range []func(context.Context, goListRequest) (map[string]*packageMeta, error){listPackages, goList} {
+			meta, err := list(t.Context(), req)
+			if got := meta["example.org/app"]; err != nil || got == nil || !slices.Equal(got.GoFiles, []string{want}) {
+				t.Fatalf("tags=%q: selected %+v, error %v", tags, got, err)
+			}
+		}
 	}
 }
 

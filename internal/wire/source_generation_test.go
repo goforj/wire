@@ -60,6 +60,9 @@ func Need(value model.Value) int { return value.Item }
 func hidden() int { return 1 }
 const über = 2
 // commentOnly is not a declaration.
+func Bad() (int, int) { return 0, 0 }
+func Duplicate(n, m int) model.Value { return model.Value{} }
+var Constructor = New
 `,
 		"service.go": `package service
 
@@ -102,6 +105,35 @@ func Init() int {wire.Build(service.New, consumer.Use);return 0}
 		t.Fatalf("populate module cache: %v\n%s", err, out)
 	}
 	return root, src, append(env, "GOPROXY=off")
+}
+
+// TestImportedProviderSource checks that saved declarations can recover
+// initializer expressions and exact columns for invalid provider signatures.
+func TestImportedProviderSource(t *testing.T) {
+	root, src, env := dependencySourceFixture(t)
+	env = append(env, "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_OUTPUT_CACHE=1")
+	for _, tc := range []struct{ name, want string }{
+		{"New", ""},
+		{"Bad", "provider.go:14:6: wrong signature for provider Bad"},
+		{"Duplicate", "provider.go:15:6: provider has multiple parameters of type int"},
+		{"Constructor", ""},
+	} {
+		writeTestSourceFile(t, filepath.Join(root, "wire.go"), strings.Replace(src, "service.New", "service."+tc.name, 1))
+		gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 {
+			t.Fatalf("%s: %v, %+v", tc.name, errs, gens)
+		}
+		_, show := Load(t.Context(), root, env, "", []string{"."})
+		for _, errs := range [][]error{gens[0].Errs, Check(t.Context(), root, env, "", []string{"."}), show} {
+			if tc.want == "" {
+				if len(errs) != 0 || !bytes.Contains(gens[0].Content, []byte("service.New(")) {
+					t.Fatalf("%s: %v\n%s", tc.name, errs, gens[0].Content)
+				}
+			} else if len(errs) != 1 || !strings.Contains(errs[0].Error(), tc.want) {
+				t.Fatalf("%s: %v, want %s", tc.name, errs, tc.want)
+			}
+		}
+	}
 }
 
 // TestGenerateFromDependencySource runs generation against real downloaded
@@ -459,22 +491,19 @@ func testEditedInjectorDiagnostics(t *testing.T, root string, env []string, inje
 	}
 }
 
-// TestDiagnosticSources allows only diagnostics with recoverable source locations.
+// TestDiagnosticSources keeps recoverable locations alongside unrelated errors.
 func TestDiagnosticSources(t *testing.T) {
 	issue := &MissingProviderError{providerPositions: providerPositions{"service", "service"}}
 	graph := &GraphError{providerPositions: providerPositions{"consumer", "service"}}
-	if paths, ok := diagnosticSources([]error{issue, graph}); !ok || len(paths) != 2 || !paths["service"] || !paths["consumer"] {
-		t.Fatalf("source request: %v, %v", paths, ok)
-	}
-	if _, ok := diagnosticSources([]error{issue, errors.New("unrelated failure")}); ok {
-		t.Fatal("accepted a partial diagnostic")
+	if paths := diagnosticSources([]error{issue, graph, errors.New("unrelated failure")}); len(paths) != 2 || !paths["service"] || !paths["consumer"] {
+		t.Fatalf("source request: %v", paths)
 	}
 	unknown := new(GraphError)
 	unknown.providerPosition(nil, token.Position{})
-	if _, ok := diagnosticSources([]error{unknown}); ok {
+	if len(diagnosticSources([]error{unknown})) != 0 {
 		t.Fatal("accepted an unknown provider package")
 	}
-	if _, ok := diagnosticSources(nil); ok {
+	if len(diagnosticSources(nil)) != 0 {
 		t.Fatal("accepted an empty target")
 	}
 }

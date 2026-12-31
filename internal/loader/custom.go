@@ -53,11 +53,19 @@ type packageMeta struct {
 	Export          string
 	GoFiles         []string
 	CgoFiles        []string
+	SwigFiles       []string
+	SwigCXXFiles    []string
 	CompiledGoFiles []string
 	Imports         []string
 	ImportMap       map[string]string
 	Module          *goListModule
 	Error           *goListError
+}
+
+// needsGeneratedGo reports whether checking this package requires Go's
+// translation of a native binding into Go declarations.
+func (m *packageMeta) needsGeneratedGo() bool {
+	return len(m.CgoFiles)+len(m.SwigFiles)+len(m.SwigCXXFiles) > 0
 }
 
 type goListModule struct {
@@ -71,6 +79,7 @@ type goListModule struct {
 }
 
 type goListError struct {
+	Pos string
 	Err string
 }
 
@@ -153,7 +162,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 			meta = nil
 		}
 	}
-	if len(meta) == 0 {
+	if meta == nil {
 		var err error
 		meta, err = runGoList(ctx, goListRequest{
 			WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
@@ -165,6 +174,11 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		}
 	}
 	paths := nonDepRootImportPaths(meta)
+	if declarations && len(meta) == 0 {
+		// Go returns no records for an unmatched wildcard. A missing
+		// explicit target instead has a record with a package error.
+		return &PackageLoadResult{Backend: ModeCustom, Discovery: req.Discovery}, nil
+	}
 	if len(paths) == 0 {
 		return nil, unsupportedError{reason: "no root packages from metadata"}
 	}
@@ -185,7 +199,7 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 		}
 	} else {
 		for _, pkg := range meta {
-			if len(pkg.CgoFiles) > 0 && (!pkg.DepOnly || isLocalSourcePackage(l.workspace, pkg)) {
+			if pkg.needsGeneratedGo() && (!pkg.DepOnly || isLocalSourcePackage(l.workspace, pkg)) {
 				return nil, unsupportedError{reason: "local cgo source requires the native Go package loader"}
 			}
 		}
@@ -282,9 +296,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		pkg.Types = typed
 		return pkg, nil
 	}
-	// Wildcards include ordinary roots. Check their bodies without retaining
-	// expression maps unless they define or re-export a Wire marker.
-	needFullState := packageImportsWire(meta) || isTarget && !isLocal || l.source == nil && isLocal
+	// Ordinary imports rarely need expression maps. Keep them when Wire
+	// follows a provider variable back to its initializer.
+	needFullState := packageImportsWire(meta) || l.requiredSource[path] || isTarget && !isLocal || l.source == nil && isLocal
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -392,6 +406,11 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Types = tpkg
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
+	// Prefer the checker's precise source location when discovery and
+	// parsing diagnose the same file. Go alone enforces import visibility.
+	if l.source != nil && len(pkg.Errors) == 0 {
+		appendPackageMetaError(pkg, meta)
+	}
 	if l.source != nil && len(pkg.Errors) > 0 {
 		// Wire reports root diagnostics. A broken import may still expose
 		// types to its caller, but cannot authorize a reusable result.
@@ -932,16 +951,21 @@ func packageModule(mod *goListModule) *packages.Module {
 	}
 }
 
-func appendPackageMetaError(pkg *packages.Package, meta *packageMeta) bool {
-	if pkg == nil || meta == nil || meta.Error == nil || strings.TrimSpace(meta.Error.Err) == "" {
-		return false
+// appendPackageMetaError keeps Go's diagnostic for a package without usable source.
+func appendPackageMetaError(pkg *packages.Package, meta *packageMeta) {
+	if meta.Error != nil && strings.TrimSpace(meta.Error.Err) != "" {
+		pkg.Errors = append(pkg.Errors, meta.Error.diagnostic())
 	}
-	pkg.Errors = append(pkg.Errors, packages.Error{
-		Pos:  "-",
-		Msg:  meta.Error.Err,
-		Kind: packages.ListError,
-	})
-	return true
+}
+
+// diagnostic preserves the location reported by Go. Native tools can also
+// supply a multiline error with its own trailing newline.
+func (e *goListError) diagnostic() packages.Error {
+	pos := e.Pos
+	if pos == "" {
+		pos = "-"
+	}
+	return packages.Error{Pos: pos, Msg: strings.TrimRight(e.Err, "\r\n"), Kind: packages.ListError}
 }
 
 func resolvedImportTarget(meta *packageMeta, importPath string) string {

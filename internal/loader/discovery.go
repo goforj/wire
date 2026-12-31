@@ -31,7 +31,7 @@ import (
 
 // goListFields excludes transitive dependency lists and other data that would
 // otherwise be encoded and discarded for every package in the graph.
-const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
+const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,SwigFiles,SwigCXXFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
 
 type goListRequest struct {
 	// sourceOnly asks for package membership without building compiler exports.
@@ -42,6 +42,12 @@ type goListRequest struct {
 	Tags         string
 	Patterns     []string
 	SkipCompiled bool
+}
+
+// wireBuildTags accepts both spellings supported by the Go command. Mixing
+// spaces with commas in a single flag can turn two tags into one literal tag.
+func wireBuildTags(tags string) []string {
+	return append([]string{"wireinject"}, strings.Fields(strings.ReplaceAll(tags, ",", " "))...)
 }
 
 // runGoList shares input validation with generation for callers that only need metadata.
@@ -154,11 +160,7 @@ func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMet
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
 	}
-	if req.Tags != "" {
-		args = append(args, "-tags=wireinject "+req.Tags)
-	} else {
-		args = append(args, "-tags=wireinject")
-	}
+	args = append(args, "-tags="+strings.Join(wireBuildTags(req.Tags), ","))
 	args = append(args, "--")
 	args = append(args, req.Patterns...)
 

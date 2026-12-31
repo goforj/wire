@@ -52,6 +52,141 @@ func declarationFixture(t *testing.T) (string, func(string, string)) {
 	return root, write
 }
 
+// TestEmptyWildcard distinguishes an empty match from a missing package.
+// A project may have no injectors for the selected build tags.
+func TestEmptyWildcard(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	write("empty/inactive.go", "//go:build wire_disabled\n\npackage empty\n")
+	for _, pattern := range []string{"./empty/...", "./absent/...", "./absent"} {
+		wantError := pattern != "./empty/..."
+		for range 2 {
+			patterns := []string{pattern}
+			got, errs := Generate(t.Context(), root, env, patterns, nil)
+			if len(got) != 0 || (len(errs) > 0) != wantError {
+				t.Fatalf("generate %s: %v, %v", pattern, got, errs)
+			}
+			if errs := Check(t.Context(), root, env, "", patterns); (len(errs) > 0) != wantError {
+				t.Fatalf("check %s: %v", pattern, errs)
+			}
+			info, errs := Load(t.Context(), root, env, "", patterns)
+			if (len(errs) > 0) != wantError || !wantError && (len(info.Injectors) != 0 || len(info.Sets) != 0) {
+				t.Fatalf("show %s: %v, %v", pattern, info, errs)
+			}
+		}
+	}
+}
+
+// TestDeclarationSourceErrors preserves the Go file, line and column when
+// package discovery and the parser both diagnose the same source file.
+func TestDeclarationSourceErrors(t *testing.T) {
+	for _, tc := range []struct{ name, src, want string }{
+		{"missing clause", "// file\n", "wire.go:1:9: expected 'package'"},
+		{"mixed packages", "package other\n", "wire.go:1:1: package other; expected package app"},
+		{"invalid import", "package app\nimport \"invalid path\"\n", "wire.go:2:8: invalid import path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, write := declarationFixture(t)
+			write("app.go", "package app\n")
+			write("wire.go", tc.src)
+			env := declarationCacheEnv(t)
+			for range 2 {
+				_, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+				if len(errs) == 0 || !strings.Contains(errs[0].Error(), tc.want) {
+					t.Fatalf("generation errors: %v, want %q", errs, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestSourceImportCycle reports the chain from the selected root, independent
+// of the order in which the loader discovers packages.
+func TestSourceImportCycle(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("app.go", "package app\nimport _ \"example.com/di/dep\"\n")
+	write("dep/dep.go", "package dep\nimport _ \"example.com/di/other\"\n")
+	write("other/other.go", "package other\nimport _ \"example.com/di/dep\"\n")
+	env := declarationCacheEnv(t)
+	const want = "import cycle not allowed: import stack: [example.com/di example.com/di/dep example.com/di/other example.com/di/dep]"
+	for range 3 {
+		if errs := Check(t.Context(), root, env, "", []string{"."}); len(errs) != 1 || !strings.Contains(errs[0].Error(), want) {
+			t.Fatalf("import cycle: %v", errs)
+		}
+	}
+}
+
+// TestTaggedProviderSelection verifies the CLI's comma-separated tag list
+// selects the same provider for Wire and the final Go build.
+func TestTaggedProviderSelection(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Init() int {wire.Build(Set); return 0}\n")
+	write("default.go", "//go:build !extra || !more\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Normal() int { return 1 }\nvar Set = wire.NewSet(Normal)\n")
+	write("extra.go", "//go:build extra && more\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Extra() int { return 2 }\nvar Set = wire.NewSet(Extra)\n")
+	env := declarationCacheEnv(t)
+	for _, mode := range []string{"auto", "custom", "fallback"} {
+		for _, tags := range []string{"extra,more", "extra more"} {
+			opts := &GenerateOptions{Tags: tags}
+			gens, errs := Generate(t.Context(), root, append(env, "WIRE_LOADER_MODE="+mode), []string{"."}, opts)
+			if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("Extra()")) {
+				t.Fatalf("mode=%s tags=%q: %v, %+v", mode, tags, errs, gens)
+			}
+			if mode == "auto" && tags == "extra,more" {
+				write("wire_gen.go", string(gens[0].Content))
+				cmd := exec.CommandContext(t.Context(), "go", "test", "-tags="+tags, ".")
+				cmd.Dir, cmd.Env = root, env
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("tagged build: %v\n%s", err, out)
+				}
+			}
+		}
+	}
+}
+
+// TestProviderVariable follows constructor aliases through packages that
+// have no direct dependency on Wire. Only the initializer identifies the call.
+func TestProviderVariable(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("impl/impl.go", "package impl\nfunc New() int { return 42 }\nfunc Other() int { return 7 }\n")
+	write("facade/new.go", "package facade\nimport \"example.com/di/impl\"\nvar New = impl.New\n")
+	write("api/api.go", "package api\nimport \"example.com/di/facade\"\nvar Constructor = facade.New\n")
+	write("wire.go", "//go:build wireinject\n\npackage app\nimport (\"github.com/goforj/wire\"; \"example.com/di/api\")\nfunc Init() int {wire.Build(api.Constructor); return 0}\n")
+	env := declarationCacheEnv(t)
+	for _, name := range []string{"New", "Other", "New"} {
+		write("facade/new.go", "package facade\nimport \"example.com/di/impl\"\nvar New = impl."+name+"\n")
+		for _, cache := range []string{"0", "1", "1"} {
+			gens, errs := Generate(t.Context(), root, append(env, "WIRE_OUTPUT_CACHE="+cache), []string{"."}, nil)
+			if len(errs) > 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("impl."+name+"()")) {
+				t.Fatalf("%s cache=%s: %v, %+v", name, cache, errs, gens)
+			}
+			if errs := Check(t.Context(), root, env, "", []string{"."}); len(errs) > 0 {
+				t.Fatalf("check %s: %v", name, errs)
+			}
+		}
+	}
+}
+
+// TestProviderSetVariable checks a re-export whose static type gives no
+// indication that Wire needs its initializer.
+func TestProviderSetVariable(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("service/set.go", "package service\nimport \"github.com/goforj/wire\"\nfunc New() int {return 42}\nvar Set = wire.NewSet(New)\n")
+	write("api/api.go", "package api\nimport \"example.com/di/service\"\nvar Set any = service.Set\n")
+	write("wire.go", "//go:build wireinject\n\npackage app\nimport (\"github.com/goforj/wire\"; \"example.com/di/api\")\nfunc Init() int {wire.Build(api.Set); return 0}\n")
+	env := declarationCacheEnv(t)
+	for range 2 {
+		gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("service.New()")) {
+			t.Fatalf("provider set: %v, %+v", errs, gens)
+		}
+	}
+	write("api/api.go", "package api\nfunc pair() (int, int) {return 1, 2}\nvar _, Set = pair()\n")
+	errs := Check(t.Context(), root, env, "", []string{"."})
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "is not a provider") {
+		t.Fatalf("unsupported multi-valued initializer: %v", errs)
+	}
+}
+
 // TestDeclarationGeneration verifies the actual path taken as well as the generated bytes.
 func TestDeclarationGeneration(t *testing.T) {
 	root, write := declarationFixture(t)
@@ -293,6 +428,26 @@ func declarationCacheEnv(t *testing.T) []string {
 		"WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
 }
 
+// TestCheckAfterProviderEdit verifies that one edit does not permanently
+// switch subsequent checks back to parsing the dependency.
+func TestCheckAfterProviderEdit(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", "//go:build wireinject\n\npackage app\nimport (\"example.com/di/dep\"; \"github.com/goforj/wire\")\nfunc Init() dep.T {wire.Build(dep.New); return dep.T{}}\n")
+	env := declarationCacheEnv(t)
+	for _, field := range []string{"", "N int", ""} {
+		write("dep/dep.go", "package dep\ntype T struct{"+field+"}\nfunc New() T {return T{}}\n")
+		for i := range 2 {
+			reused := false
+			ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+				reused = reused || label == "loader.declarations.reused=1"
+			})
+			if errs := Check(ctx, root, env, "", []string{"."}); len(errs) != 0 || reused != (i == 1) {
+				t.Fatalf("field %q, check %d: reused=%v, errors=%v", field, i, reused, errs)
+			}
+		}
+	}
+}
+
 // TestCheckDuringProviderEdit catches a compiler export that predates the
 // source Wire fingerprints, even when the editor preserves the timestamp.
 func TestCheckDuringProviderEdit(t *testing.T) {
@@ -402,26 +557,26 @@ func Init() lib.Box[time.Time] { wire.Build(relay.Set, Now); return lib.Box[time
 	check("Now", "", "")
 	check("Today", "1", "")
 	check("Tomorrow", "1", "")
-	// A dependency edit retires its previous types for the rest of this
-	// selection, including when only a body changed and output was reused.
+	// Reusing output after a body edit must not revive the old declarations.
+	// The first actual check replaces them for the next edit.
 	write("lib/lib.go", strings.Replace(lib, "Value:t", "Value:t.UTC()", 1))
 	if gens, errs := Generate(t.Context(), root, env, []string{"./app"}, nil); len(errs) > 0 || len(gens) != 1 || len(gens[0].Errs) > 0 {
 		t.Fatalf("body edit: %v %+v", errs, gens)
 	}
 	check("Later", "", "")
-	check("Soon", "", "")
+	check("Soon", "1", "")
 	write("lib/lib.go", strings.Replace(lib, "t Stamp", "n int, t Stamp", 1))
 	check("Future", "", "no provider found for int")
 	write("lib/lib.go", strings.Replace(lib, "New(", "Next(", 1))
 	write("providers/set.go", strings.Replace(set, "lib.New", "lib.Next", 1))
 	check("Start", "", "")
-	check("End", "", "")
+	check("End", "1", "")
 	write("lib/lib.go", strings.ReplaceAll(lib, "New(", "Other("))
 	check("Missing", "", "set.go:3:23: unknown pattern")
 	write("lib/lib.go", lib)
 	write("providers/set.go", set)
 	check("Fixed", "", "")
-	check("Again", "", "")
+	check("Again", "1", "")
 	write("lib/extra.go", "package lib\n")
 	check("Rediscover", "", "")
 	check("Reused", "1", "")
@@ -474,7 +629,7 @@ func Init() Named {
 			check("Rename", "3", "")
 			write("domain/key.go", strings.Replace(domain, "int", "int64", 1))
 			check("Resized", "1", "")
-			check("Later", "1", "")
+			check("Later", "3", "")
 			write("domain/key.go", strings.Replace(domain, "Name()", "Other()", 1))
 			check("Broken", "1", "does not implement")
 			write("domain/key.go", domain)

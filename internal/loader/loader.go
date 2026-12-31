@@ -48,19 +48,20 @@ const (
 
 // DiscoverySnapshot keeps Go's package selection consistent across loading paths.
 type DiscoverySnapshot struct {
-	meta       map[string]*packageMeta
-	sources    map[string]checkedSource
-	localTypes declarationBundle
-	cacheTypes bool
-	sourceOnly bool
-	stale      atomic.Bool
+	meta         map[string]*packageMeta
+	sources      map[string]checkedSource
+	localTypes   declarationBundle
+	typesUpdated bool
+	cacheTypes   bool
+	sourceOnly   bool
+	stale        atomic.Bool
 }
 
 // PackageLoadRequest describes one set of targets and their build environment.
 type PackageLoadRequest struct {
 	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
 	FreshDiscovery bool
-	// SourcePackages identifies declarations that need exact source positions or private names.
+	// SourcePackages identifies imports needing initializers, exact columns or private names.
 	SourcePackages map[string]bool
 	WD             string
 	Env            []string

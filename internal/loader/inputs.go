@@ -103,7 +103,7 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 			inputs.Links[m.ImportDir] = m.Dir
 		}
 		// C headers and compiler flags can affect types without a Go edit.
-		if len(m.CgoFiles) > 0 {
+		if m.needsGeneratedGo() {
 			return inputs, false
 		}
 		if mod := localSourceModule(m.Module); mod != nil {
@@ -214,7 +214,7 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 		}
 	}
 	bc := build.Default
-	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(strings.ReplaceAll(req.Tags, ",", " "))...)
+	bc.BuildTags = wireBuildTags(req.Tags)
 	env := req.Env
 	if len(env) == 0 {
 		env = os.Environ()
@@ -278,7 +278,7 @@ func (in *discoveryInputs) validate() cacheState {
 	return in.checkSources(true)
 }
 
-// markChanges remembers all edits since the last package selection. A second
+// markChanges remembers all edits since the last declaration bundle. A second
 // edit elsewhere must not resurrect an older declaration from the first file.
 func (in *discoveryInputs) markChanges(meta map[string]*packageMeta) {
 	dirs := make(map[string]bool)
@@ -322,7 +322,7 @@ func (c *CachedRequest[T]) sameImports() bool {
 // matchesImports reads the selected files through the same snapshot used for
 // generation. Losing the last use of an import requires fresh discovery too.
 func (d *DiscoverySnapshot) matchesImports(m *packageMeta) bool {
-	if len(m.GoFiles) == 0 || len(m.ImportMap) != 0 || len(m.CgoFiles) != 0 {
+	if len(m.GoFiles) == 0 || len(m.ImportMap) != 0 || m.needsGeneratedGo() {
 		return false
 	}
 	imports := make(map[string]bool)
@@ -478,6 +478,9 @@ func statDiscoveryDir(path string, recursive bool) (discoveryDirMeta, bool) {
 			if recursive && name != "testdata" {
 				m.Entries = append(m.Entries, name+"/")
 			}
+		case isSWIGFile(name):
+			// A new binding can add Go declarations without a .go edit.
+			return m, false
 		case name == "go.mod", strings.HasSuffix(name, ".go") && (recursive || !strings.HasSuffix(name, "_test.go")):
 			m.Entries = append(m.Entries, name)
 		}

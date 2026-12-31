@@ -279,17 +279,13 @@ func loadInfo(ctx context.Context, wd string, env []string, tags string, pattern
 			return nil, errs
 		}
 		info, errs := analyzePackages(ctx, pkgs)
-		if req.LoaderMode == loader.ModeAuto && req.SourcePackages == nil {
-			paths, _ := diagnosticSources(errs)
-			if len(errs) == 0 && positions {
-				paths = info.providerSources()
-			}
-			if len(paths) != 0 {
-				req.SourcePackages = paths
-				continue
-			}
+		paths := diagnosticSources(errs)
+		if len(errs) == 0 && positions {
+			paths = info.providerSources()
 		}
-		return info, errs
+		if !requestSources(&req, paths) {
+			return info, errs
+		}
 	}
 }
 
@@ -431,20 +427,34 @@ func load(ctx context.Context, req *loader.PackageLoadRequest) ([]*packages.Pack
 		req.Discovery = roots.Discovery
 		debugf(ctx, "load.packages.backend=declarations")
 		errs := collectLoadErrors(roots.Packages)
-		if len(errs) != 0 && req.SourcePackages == nil {
+		if len(errs) != 0 {
 			paths := make(map[string]bool)
 			for _, pkg := range roots.Packages {
 				if len(pkg.TypeErrors) > 0 && pkg.TypesInfo != nil {
 					maps.Copy(paths, privateImports(pkg))
 				}
 			}
-			if len(paths) != 0 {
-				req.SourcePackages = paths
+			if requestSources(req, paths) {
 				continue
 			}
 		}
 		return roots.Packages, errs
 	}
+}
+
+// requestSources follows chains such as var New = service.New one package
+// at a time. Each retry must add a package, so a genuine error terminates.
+func requestSources(req *loader.PackageLoadRequest, paths map[string]bool) bool {
+	if req.LoaderMode != loader.ModeAuto || len(paths) == 0 {
+		return false
+	}
+	if req.SourcePackages == nil {
+		req.SourcePackages = paths
+		return true
+	}
+	before := len(req.SourcePackages)
+	maps.Copy(req.SourcePackages, paths)
+	return len(req.SourcePackages) != before
 }
 
 // loadExplicit preserves the custom and fallback modes for callers that
@@ -609,8 +619,12 @@ func (oc *objectCache) get(obj types.Object) (val interface{}, errs []error) {
 	switch obj := obj.(type) {
 	case *types.Var:
 		spec := oc.varDecl(obj)
-		if spec == nil || len(spec.Values) == 0 {
-			return nil, []error{fmt.Errorf("%v is not a provider or a provider set", obj)}
+		if spec == nil || len(spec.Values) != len(spec.Names) {
+			err := fmt.Errorf("%v is not a provider or a provider set", obj)
+			if pkg := oc.packages[ref.importPath]; pkg == nil || len(pkg.Syntax) == 0 {
+				err = providerSourceError{err, providerPositions{ref.importPath}}
+			}
+			return nil, []error{err}
 		}
 		var i int
 		for i = range spec.Names {
@@ -986,10 +1000,20 @@ func processMethodProvider(fset *token.FileSet, info *types.Info, expr *ast.Sele
 	return processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
 }
 
+// signatureError requests an exact column when cached declarations retain
+// only the line number of the invalid provider.
+func signatureError(pos token.Position, pkg *types.Package, err error) []error {
+	if pkg != nil && pos.Column <= 1 {
+		err = providerSourceError{err, providerPositions{pkg.Path()}}
+	}
+	return []error{notePosition(pos, err)}
+}
+
+// processProviderSignature verifies that a function can supply a single value.
 func processProviderSignature(fset *token.FileSet, pkg *types.Package, name string, recv types.Type, pos token.Pos, sig *types.Signature) (*Provider, []error) {
 	providerSig, err := funcOutput(sig)
 	if err != nil {
-		return nil, []error{notePosition(fset.Position(pos), fmt.Errorf("wrong signature for provider %s: %v", name, err))}
+		return nil, signatureError(fset.Position(pos), pkg, fmt.Errorf("wrong signature for provider %s: %v", name, err))
 	}
 	params := sig.Params()
 	provider := &Provider{
@@ -1009,7 +1033,7 @@ func processProviderSignature(fset *token.FileSet, pkg *types.Package, name stri
 		}
 		for j := 0; j < i; j++ {
 			if types.Identical(provider.Args[i].Type, provider.Args[j].Type) {
-				return nil, []error{notePosition(fset.Position(pos), fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))}
+				return nil, signatureError(fset.Position(pos), pkg, fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))
 			}
 		}
 	}

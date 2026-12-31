@@ -22,9 +22,9 @@ After selecting local files itself, Wire can use Go's index to resolve exact dep
 
 [outline.go](./loader/outline.go) parses dependency source and keeps exported declarations, their methods, and the private declarations they need. Wire can skip type-checking an import used only in a dependency function body. [Go's type checker](./loader/custom.go) checks local packages, including function bodies. Wire keeps the syntax trees for injectors and provider sets so it can read expressions such as `wire.NewSet`.
 
-An imported package can define a provider set or re-export one from another module. Wire follows those imports back to the defining expression so it can see the constructors inside `wire.NewSet`.
+An imported package can define a provider set or re-export one from another module. For a variable such as `var New = service.New`, the type alone cannot tell Wire which constructor to call. Wire reads the initializer and follows it back to the original function or provider set.
 
-If Wire reaches a declaration that needs cgo, it asks `go list -compiled` for the Go files that cgo generates. This step can run native build tools. Wire checks those files with the same type checker and writes `wire_gen.go` next to the original injector.
+If Wire reaches a declaration that needs cgo or SWIG, it asks `go list -compiled` for the generated Go files. This step can run native build tools. Wire checks those files with the same type checker and writes `wire_gen.go` next to the original injector.
 
 [parse.go](./wire/parse.go) builds a `ProviderSet` from providers, interface bindings, values, fields, and injector arguments. [analyze.go](./wire/analyze.go) resolves dependencies. [wire.go](./wire/wire.go) renders the calls and cleanup functions, copies the injector file's other declarations, and formats the output.
 
@@ -38,7 +38,7 @@ If you save a file during generation, run Wire again after the save. The first r
 
 Wire only caches complete generated output. If the first run finds an error in the injector, Wire can still save its checked imports. The next run checks the injector again, so you see the current error or the repaired output. A failed run cannot replace a successful result with those imports.
 
-If Wire needs a new file selection to recover source locations or process cgo, it skips the cache write for the original selection.
+If Wire needs a new file selection to recover source locations or process native bindings, it skips the cache write for the original selection.
 
 [inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
 
@@ -52,7 +52,7 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 | A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
 | A file joined or left a package, a package gained or lost an import, a build constraint or module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
 
-Wire tracks edits since the last package selection. A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Unrelated packages can still reuse their checked types. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo packages bypass this cache because a C header can change a Go type.
+A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo and SWIG packages bypass this cache because a header can change a Go type.
 
 Wire checks the resolved path, size, and modification time of the Go executable. If one changes, Wire selects files again because Go release tags may have changed.
 

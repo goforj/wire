@@ -205,8 +205,7 @@ func checkRequirements(main, file *modfile.File, selected map[string]*goListModu
 	return nil
 }
 
-// dependencyFiles lets go/build select files and resolve build tags. Tests
-// and native files cannot contribute declarations to an imported Go package.
+// dependencyFiles lets go/build select files and resolve build tags.
 func (g *moduleGraph) dependencyFiles(m *packageMeta) error {
 	bc := g.build
 	bc.ReadDir = dependencyEntries
@@ -218,6 +217,7 @@ func (g *moduleGraph) dependencyFiles(m *packageMeta) error {
 		return fmt.Errorf("unsupported dependency %s", m.ImportPath)
 	}
 	m.Name = pkg.Name
+	m.SwigFiles, m.SwigCXXFiles = pkg.SwigFiles, pkg.SwigCXXFiles
 	for _, file := range pkg.GoFiles {
 		m.GoFiles = append(m.GoFiles, filepath.Join(m.Dir, file))
 	}
@@ -248,7 +248,8 @@ func dependencyEntries(dir string) ([]fs.FileInfo, error) {
 	}
 	var files []fs.FileInfo
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+		name := entry.Name()
+		if entry.IsDir() || (!strings.HasSuffix(name, ".go") && !isSWIGFile(name)) || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 		info, err := entry.Info()
@@ -258,4 +259,9 @@ func dependencyEntries(dir string) ([]fs.FileInfo, error) {
 		files = append(files, info)
 	}
 	return files, nil
+}
+
+// isSWIGFile includes native interface definitions that generate Go types.
+func isSWIGFile(name string) bool {
+	return strings.HasSuffix(name, ".swig") || strings.HasSuffix(name, ".swigcxx")
 }

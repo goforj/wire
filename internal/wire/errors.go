@@ -26,8 +26,15 @@ type providerPositions []string
 // requiredSources identifies packages to reload before rendering a provider diagnostic.
 func (p providerPositions) requiredSources() []string { return p }
 
+// providerSourceError identifies an initializer or source position that was
+// omitted from a package's public declarations.
+type providerSourceError struct {
+	error
+	providerPositions
+}
+
 // providerPosition records the package when Go export data supplied a line
-// without a reliable column. An unknown package requires full loading.
+// without a reliable column.
 func (p *providerPositions) providerPosition(pkg *types.Package, pos token.Position) string {
 	if pos.Column <= 1 {
 		var path string

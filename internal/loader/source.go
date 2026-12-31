@@ -55,7 +55,7 @@ type sourcePackage struct {
 func (l *customTypedGraphLoader) checkSourceGraph() error {
 	defer logTiming(l.ctx, "loader.declarations.source.wall", time.Now())
 	g := sourceGraph{loader: l, nodes: make(map[string]*sourcePackage, len(l.meta)), slots: make(chan struct{}, min(runtime.GOMAXPROCS(0), 12))}
-	source, err := sourcePackages(l.meta, l.workspace, nil, nil)
+	source, err := sourcePackages(l.meta, l.workspace, l.requiredSource, nil)
 	if err != nil {
 		return err
 	}
@@ -133,6 +133,7 @@ func (s *typedLoadStats) recordSource(n *sourcePackage) {
 // New imports that appear during parsing must be in this same graph.
 func (g *sourceGraph) validate() error {
 	seen := make(map[string]bool)
+	var stack []string
 	var visit func(string) error
 	visit = func(path string) error {
 		if path == "unsafe" {
@@ -140,7 +141,8 @@ func (g *sourceGraph) validate() error {
 		}
 		if ready, ok := seen[path]; ok {
 			if !ready {
-				return fmt.Errorf("import cycle through %s", path)
+				return packages.Error{Pos: "-", Kind: packages.ListError,
+					Msg: fmt.Sprintf("import cycle not allowed: import stack: %v", append(stack, path))}
 			}
 			return nil
 		}
@@ -149,8 +151,9 @@ func (g *sourceGraph) validate() error {
 			return fmt.Errorf("missing package %s", path)
 		}
 		seen[path] = false
+		stack = append(stack, path)
 		for _, imp := range n.meta.Imports {
-			if imp == "C" && len(n.meta.CgoFiles) > 0 {
+			if imp == "C" && n.meta.needsGeneratedGo() {
 				continue
 			}
 			if err := visit(imp); err != nil {
@@ -160,12 +163,23 @@ func (g *sourceGraph) validate() error {
 				dep.direct = true
 			}
 		}
+		stack = stack[:len(stack)-1]
 		seen[path] = true
 		return nil
 	}
-	for path := range g.loader.source {
+	// Start at a requested package so errors include the complete import chain.
+	for _, path := range nonDepRootImportPaths(g.loader.meta) {
 		if err := visit(path); err != nil {
 			return err
+		}
+	}
+	// A selection may also contain disconnected source packages. Validate
+	// these before scheduling them, even when no root imports them directly.
+	for path := range g.loader.source {
+		if !seen[path] {
+			if err := visit(path); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -189,7 +203,7 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 		return err
 	}
 	m := n.meta
-	if len(m.CgoFiles) > 0 {
+	if m.needsGeneratedGo() {
 		return errNative
 	}
 	if len(m.GoFiles) == 0 {
@@ -200,7 +214,7 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 		appendPackageMetaError(n.pkg, m)
 		return nil
 	}
-	if m.Error != nil {
+	if m.Error != nil && !n.full {
 		return fmt.Errorf("%s: %s", m.ImportPath, m.Error.Err)
 	}
 	imports := m.Imports

@@ -296,6 +296,13 @@ func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 	if c.path == "" || c.snapshot.stale.Load() || importsOnly && c.reused {
 		return nil
 	}
+	if c.snapshot.typesUpdated {
+		// Only a replacement bundle incorporates the edits. Refreshing file
+		// fingerprints alone must never revive a previously invalidated type.
+		for i := range c.inputs.Files {
+			c.inputs.Files[i].Changed = false
+		}
+	}
 	dir := filepath.Dir(c.path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err

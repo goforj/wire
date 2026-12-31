@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"go/token"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -61,7 +62,7 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 		Mode:       req.Mode,
 		Dir:        req.WD,
 		Env:        packageSelectionEnv(req.Env),
-		BuildFlags: []string{"-tags=wireinject"},
+		BuildFlags: []string{"-tags=" + strings.Join(wireBuildTags(req.Tags), ",")},
 		Fset:       req.Fset,
 	}
 	if cfg.Fset == nil {
@@ -69,9 +70,6 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 	}
 	if req.ParseFile != nil {
 		cfg.ParseFile = req.ParseFile
-	}
-	if req.Tags != "" {
-		cfg.BuildFlags[0] += " " + req.Tags
 	}
 	escaped := make([]string, len(req.Patterns))
 	for i := range req.Patterns {

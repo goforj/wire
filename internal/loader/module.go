@@ -112,11 +112,11 @@ func listModule(ctx context.Context, req goListRequest) (map[string]*packageMeta
 // matchesReplacement checks local source independently of Go's directory
 // index. A preserved timestamp can hide a change to the entire import graph.
 func (g *moduleGraph) matchesReplacement(m *packageMeta) bool {
-	if len(m.ImportMap) != 0 || len(m.CgoFiles) != 0 {
+	if len(m.ImportMap) != 0 || m.needsGeneratedGo() {
 		return false
 	}
 	fresh := &packageMeta{ImportPath: m.ImportPath, Dir: m.Dir, Module: m.Module}
-	return g.dependencyFiles(fresh) == nil && len(fresh.CgoFiles) == 0 &&
+	return g.dependencyFiles(fresh) == nil && !fresh.needsGeneratedGo() &&
 		fresh.Name == m.Name && slices.Equal(fresh.GoFiles, m.GoFiles) &&
 		slices.Equal(fresh.Imports, m.Imports)
 }
@@ -198,12 +198,12 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 			nested = append(nested, dep.Mod.Path)
 		}
 	}
-	if strings.ContainsAny(req.Tags, ",\"'") {
+	if strings.ContainsAny(req.Tags, "\"'") {
 		return nil, fmt.Errorf("complex build tags")
 	}
 	bc.GOROOT = env.GOROOT
 	bc.CgoEnabled = env.CGO_ENABLED == "1"
-	bc.BuildTags = append([]string{"wireinject"}, strings.Fields(req.Tags)...)
+	bc.BuildTags = wireBuildTags(req.Tags)
 	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,
 		main:     mainModule(root, file),
 		nested:   nested,
