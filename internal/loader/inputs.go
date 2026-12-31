@@ -39,8 +39,10 @@ type discoveryInputs struct {
 	Absent []string
 	Dirs   []discoveryDirMeta
 	Files  []sourceInput
-	goenv  []string
+	GOARCH string
 	// Only fresh listings need these checks. Cache hits use Config.
+	goos         string
+	cgoEnabled   string
 	mainModules  map[string]*goListModule
 	standalone   *modfile.File
 	replacements map[module.Version]module.Version
@@ -215,25 +217,9 @@ func (in *discoveryInputs) selectionChanged(req goListRequest, start time.Time, 
 	}
 	bc := build.Default
 	bc.BuildTags = wireBuildTags(req.Tags)
-	env := req.Env
-	if len(env) == 0 {
-		env = os.Environ()
-	}
-	// Go gives nonempty command environment settings precedence over go env -w.
-	setting := func(key string) string {
-		if value := envValue(env, key); value != "" {
-			return value
-		}
-		return envValue(in.goenv, key)
-	}
-	if target := setting("GOOS"); target != "" {
-		bc.GOOS = target
-	}
-	if arch := setting("GOARCH"); arch != "" {
-		bc.GOARCH = arch
-	}
-	if cgo := setting("CGO_ENABLED"); cgo != "" {
-		bc.CgoEnabled = cgo == "1"
+	bc.GOOS, bc.GOARCH = in.goos, in.GOARCH
+	if in.cgoEnabled != "" {
+		bc.CgoEnabled = in.cgoEnabled == "1"
 	} else if bc.GOOS != runtime.GOOS || bc.GOARCH != runtime.GOARCH {
 		bc.CgoEnabled = false
 	}

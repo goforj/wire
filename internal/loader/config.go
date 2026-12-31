@@ -21,6 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -67,25 +68,6 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	goenv, ok := goEnvFile(env)
-	if !ok {
-		return false
-	}
-	if goenv != "off" {
-		config[goenv] = ""
-		// Indirect workspace and flag files require Go's own resolution.
-		if data, err := os.ReadFile(goenv); err == nil {
-			for line := range strings.Lines(string(data)) {
-				if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
-					return false
-				}
-				switch key, _, _ := strings.Cut(line, "="); key {
-				case "GOOS", "GOARCH", "CGO_ENABLED":
-					in.goenv = append(in.goenv, strings.TrimRight(line, "\r\n"))
-				}
-			}
-		}
-	}
 	work := envValue(env, "GOWORK")
 	if work == "" || work == "auto" {
 		for dir := canonicalLoaderPath(req.WD); ; dir = filepath.Dir(dir) {
@@ -106,6 +88,38 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 		}
 		config[path] = digest
 	}
+	return in.captureTarget(env)
+}
+
+// captureTarget ties the target used for file selection and type sizes to
+// the exact GOENV bytes we fingerprint, even across an edit followed by undo.
+func (in *discoveryInputs) captureTarget(env []string) bool {
+	path, ok := goEnvFile(env)
+	if !ok {
+		return false
+	}
+	var saved []string
+	if path != "off" {
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		in.Config[path] = ""
+		if err == nil {
+			in.Config[path] = contentDigest(data)
+		}
+		for line := range strings.Lines(string(data)) {
+			// Indirect workspace and flag files require Go's own resolution.
+			if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
+				return false
+			}
+			saved = append(saved, strings.TrimRight(line, "\r\n"))
+		}
+	}
+	// Nonempty command settings take precedence over go env -w.
+	in.goos = cmp.Or(envValue(env, "GOOS"), envValue(saved, "GOOS"), runtime.GOOS)
+	in.GOARCH = cmp.Or(envValue(env, "GOARCH"), envValue(saved, "GOARCH"), runtime.GOARCH)
+	in.cgoEnabled = cmp.Or(envValue(env, "CGO_ENABLED"), envValue(saved, "CGO_ENABLED"))
 	return true
 }
 

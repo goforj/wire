@@ -187,13 +187,11 @@ func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declaration
 	stage := "typed"
 	if declarations {
 		stage = "declarations"
-		if !nativeDeclarationSizes(req.Env) {
-			sizes, err := targetSizes(ctx, req)
-			if err != nil {
-				return nil, err
-			}
-			l.sizes = sizes
+		sizes, err := targetSizes(ctx, req)
+		if err != nil {
+			return nil, err
 		}
+		l.sizes = sizes
 		if err := l.useDeclarations(req); err != nil {
 			return nil, err
 		}

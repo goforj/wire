@@ -78,6 +78,10 @@ func TestDeclarationSelection(t *testing.T) {
 
 // TestDeclarationTargetSizes prevents a cache miss from changing array lengths.
 func TestDeclarationTargetSizes(t *testing.T) {
+	req := PackageLoadRequest{Discovery: &DiscoverySnapshot{goarch: "unsupported"}}
+	if _, err := targetSizes(t.Context(), req); err == nil || !strings.Contains(err.Error(), "unsupported target architecture") {
+		t.Fatalf("unexpected target error: %v", err)
+	}
 	config := filepath.Join(t.TempDir(), "goenv")
 	writeTestFile(t, config, "GOPRIVATE=example.org\n")
 	override := config + ".arch"

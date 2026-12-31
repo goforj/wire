@@ -38,6 +38,7 @@ type checkedSource struct {
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 	c.snapshot.cacheTypes = c.path != ""
+	c.snapshot.goarch = c.inputs.GOARCH
 	if c.snapshot.cacheTypes && c.snapshot.sources == nil {
 		c.snapshot.sources = make(map[string]checkedSource, len(c.inputs.Files))
 		for _, f := range c.inputs.Files {
@@ -164,7 +165,7 @@ func requestCachePath(req goListRequest, generator string, options any) string {
 		return ""
 	}
 	data, err := json.Marshal([]any{
-		"wire-request-v11", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v12", generator, options, cachepolicy.ModeLabel(),
 		tool, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

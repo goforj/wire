@@ -577,6 +577,56 @@ func declarationCacheEnv(t *testing.T) []string {
 		"WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_ARTIFACTS=1", "WIRE_OUTPUT_CACHE=1")
 }
 
+// TestGenerateTargetSnapshot changes GOENV after discovery and restores it
+// before publication. A second read could cache 32-bit output for a 64-bit target.
+func TestGenerateTargetSnapshot(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := append(declarationCacheEnv(t), "GOOS=linux", "GOARCH=", "CGO_ENABLED=0", "GOENV="+filepath.Join(root, "goenv"))
+	const injector = `//go:build wireinject
+
+package app
+import (
+	"unsafe"
+	"github.com/goforj/wire"
+)
+func Init() [unsafe.Sizeof(uintptr(0))]byte {
+	wire.Build(wire.Value([unsafe.Sizeof(uintptr(0))]byte{}))
+	return [unsafe.Sizeof(uintptr(0))]byte{}
+}
+`
+	write("wire.go", injector)
+	write("goenv", "GOARCH=amd64\n")
+	for _, step := range []string{"fresh", "edit", "repeat"} {
+		if step == "edit" {
+			write("wire.go", injector+"\n")
+		}
+		var changed, restored, hit bool
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			switch label {
+			case "generate.output_cache=miss":
+				write("goenv", "GOARCH=386\n")
+				changed = true
+			case "generate.loader=declarations":
+				write("goenv", "GOARCH=amd64\n")
+				restored = true
+			case "generate.output_cache=hit":
+				hit = true
+			}
+		})
+		got, errs := Generate(ctx, root, env, []string{"."}, nil)
+		if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) != 0 {
+			t.Fatalf("%s: generation failed: %v, %+v", step, errs, got)
+		}
+		if !bytes.Contains(got[0].Content, []byte("func Init() [8]byte")) {
+			t.Fatalf("%s: expected 64-bit output, got\n%s", step, got[0].Content)
+		}
+		wantHit := step == "repeat"
+		if hit != wantHit || !wantHit && !(changed && restored) {
+			t.Fatalf("%s: changed=%t restored=%t hit=%t", step, changed, restored, hit)
+		}
+	}
+}
+
 // TestCheckAfterProviderEdit verifies that one edit does not permanently
 // switch subsequent checks back to parsing the dependency.
 func TestCheckAfterProviderEdit(t *testing.T) {

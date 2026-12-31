@@ -49,6 +49,7 @@ const (
 // DiscoverySnapshot keeps Go's package selection consistent across loading paths.
 type DiscoverySnapshot struct {
 	meta         map[string]*packageMeta
+	goarch       string
 	sources      map[string]checkedSource
 	localTypes   declarationBundle
 	typesUpdated bool

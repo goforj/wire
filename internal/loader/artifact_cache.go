@@ -99,8 +99,13 @@ func hashFileContent(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return contentDigest(data), nil
+}
+
+// contentDigest lets configuration parsing and cache validation use the same bytes.
+func contentDigest(data []byte) string {
 	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]), nil
+	return hex.EncodeToString(h[:])
 }
 
 // hashMetaFiles writes file identity inputs for each file into sum.

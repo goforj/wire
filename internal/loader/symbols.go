@@ -103,14 +103,23 @@ func checkDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadR
 	return loadPackagesCustom(ctx, r, true)
 }
 
-// targetSizes follows GOENV as well as explicit cross-compilation settings.
-// The target word size affects array bounds and unsafe.Sizeof constants.
+// targetSizes reuses the selected architecture because rereading GOENV
+// could change array bounds after Wire has validated the cached files.
 func targetSizes(ctx context.Context, req PackageLoadRequest) (types.Sizes, error) {
-	out, err := goCommand(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOARCH").Output()
-	if err != nil {
-		return nil, fmt.Errorf("go env GOARCH: %w", err)
+	var arch string
+	if req.Discovery != nil {
+		arch = req.Discovery.goarch
 	}
-	arch := strings.TrimSpace(string(out))
+	if arch == "" {
+		if nativeDeclarationSizes(req.Env) {
+			return types.SizesFor("gc", runtime.GOARCH), nil
+		}
+		out, err := goCommand(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOARCH").Output()
+		if err != nil {
+			return nil, fmt.Errorf("go env GOARCH: %w", err)
+		}
+		arch = strings.TrimSpace(string(out))
+	}
 	sizes := types.SizesFor("gc", arch)
 	if sizes == nil {
 		return nil, fmt.Errorf("unsupported target architecture %q", arch)

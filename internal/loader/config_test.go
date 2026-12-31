@@ -95,6 +95,40 @@ func TestRequestConfig(t *testing.T) {
 	}
 }
 
+// TestCapturedTarget checks that file selection, type sizes and the cache
+// all use the same settings, including overrides of a saved target.
+func TestCapturedTarget(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "goenv")
+	const saved = "GOOS=linux\nGOARCH=amd64\nGOARCH=386\nCGO_ENABLED=0\n"
+	writeTestFile(t, path, saved)
+	for _, tc := range []struct {
+		path            string
+		env             []string
+		goos, arch, cgo string
+	}{
+		{"off", nil, runtime.GOOS, runtime.GOARCH, ""},
+		{path + ".missing", nil, runtime.GOOS, runtime.GOARCH, ""},
+		{path, []string{"GOARCH="}, "linux", "386", "0"},
+		{path, []string{"GOOS=windows", "GOARCH=arm", "GOARCH=arm64", "CGO_ENABLED=1"}, "windows", "arm64", "1"},
+	} {
+		in := discoveryInputs{Config: make(map[string]string)}
+		if !in.captureTarget(append(tc.env, "GOENV="+tc.path)) || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
+			t.Errorf("%s %v: got %s/%s cgo=%q, want %s/%s cgo=%q", tc.path, tc.env, in.goos, in.GOARCH, in.cgoEnabled, tc.goos, tc.arch, tc.cgo)
+		}
+		digest, tracked := in.Config[tc.path]
+		if tracked != (tc.path != "off") || tc.path == path && digest != contentDigest([]byte(saved)) {
+			t.Errorf("%s: unexpected configuration fingerprint %v", tc.path, in.Config)
+		}
+	}
+	for _, invalid := range []string{"relative", dir} {
+		in := discoveryInputs{Config: make(map[string]string)}
+		if in.captureTarget([]string{"GOENV=" + invalid}) {
+			t.Errorf("accepted GOENV=%s", invalid)
+		}
+	}
+}
+
 // TestRequestModuleReplacement requires a fresh selection when an editor
 // preserves both size and modification time across a local replacement.
 func TestRequestModuleReplacement(t *testing.T) {
