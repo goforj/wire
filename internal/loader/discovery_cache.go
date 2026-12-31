@@ -98,17 +98,16 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	req.WD = wd
 	path, tool := requestCachePath(req, generator, options)
 	c := readRequest[T](path)
-	var launcher goSDK
-	if c.usesLauncher(tool) {
-		launcher = launcherSDK(ctx, req)
-		if launcher.GOROOT == "" {
-			path = ""
+	launcher := c.usesLauncher(tool)
+	if path != "" && (c == nil || launcher) {
+		req.active, err = queryGoEnv(ctx, req, launcher)
+		if err != nil || indirectFlags(req.active.GOFLAGS) {
+			path, c = "", nil
 		}
-	} else {
-		req.toolRoots = tool.roots
 	}
+	req.toolRoots = tool.roots
 	logTiming(ctx, "loader.discovery.cache_read.wall", start)
-	if c != nil && c.inputs.Launcher == launcher {
+	if c != nil && c.inputs.LauncherDigest == req.active.digest {
 		c.reused = true
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
@@ -123,7 +122,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		since := time.Now()
 		selection := req
 		if path != "" && req.sourceOnly {
-			selection.Env = before.targetEnv(req.Env)
+			selection.Env = req.active.targetEnv(req.Env)
 		}
 		meta, buildContext, err := listPackages(ctx, selection)
 		if err != nil {
@@ -131,11 +130,11 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		c = &CachedRequest[T]{}
 		c.snapshot.meta = meta
+		// An uncacheable selection still needs its original type sizes.
+		c.inputs.GOARCH = req.active.GOARCH
 		if path == "" {
 			return c, nil
 		}
-		// An uncacheable selection still needs its original type sizes.
-		c.inputs.GOARCH = before.GOARCH
 		start = time.Now()
 		inputs, ok := captureInputs(req, meta)
 		logTiming(ctx, "loader.discovery.cache_build.wall", start)
@@ -144,7 +143,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		}
 		// On a suspected edit, bracket a second listing with the full set of
 		// input hashes. If those also change, leave this request uncached.
-		if !launcher.matches(buildContext) || !inputs.matchesModules(ctx, selection, meta) ||
+		if !inputs.matchesModules(ctx, selection, meta) ||
 			before.validate() != unchanged ||
 			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) {
 			before = inputs
@@ -154,10 +153,15 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		// version. A validated repeat can reuse that fact on a type error.
 		inputs.SameGoVersion = buildContext != nil
 		// A switch during discovery must not be saved under either version.
-		if launcher.GOROOT != "" && launcherSDK(ctx, req) != launcher {
+		if key, _ := requestCachePath(req, generator, options); key != path {
 			return c, nil
 		}
-		inputs.Launcher = launcher
+		if current, err := queryGoEnv(ctx, req, launcher); err != nil || current.digest != req.active.digest {
+			return c, nil
+		}
+		if launcher {
+			inputs.LauncherDigest = req.active.digest
+		}
 		c.inputs, c.path = inputs, path
 		break
 	}
@@ -167,15 +171,11 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 // targetEnv pins the target for Go's selection, including on retry. A
 // temporary GOENV edit can change only a dependency's platform files,
 // leaving every local file and the final configuration unchanged.
-func (in *discoveryInputs) targetEnv(env []string) []string {
+func (active goEnvironment) targetEnv(env []string) []string {
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	env = append(slices.Clip(env), "GOOS="+in.goos, "GOARCH="+in.GOARCH)
-	if in.cgoEnabled != "" {
-		env = append(env, "CGO_ENABLED="+in.cgoEnabled)
-	}
-	return env
+	return append(slices.Clip(env), "GOOS="+active.GOOS, "GOARCH="+active.GOARCH, "CGO_ENABLED="+active.CGO_ENABLED)
 }
 
 // goTool identifies the command on PATH and the SDKs that can supply
@@ -189,7 +189,7 @@ type goTool struct {
 // already accounts for changes in the executable and its SDK directories.
 func (c *CachedRequest[T]) usesLauncher(tool goTool) bool {
 	if c != nil {
-		return c.inputs.Launcher.GOROOT != ""
+		return c.inputs.LauncherDigest != ""
 	}
 	if tool.path == "" {
 		return false
@@ -227,18 +227,6 @@ func hasGoTools(root string) bool {
 	return err == nil && dir.IsDir()
 }
 
-// launcherSDK checks the current project because a launcher can stay
-// in place across upgrades. An incomplete reply disables cache reuse.
-func launcherSDK(ctx context.Context, req goListRequest) goSDK {
-	defer logTiming(ctx, "loader.discovery.launcher.wall", time.Now())
-	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT").Output()
-	var sdk goSDK
-	if err != nil || json.Unmarshal(out, &sdk) != nil || sdk.GOVERSION == "" || sdk.GOROOT == "" {
-		return goSDK{}
-	}
-	return sdk
-}
-
 // requestCachePath includes the current SDK roots. Adding or removing a
 // pkg/tool directory can switch SDKs without changing the executable.
 func requestCachePath(req goListRequest, generator string, options any) (string, goTool) {
@@ -267,7 +255,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v20", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v21", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,

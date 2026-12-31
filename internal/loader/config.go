@@ -21,7 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -77,7 +77,8 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 			}
 		}
 	}
-	if !in.captureWorkspace(work, req.WD) {
+	// A launcher can select a workspace outside the normal search path.
+	if !in.captureWorkspace(cmp.Or(req.active.GOWORK, work), req.WD) {
 		return false
 	}
 	for path := range config {
@@ -90,15 +91,15 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	return in.captureTarget(req)
 }
 
-// captureTarget ties the target used for file selection and type sizes to
-// the exact GOENV bytes we fingerprint, even across an edit followed by undo.
+// captureTarget watches configuration files that could change the next
+// toolchain selection. Go resolves the target itself in queryGoEnv.
 func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 	env := req.Env
 	path, ok := goEnvFile(env)
 	if !ok {
 		return false
 	}
-	var saved []string
+	var savedRoot string
 	if path != "off" {
 		data, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
@@ -113,10 +114,24 @@ func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 			if strings.HasPrefix(line, "GOWORK=") || strings.HasPrefix(line, "GOFLAGS=") && indirectFlags(line) {
 				return false
 			}
-			saved = append(saved, strings.TrimRight(line, "\r\n"))
+			if root, ok := strings.CutPrefix(line, "GOROOT="); ok {
+				savedRoot = strings.TrimRight(root, "\r\n")
+			}
 		}
 	}
-	for _, root := range req.sdkRoots(saved) {
+	// Go can read one SDK's defaults before GOTOOLCHAIN selects another.
+	roots := req.toolRoots
+	if root := cmp.Or(savedRoot, envValue(env, "GOROOT")); root != "" {
+		roots = []string{root}
+	}
+	if root := req.active.GOROOT; root != "" && !slices.Contains(roots, root) {
+		roots = append(slices.Clip(roots), root)
+	}
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			// Resolve the working directory before joining a leading "..".
+			root = filepath.Join(canonicalLoaderPath(req.WD), root)
+		}
 		defaults := filepath.Join(root, "go.env")
 		digest, ok := configDigest(defaults)
 		if !ok {
@@ -124,25 +139,8 @@ func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 		}
 		in.Config[defaults] = digest
 	}
-	// Nonempty command settings take precedence over go env -w.
-	in.goos = cmp.Or(envValue(env, "GOOS"), envValue(saved, "GOOS"), runtime.GOOS)
-	in.GOARCH = cmp.Or(envValue(env, "GOARCH"), envValue(saved, "GOARCH"), runtime.GOARCH)
-	in.cgoEnabled = cmp.Or(envValue(env, "CGO_ENABLED"), envValue(saved, "CGO_ENABLED"))
+	in.GOARCH = req.active.GOARCH
 	return true
-}
-
-// sdkRoots locates the defaults Go reads before GOTOOLCHAIN can switch
-// SDKs. Go checks a saved GOROOT first. Without one, a linked bin/go may
-// use the SDK around the link or the one around the resolved executable.
-func (req goListRequest) sdkRoots(saved []string) []string {
-	if root := cmp.Or(envValue(saved, "GOROOT"), envValue(req.Env, "GOROOT")); root != "" {
-		if !filepath.IsAbs(root) {
-			// Resolve the working directory before joining a leading "..".
-			root = filepath.Join(canonicalLoaderPath(req.WD), root)
-		}
-		return []string{root}
-	}
-	return req.toolRoots
 }
 
 // captureWorkspace includes modules outside the import graph because their

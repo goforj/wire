@@ -98,6 +98,25 @@ func TestRequestConfig(t *testing.T) {
 	}
 }
 
+// TestLauncherWorkspace covers a workspace selected outside the caller's
+// environment. Changes to its unused members can alter dependency versions.
+func TestLauncherWorkspace(t *testing.T) {
+	req := moduleRequest(t, ".")
+	root := t.TempDir()
+	req.active.GOWORK = filepath.Join(root, "go.work")
+	writeTestFile(t, req.active.GOWORK, "go 1.25\nuse ./other\n")
+	manifest := filepath.Join(root, "other", "go.mod")
+	writeTestFile(t, manifest, "module example.org/other\n")
+	var in discoveryInputs
+	if !in.captureConfig(req, map[string]bool{req.WD: true}) || in.validate() != unchanged {
+		t.Fatal("failed to capture the active workspace")
+	}
+	writeTestFile(t, manifest, "module example.org/other\nrequire example.org/lib v1.1.0\n")
+	if in.validate() != rediscover {
+		t.Fatal("missed a version change in the launcher's workspace")
+	}
+}
+
 // TestToolchainDefaults checks precedence and relative roots against the
 // project directory, which can differ from Wire's working directory.
 func TestToolchainDefaults(t *testing.T) {
@@ -147,8 +166,12 @@ func TestLinkedGoDefaults(t *testing.T) {
 	req.Env = append(req.Env, "GOROOT=")
 	source, alias := t.TempDir(), t.TempDir()
 	req.toolRoots = []string{alias, source}
+	req.active.GOROOT = t.TempDir()
 	checkSDKChange(t, req, alias)
 	checkSDKChange(t, req, source)
+	checkSDKChange(t, req, req.active.GOROOT)
+	req.Env = append(req.Env, "GOROOT="+alias)
+	checkSDKChange(t, req, req.active.GOROOT)
 }
 
 // checkSDKChange proves a warm selection expires even when the command
@@ -179,17 +202,24 @@ func TestCapturedTarget(t *testing.T) {
 		env             []string
 		goos, arch, cgo string
 	}{
-		{"off", nil, runtime.GOOS, runtime.GOARCH, ""},
-		{path + ".missing", nil, runtime.GOOS, runtime.GOARCH, ""},
+		{"off", []string{"CGO_ENABLED=0"}, runtime.GOOS, runtime.GOARCH, "0"},
+		{path + ".missing", []string{"CGO_ENABLED=0"}, runtime.GOOS, runtime.GOARCH, "0"},
 		{path, []string{"GOARCH="}, "linux", "386", "0"},
 		{path, []string{"GOOS=windows", "GOARCH=arm", "GOARCH=arm64", "CGO_ENABLED=1"}, "windows", "arm64", "1"},
 	} {
 		in := discoveryInputs{Config: make(map[string]string)}
-		req := goListRequest{Env: append(tc.env, "GOENV="+tc.path)}
-		if !in.captureTarget(req) || in.goos != tc.goos || in.GOARCH != tc.arch || in.cgoEnabled != tc.cgo {
-			t.Errorf("%s %v: got %s/%s cgo=%q, want %s/%s cgo=%q", tc.path, tc.env, in.goos, in.GOARCH, in.cgoEnabled, tc.goos, tc.arch, tc.cgo)
+		req := moduleRequest(t, ".")
+		req.Env = append(req.Env, "GOENV="+tc.path, "GOOS=", "GOARCH=", "CGO_ENABLED=")
+		req.Env = append(req.Env, tc.env...)
+		var err error
+		req.active, err = queryGoEnv(t.Context(), req, false)
+		if err != nil {
+			t.Fatal(err)
 		}
-		env := in.targetEnv([]string{"GOARCH=", "GOOS="})
+		if !in.captureTarget(req) || in.GOARCH != tc.arch {
+			t.Errorf("%s %v: got architecture %q, want %q", tc.path, tc.env, in.GOARCH, tc.arch)
+		}
+		env := req.active.targetEnv([]string{"GOARCH=", "GOOS="})
 		if envValue(env, "GOOS") != tc.goos || envValue(env, "GOARCH") != tc.arch || envValue(env, "CGO_ENABLED") != tc.cgo {
 			t.Errorf("selection environment lost the saved target: %v", env)
 		}
@@ -199,7 +229,7 @@ func TestCapturedTarget(t *testing.T) {
 		}
 	}
 	t.Setenv("WIRE_TARGET_TEST", "inherited")
-	if envValue((&discoveryInputs{goos: "linux", GOARCH: "386"}).targetEnv(nil), "WIRE_TARGET_TEST") != "inherited" {
+	if envValue((goEnvironment{GOOS: "linux", GOARCH: "386"}).targetEnv(nil), "WIRE_TARGET_TEST") != "inherited" {
 		t.Fatal("an implicit environment lost its process settings")
 	}
 	for _, invalid := range []string{"relative", dir} {

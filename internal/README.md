@@ -72,7 +72,9 @@ With a direct Go installation or a link to a standard SDK, an unchanged request 
 
 Wire tracks the SDK's `go.env` because changing `GOTOOLCHAIN` there can select a different provider. If you set `GOROOT=../go`, Wire resolves it from the physical project directory, even when you entered through a symlink.
 
-A version manager can switch Go versions without changing the launcher on `PATH`. Wire runs `go env -json GOVERSION GOROOT` before reusing a result from a launcher or an executable whose SDK it cannot locate reliably. When selecting files, Wire verifies that the query and the module scan agreed on the toolchain. This prevents a temporary switch from caching the wrong provider for a build tag such as `go1.27`.
+On a fresh scan, Wire uses one `go env` response for the module, toolchain, build flags, and target. Before saving the selection, Wire checks that the executable, SDK layout, and effective settings still match.
+
+A version manager can change the Go version or set `GOFLAGS=-race` without changing the launcher on `PATH`. For a launcher or an unfamiliar SDK layout, Wire asks Go for its effective settings before each reuse. Wire compares a digest of the response so the cache can detect a change without storing the raw flags.
 
 ## Diagnostics and loader modes
 
@@ -108,7 +110,8 @@ The first command reports how Wire selected the files unless the result was alre
 
 | Trace entry | Meaning |
 |---|---|
-| `loader.discovery.launcher.wall` | Time spent asking a launcher which Go toolchain it selected. |
+| `loader.discovery.sdk.wall` | Time spent resolving the module and effective Go settings. |
+| `loader.discovery.launcher.wall` | Time spent checking the effective settings through a launcher or an unfamiliar SDK layout. |
 | `loader.discovery.module.packages` | Number of local packages Wire selected directly. |
 | `loader.discovery.external.imports` | Number of distinct imports outside the main module. |
 | `loader.discovery.external.wall` | Time Wire spent selecting dependency sources directly. |

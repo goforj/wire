@@ -35,11 +35,20 @@ import (
 // otherwise be encoded and discarded for every package in the graph.
 const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,SwigFiles,SwigCXXFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
 
+// goEnvironment keeps file selection and type sizes on the same settings,
+// even if a version manager switches toolchains during discovery.
+type goEnvironment struct {
+	GOVERSION, GOROOT, GOMOD, GOMODCACHE, GOWORK, GOOS, GOARCH string
+	CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64       string
+	digest                                                     string
+}
+
 type goListRequest struct {
 	// sourceOnly asks for package membership without building compiler exports.
 	sourceOnly bool
 	// toolRoots lists the SDKs whose defaults can affect this selection.
 	toolRoots    []string
+	active       goEnvironment
 	Fresh        bool
 	WD           string
 	Env          []string
@@ -130,6 +139,31 @@ func goCommand(ctx context.Context, req goListRequest, args ...string) *exec.Cmd
 		cmd.Env = req.Env
 	}
 	return cmd
+}
+
+// queryGoEnv lets Go resolve saved settings, SDK defaults and launcher
+// overrides. Only the digest of the reply is saved for a launcher.
+func queryGoEnv(ctx context.Context, req goListRequest, launcher bool) (goEnvironment, error) {
+	label := "loader.discovery.sdk.wall"
+	if launcher {
+		label = "loader.discovery.launcher.wall"
+	}
+	defer logTiming(ctx, label, time.Now())
+	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT", "GOMOD", "GOMODCACHE",
+		"GOWORK", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64",
+		"GOARM64", "GO386", "GOARM", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM").Output()
+	if err != nil {
+		return goEnvironment{}, err
+	}
+	var env goEnvironment
+	if err := json.Unmarshal(out, &env); err != nil {
+		return goEnvironment{}, err
+	}
+	if env.GOVERSION == "" || env.GOROOT == "" || env.GOOS == "" || env.GOARCH == "" || env.CGO_ENABLED == "" {
+		return goEnvironment{}, fmt.Errorf("incomplete go env response")
+	}
+	env.digest = contentDigest(out)
+	return env, nil
 }
 
 // confirmModuleVersions checks Go's build list without rediscovering

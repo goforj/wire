@@ -34,24 +34,16 @@ const (
 	unchanged
 )
 
-// goSDK identifies the compiler selected by a version manager. A direct
-// Go installation needs no additional identity beyond the request key.
-type goSDK struct {
-	GOVERSION, GOROOT string
-}
-
 type discoveryInputs struct {
-	Config        map[string]string
-	Links         map[string]string
-	Absent        []string
-	Dirs          []discoveryDirMeta
-	Files         []sourceInput
-	GOARCH        string
-	SameGoVersion bool
-	Launcher      goSDK
+	Config         map[string]string
+	Links          map[string]string
+	Absent         []string
+	Dirs           []discoveryDirMeta
+	Files          []sourceInput
+	GOARCH         string
+	SameGoVersion  bool
+	LauncherDigest string
 	// Only fresh listings need these checks. Cache hits use Config.
-	goos         string
-	cgoEnabled   string
 	mainModules  map[string]*goListModule
 	standalone   *modfile.File
 	replacements map[module.Version]module.Version
@@ -207,13 +199,6 @@ func (in *discoveryInputs) captureDirs(req goListRequest, dirs map[string]bool, 
 	return true
 }
 
-// matches checks the actual module scan, since a temporary switch can
-// leave the same SDK active before and after selection. Go lists validate
-// their release tags separately in selectionChanged.
-func (sdk goSDK) matches(bc *build.Context) bool {
-	return sdk.GOROOT == "" || bc == nil || sdk.GOVERSION == runtime.Version() && sdk.GOROOT == bc.GOROOT
-}
-
 // selectionChanged checks for saves during discovery. Build tags can switch
 // the selected files even when a tool restores their original timestamps.
 func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListRequest, bc *build.Context, start time.Time, before map[string]string) bool {
@@ -256,7 +241,7 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 		return true
 	}
 	active := build.Default
-	active.GOOS, active.GOARCH = in.goos, in.GOARCH
+	active.GOOS, active.GOARCH = req.active.GOOS, req.active.GOARCH
 	active.BuildTags = wireBuildTags(req.Tags)
 	active.ReleaseTags = strings.Fields(lines[0])
 	active.ToolTags = strings.Fields(lines[1])

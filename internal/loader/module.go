@@ -16,7 +16,6 @@ package loader
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"go/build"
 	"go/version"
@@ -127,18 +126,13 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if filepath.IsAbs(envValue(req.Env, "GOWORK")) {
 		return nil, fmt.Errorf("explicit workspace")
 	}
-	cmd := goCommand(ctx, req, "env", "-json", "GOMOD", "GOWORK", "GOVERSION", "GOMODCACHE", "GOROOT",
-		"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64")
-	data, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	var env struct {
-		GOMOD, GOWORK, GOVERSION, GOMODCACHE, GOROOT, GOOS, GOARCH string
-		CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64       string
-	}
-	if err := json.Unmarshal(data, &env); err != nil {
-		return nil, err
+	env := req.active
+	if env.digest == "" {
+		var err error
+		env, err = queryGoEnv(ctx, req, false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if env.GOMOD == "" || env.GOMOD == os.DevNull || env.GOWORK != "" && env.GOWORK != "off" {
 		return nil, fmt.Errorf("outside a single module")
@@ -169,7 +163,7 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if _, err := os.Stat(filepath.Join(root, "vendor")); !os.IsNotExist(err) {
 		return nil, fmt.Errorf("vendor directory")
 	}
-	data, err = os.ReadFile(env.GOMOD)
+	data, err := os.ReadFile(env.GOMOD)
 	if err != nil {
 		return nil, err
 	}

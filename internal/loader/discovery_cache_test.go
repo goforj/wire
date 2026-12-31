@@ -250,8 +250,8 @@ func TestReleaseTagMismatch(t *testing.T) {
 	path := filepath.Join(req.WD, "future.go")
 	const src = "//go:build go1.99\n\npackage app\n"
 	writeTestFile(t, path, src)
+	req.active = goEnvironment{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
 	in := discoveryInputs{
-		goos: runtime.GOOS, GOARCH: runtime.GOARCH,
 		Files: []sourceInput{{Path: path, Role: target, source: []byte(src), checkBuild: true}},
 	}
 	start := time.Now().Add(time.Hour)
@@ -705,11 +705,12 @@ func TestGoLauncher(t *testing.T) {
 	bin := t.TempDir()
 	script := `#!/bin/sh
 IFS= read -r GOROOT < .sdk || exit 1
-if [ "$3" = GOMOD ] && [ -f .during ]; then
-	IFS= read -r GOROOT < .during || exit 1
-fi
 export GOROOT
-if [ -f .reply ] && [ "$*" = "env -json GOVERSION GOROOT" ]; then
+if [ -f .flags ]; then
+	IFS= read -r GOFLAGS < .flags || exit 1
+	export GOFLAGS
+fi
+if [ -f .reply ] && [ "$3" = GOVERSION ]; then
 	cat .reply
 	exit 0
 fi
@@ -723,7 +724,7 @@ exec "$GOROOT/bin/go" "$@"
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "GOTOOLCHAIN=local", "WIRE_CACHE_DIR="+t.TempDir())
-	selectSDK := func(dir string, wantHit bool) bool {
+	selectSDK := func(dir string, wantHit bool) {
 		t.Helper()
 		writeTestFile(t, filepath.Join(req.WD, ".sdk"), dir+"\n")
 		cache, err := discover[string](t.Context(), req, "test", nil)
@@ -736,14 +737,27 @@ exec "$GOROOT/bin/go" "$@"
 		if err := cache.Store([]string{"ok"}); err != nil {
 			t.Fatal(err)
 		}
-		return cache.inputs.SameGoVersion
 	}
 	selectSDK(sdk, false)
 	selectSDK(sdk, true)
 	selectSDK(other, false)
 	selectSDK(other, true)
+	// The same SDK can select different files through launcher flags.
+	flags := filepath.Join(req.WD, ".flags")
+	writeTestFile(t, flags, "-trimpath\n")
+	selectSDK(other, false)
+	selectSDK(other, true)
+	writeTestFile(t, filepath.Join(req.WD, "alternate.mod"), "module example.org/app\n\ngo 1.25.0\n")
+	writeTestFile(t, flags, "-modfile=alternate.mod\n")
+	selectSDK(other, false)
+	selectSDK(other, false)
+	if err := os.Remove(flags); err != nil {
+		t.Fatal(err)
+	}
+	selectSDK(other, false)
+	selectSDK(other, true)
 	reply := filepath.Join(req.WD, ".reply")
-	for _, body := range []string{"invalid", `{"GOVERSION":"go1.25"}`, `{"GOROOT":"/sdk"}`} {
+	for _, body := range []string{"invalid", `{"GOVERSION":"go1.25"}`, `{"GOROOT":"/sdk"}`, `{"GOVERSION":"go1.25","GOROOT":"/sdk"}`} {
 		writeTestFile(t, reply, body)
 		selectSDK(other, false)
 		selectSDK(other, false)
@@ -763,22 +777,68 @@ exec "$GOROOT/bin/go" "$@"
 	writeTestFile(t, filepath.Join(req.WD, ".switch"), other+"\n")
 	selectSDK(sdk, false)
 	selectSDK(sdk, false)
-	if !selectSDK(sdk, true) {
-		// A different host toolchain delegates file selection to Go.
-		return
-	}
+	selectSDK(sdk, true)
+}
 
-	// A brief switch can leave both launcher checks in agreement, even
-	// though the module scan used a different SDK for its release tags.
-	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir())
-	during := filepath.Join(req.WD, ".during")
-	writeTestFile(t, during, other+"\n")
-	selectSDK(sdk, false)
-	if err := os.Remove(during); err != nil {
+// TestModuleEnvironmentSnapshot makes the Go command unavailable after
+// resolving the target. A second lookup could see a different toolchain.
+func TestModuleEnvironmentSnapshot(t *testing.T) {
+	req := moduleRequest(t, ".")
+	var err error
+	req.active, err = queryGoEnv(t.Context(), req, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	selectSDK(sdk, false)
-	selectSDK(sdk, true)
+	if req.active.GOVERSION != runtime.Version() {
+		t.Skip("the project uses a different Go version")
+	}
+	t.Setenv("PATH", t.TempDir())
+	graph, err := newModuleGraph(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if graph.build.GOROOT != req.active.GOROOT || graph.build.GOARCH != req.active.GOARCH {
+		t.Fatal("the module scan changed the selected SDK")
+	}
+}
+
+// TestSDKLayoutDuringDiscovery adds an SDK marker after the first lookup.
+// Even with the same effective target, the old key cannot own this result.
+func TestSDKLayoutDuringDiscovery(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	tool, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdk, err := queryGoEnv(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := canonicalLoaderPath(t.TempDir())
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool, filepath.Join(bin, filepath.Base(tool))); err != nil {
+		t.Skip(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	req.Env = append(req.Env, "PATH="+os.Getenv("PATH"), "GOROOT="+sdk.GOROOT, "WIRE_CACHE_DIR="+t.TempDir())
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		if label == "loader.discovery.cache_read.wall" {
+			writeTestFile(t, filepath.Join(root, "pkg", "tool", "compile"), "tool")
+		}
+	})
+	c, err := discover[string](ctx, req, "test", nil)
+	if err != nil || c.path != "" {
+		t.Fatalf("cached a changing SDK layout: %v, %v", c, err)
+	}
+	stable, err := discover[string](t.Context(), req, "test", nil)
+	if err != nil || stable.path == "" {
+		t.Fatalf("failed to cache the stable layout: %v, %v", stable, err)
+	}
 }
 
 // TestRequestCacheGoTool replaces Go at a stable PATH entry. The command's
