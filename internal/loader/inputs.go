@@ -349,10 +349,10 @@ func (d *DiscoverySnapshot) matchesImports(m *packageMeta) bool {
 	return slices.Equal(slices.Sorted(maps.Keys(imports)), m.Imports)
 }
 
-// checkSources reads each file once. Static partitions bound open files
-// without scheduling one goroutine per input in a large workspace.
+// checkSources reads each file once. More than four concurrent directory
+// scans increased filesystem contention on large local projects.
 func (in *discoveryInputs) checkSources(checkDirs bool) cacheState {
-	workers := min(runtime.GOMAXPROCS(0), 8)
+	workers := min(runtime.GOMAXPROCS(0), 4)
 	states := make([]cacheState, workers)
 	var wg sync.WaitGroup
 	for w := range workers {
