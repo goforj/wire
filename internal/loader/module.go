@@ -244,6 +244,11 @@ func (g *moduleGraph) targets(req goListRequest) error {
 			}
 			continue
 		}
+		// WalkDir can skip an entire subtree without visiting a package.
+		// Check this explicit root even if another pattern already matched.
+		if err := g.checkLocalDir(dir); err != nil {
+			return err
+		}
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -384,19 +389,28 @@ func (g *moduleGraph) walkImports(ctx context.Context, selectFiles func(*package
 	return nil
 }
 
-// selectFiles uses Go's build constraints and filename rules. Native packages
-// and nested modules need extra information from the Go command.
-func (g *moduleGraph) selectFiles(m *packageMeta) error {
-	for dir := m.Dir; dir != g.main.Dir; dir = filepath.Dir(dir) {
+// checkLocalDir leaves symlinks and nested modules to Go, including paths
+// whose final directory contains no Go files.
+func (g *moduleGraph) checkLocalDir(dir string) error {
+	for ; dir != g.main.Dir; dir = filepath.Dir(dir) {
 		if dir == filepath.Dir(dir) {
-			return fmt.Errorf("package outside module: %s", m.ImportPath)
+			return fmt.Errorf("directory outside module: %s", dir)
 		}
-		if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 			return fmt.Errorf("unresolved package directory: %s", dir)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); !os.IsNotExist(err) {
 			return fmt.Errorf("nested module at %s", dir)
 		}
+	}
+	return nil
+}
+
+// selectFiles uses Go's build constraints and filename rules. Native packages
+// need extra information from the Go command.
+func (g *moduleGraph) selectFiles(m *packageMeta) error {
+	if err := g.checkLocalDir(m.Dir); err != nil {
+		return err
 	}
 	pkg, err := g.build.ImportDir(m.Dir, 0)
 	if err != nil {

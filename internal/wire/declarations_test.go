@@ -77,6 +77,47 @@ func TestEmptyWildcard(t *testing.T) {
 	}
 }
 
+// TestMixedWildcardRoots checks each requested directory independently. An
+// earlier match must not mask a selection error or a symlinked injector.
+func TestMixedWildcardRoots(t *testing.T) {
+	root, write := declarationFixture(t)
+	const injector = "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc New() int {return 1}\nfunc Init() int {wire.Build(New);return 0}\n"
+	write("wire.go", injector)
+	write("nested/wire.go", injector)
+	write("nested/empty/_ignored.go", "package empty\n")
+	env := declarationCacheEnv(t)
+	for _, pattern := range []string{"./nested/...", "./nested/empty/..."} {
+		patterns := []string{".", pattern}
+		for range 2 {
+			gens, errs := Generate(t.Context(), root, env, patterns, nil)
+			if len(errs) != 0 || len(gens) == 0 {
+				t.Fatalf("valid %s: %v, %+v", pattern, errs, gens)
+			}
+		}
+		write("nested/go.mod", "module example.com/other\n\ngo 1.25.0\n")
+		for range 2 {
+			gens, errs := Generate(t.Context(), root, env, patterns, nil)
+			if len(gens) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "does not contain main module") {
+				t.Fatalf("nested %s: %v, %+v", pattern, errs, gens)
+			}
+		}
+		if err := os.Remove(filepath.Join(root, "nested/go.mod")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("symlink", func(t *testing.T) {
+		if err := os.Symlink("nested", filepath.Join(root, "link")); err != nil {
+			t.Skip(err)
+		}
+		for range 2 {
+			gens, errs := Generate(t.Context(), root, env, []string{".", "./link/..."}, nil)
+			if len(errs) != 0 || len(gens) != 2 || len(gens[0].Content) == 0 || len(gens[1].Content) == 0 {
+				t.Fatalf("symlink: %v, %+v", errs, gens)
+			}
+		}
+	})
+}
+
 // TestDeclarationSourceErrors preserves the Go file, line and column when
 // package discovery and the parser both diagnose the same source file.
 func TestDeclarationSourceErrors(t *testing.T) {
