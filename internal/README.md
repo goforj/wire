@@ -10,6 +10,8 @@ For a single module with its dependencies already downloaded, [dependencies.go](
 
 Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.
 
+For a cross-build, Wire checks the target against the active toolchain's list of platforms. It runs `go tool dist list -broken` because Go recognizes the platform name even when a port has known build failures. A native build skips this query.
+
 For example, suppose your module `example.org/app` requires the submodule `example.org/app/db`. If the app also has a local `db` package, both modules could supply the same import. Wire asks Go to resolve it. If Go reports an ambiguous import, generation fails and leaves the previous injector in place.
 
 Go's directory index can reuse old build constraints if a checkout preserves file sizes and timestamps. When Go selects the project's files, Wire sets `GODEBUG=goindex=0` for that child process. Reading constraints again can slow selection. The setting leaves your shell and other Go commands unchanged.
@@ -33,6 +35,8 @@ For an imported function such as `func Read() int`, Wire can use the signature e
 [output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, Go executable, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, package metadata, and checked declarations in one file. The saved declarations include the types of direct external imports.
 
 On a cache hit, Wire checks local files without holding all their contents in memory. If generation needs to read a file again, Wire checks its contents against the earlier fingerprint. A change between reads prevents Wire from caching that result.
+
+Wire uses the same target for file selection and type checking. For example, `GOARCH=386` can change which files Go selects in a dependency and the value of `unsafe.Sizeof(uintptr(0))`. Wire records the architecture with the request so an edit to the Go settings file cannot mix 32-bit declarations with 64-bit type sizes.
 
 If you save a file during generation, run Wire again after the save. The first run can still reflect the earlier version. Wire retries package selection once if it detects a change during discovery. If the inputs keep changing, it skips the cache write.
 
