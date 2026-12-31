@@ -26,6 +26,22 @@ import (
 	"golang.org/x/mod/module"
 )
 
+// goEnvFile keeps type sizes and cached file selection tied to the same Go
+// settings. UserConfigDir reads the process environment. When an embedded
+// caller changes the defaults, let Go resolve them without reusing a snapshot.
+func goEnvFile(env []string) (string, bool) {
+	if path := envValue(env, "GOENV"); path != "" {
+		return path, path == "off" || filepath.IsAbs(path)
+	}
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "APPDATA"} {
+		if envValue(env, key) != os.Getenv(key) {
+			return "", false
+		}
+	}
+	dir, err := os.UserConfigDir()
+	return filepath.Join(dir, "go", "env"), err == nil
+}
+
 // captureConfig includes local replacements, the active workspace, and
 // absent files that would change Go's search if they were created.
 func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]bool) bool {
@@ -50,13 +66,11 @@ func (in *discoveryInputs) captureConfig(req goListRequest, modules map[string]b
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	goenv := envValue(env, "GOENV")
-	if goenv == "" {
-		if dir, err := os.UserConfigDir(); err == nil {
-			goenv = filepath.Join(dir, "go", "env")
-		}
+	goenv, ok := goEnvFile(env)
+	if !ok {
+		return false
 	}
-	if goenv != "" && goenv != "off" {
+	if goenv != "off" {
 		config[goenv] = ""
 		// Indirect workspace and flag files require Go's own resolution.
 		if data, err := os.ReadFile(goenv); err == nil {
@@ -188,12 +202,14 @@ func configDigest(path string) (string, bool) {
 // matchesModules catches a module switch undone before Wire fingerprints
 // the configuration. Ask Go only about versions the manifests cannot confirm.
 func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest, meta map[string]*packageMeta) bool {
-	unresolved := make(map[string]string)
+	selected := make(map[string]*goListModule)
 	for _, pkg := range meta {
-		m := pkg.Module
-		if m == nil {
-			continue
+		if m := pkg.Module; m != nil {
+			selected[m.Path] = m
 		}
+	}
+	unresolved := make(map[string]string)
+	for _, m := range selected {
 		if dir := in.mainDirs[m.Path]; m.Main || dir != "" {
 			if !m.Main || !sameModuleDir(m.Dir, dir) {
 				return false
@@ -203,11 +219,29 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 		if !in.replacementMatches(m) {
 			return false
 		}
+		if in.versions != nil && !replacementRequirementsMatch(m, selected) {
+			return false
+		}
 		if v, known := in.versions[m.Path]; !known || v != m.Version {
 			unresolved[m.Path] = m.Version
 		}
 	}
 	return len(unresolved) == 0 || confirmModuleVersions(ctx, req, unresolved)
+}
+
+// replacementRequirementsMatch detects a restored go.mod that needs a higher
+// version than the listing used. A targeted go list -m can still report the
+// root's explicit version even when a package build would require go mod tidy.
+func replacementRequirementsMatch(m *goListModule, selected map[string]*goListModule) bool {
+	if m.Replace == nil || m.Replace.Version != "" || m.GoMod == "" {
+		return true
+	}
+	data, err := os.ReadFile(m.GoMod)
+	if err != nil {
+		return false
+	}
+	file, err := modfile.ParseLax(m.GoMod, data, nil)
+	return err == nil && file.Module != nil && checkRequirements(file, selected) == nil
 }
 
 // replacementMatches checks the version-specific directive before the

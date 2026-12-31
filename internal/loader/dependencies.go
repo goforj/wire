@@ -177,12 +177,21 @@ func (d *moduleImports) verify(m *goListModule) error {
 	if file.Go != nil && version.Compare("go"+file.Go.Version, "go"+d.graph.manifest.Go.Version) > 0 {
 		return fmt.Errorf("%s requires newer Go", key)
 	}
+	if err := checkRequirements(file, d.selected); err != nil {
+		return err
+	}
+	d.checked[m.Path] = true
+	return nil
+}
+
+// checkRequirements leaves version selection to Go if a dependency requires
+// a newer version of a module in the selected graph.
+func checkRequirements(file *modfile.File, selected map[string]*goListModule) error {
 	for _, dep := range file.Require {
-		if selected := d.selected[dep.Mod.Path]; selected != nil && semver.Compare(dep.Mod.Version, selected.Version) > 0 {
+		if m := selected[dep.Mod.Path]; m != nil && !m.Main && semver.Compare(dep.Mod.Version, m.Version) > 0 {
 			return fmt.Errorf("ambiguous version for %s", dep.Mod.Path)
 		}
 	}
-	d.checked[m.Path] = true
 	return nil
 }
 

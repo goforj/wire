@@ -447,3 +447,83 @@ func TestSelectedModuleVersion(t *testing.T) {
 		t.Fatal("accepted the wrong replacement version")
 	}
 }
+
+// TestRequestGoEnv keeps an embedded caller's settings separate from the
+// process defaults. Changing the caller's GOENV can switch the selected files.
+func TestRequestGoEnv(t *testing.T) {
+	req := moduleRequest(t, ".")
+	home := canonicalLoaderPath(t.TempDir())
+	req.Env = append(req.Env, "HOME="+home, "APPDATA="+home, "XDG_CONFIG_HOME="+home,
+		"GOARCH=", "GOENV=", "CGO_ENABLED=0", "WIRE_CACHE_DIR="+t.TempDir())
+	req.sourceOnly = true
+	out, err := goCommand(t.Context(), req, "env", "GOENV").Output()
+	config := strings.TrimSpace(string(out))
+	if err != nil || !isWorkspacePackage(home, config) {
+		t.Fatalf("Go did not select a settings file under the caller's home: %q, %v", config, err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		writeTestFile(t, filepath.Join(req.WD, "app_"+arch+".go"), "package app\n")
+	}
+	for _, arch := range []string{"amd64", "arm64", "amd64"} {
+		writeTestFile(t, config, "GOARCH="+arch+"\n")
+		if nativeDeclarationSizes(req.Env) && arch != runtime.GOARCH {
+			t.Errorf("accepted host sizes for %s from the caller's settings", arch)
+		}
+		meta, err := runGoList(t.Context(), req)
+		got := meta["example.org/app"]
+		want := filepath.Join(req.WD, "app_"+arch+".go")
+		if err != nil || got == nil || !reflect.DeepEqual(got.GoFiles, []string{want}) {
+			t.Fatalf("wanted %s, got %+v, %v", want, got, err)
+		}
+	}
+}
+
+// TestReplacementRequirements prevents a temporary valid graph from hiding
+// a go.mod update after a local replacement restores a higher requirement.
+func TestReplacementRequirements(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	req.Env = append(req.Env, "GOPROXY=off", "GOFLAGS=-mod=readonly")
+	writeTestFile(t, filepath.Join(req.WD, "go.mod"), `module example.org/app
+go 1.25.0
+require example.org/lib v1.0.0
+require example.org/bridge v1.0.0
+replace example.org/lib => ./lib
+replace example.org/bridge => ./bridge
+`)
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"example.org/lib\"\nimport _ \"example.org/bridge\"\n")
+	writeTestFile(t, filepath.Join(req.WD, "lib/go.mod"), "module example.org/lib\ngo 1.16\n")
+	writeTestFile(t, filepath.Join(req.WD, "lib/lib.go"), "package lib\n")
+	writeTestFile(t, filepath.Join(req.WD, "bridge/bridge.go"), "package bridge\n")
+	mod := filepath.Join(req.WD, "bridge/go.mod")
+	const manifest = "module example.org/bridge\ngo 1.16\nrequire example.org/lib "
+	writeTestFile(t, mod, manifest+"v1.0.0\n")
+	meta, err := goList(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		content string
+		match   bool
+	}{
+		{manifest + "v1.0.0\n", true},
+		{manifest + "v1.2.0\n", false},
+		{"invalid go.mod\n", false},
+		{"", false},
+	} {
+		if tc.content == "" {
+			if err := os.Remove(mod); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeTestFile(t, mod, tc.content)
+		}
+		var inputs discoveryInputs
+		if !inputs.captureConfig(req, nil) {
+			t.Fatal("could not capture module settings")
+		}
+		if inputs.matchesModules(t.Context(), req, meta) != tc.match {
+			t.Errorf("unexpected selection for replacement manifest %q", tc.content)
+		}
+	}
+}

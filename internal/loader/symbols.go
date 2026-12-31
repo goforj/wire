@@ -24,7 +24,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 
@@ -215,20 +214,12 @@ func nativeDeclarationSizes(env []string) bool {
 	if arch := envValue(env, "GOARCH"); arch != "" {
 		return arch == runtime.GOARCH
 	}
-	config := envValue(env, "GOENV")
-	switch config {
-	case "off":
+	config, ok := goEnvFile(env)
+	if !ok {
+		return false
+	}
+	if config == "off" {
 		return true
-	case "":
-		dir, err := os.UserConfigDir()
-		if err != nil {
-			return false
-		}
-		config = filepath.Join(dir, "go", "env")
-	default:
-		if !filepath.IsAbs(config) {
-			return false
-		}
 	}
 	// Unrelated settings such as GOPRIVATE do not change type sizes. Let
 	// Go interpret architecture overrides rather than parsing its config.
