@@ -6,6 +6,8 @@ Start with [Generate](./wire/wire.go) to trace a `wire gen` or `wire diff` reque
 
 For a local pattern such as `./wire` or `./...`, [module.go](./loader/module.go) checks the active module and toolchain with `go env`. When the build matches the running toolchain, Wire follows local imports in memory. Go's `go/build` package selects files using the platform, the `wireinject` tag, and any tags you supplied.
 
+Use a comma list such as `-tags=sqlite,debug` to pass the same tags to `wire gen` and `go build`. Wire also accepts its original quoted and whitespace-separated lists. Adding `wireinject` to those lists can make Go interpret literal quotes or tabs differently than it would without the prefix.
+
 For a single module with its dependencies already downloaded, [dependencies.go](./loader/dependencies.go) can select standard library and dependency sources directly. Wire checks the selected versions and the module cache's checksum records against `go.mod` and `go.sum`. If a download is missing or a version is ambiguous, Go resolves the imports.
 
 Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.

@@ -29,20 +29,22 @@ import (
 	"golang.org/x/mod/module"
 )
 
+// goFlagSpace matches the four separators Go accepts in quoted argument lists.
+const goFlagSpace = " \t\r\n"
+
 // hasOverlay recognizes Go's whole-argument quotes and last flag wins rule.
 // A path containing "-overlay" in another flag must not disable generation.
 func hasOverlay(flags string) bool {
-	const space = " \t\r\n"
 	var enabled bool
 	for flags != "" {
-		flags = strings.TrimLeft(flags, space)
+		flags = strings.TrimLeft(flags, goFlagSpace)
 		if flags == "" {
 			break
 		}
 		var arg string
 		if flags[0] == '\'' || flags[0] == '"' {
 			arg, flags, _ = strings.Cut(flags[1:], flags[:1])
-		} else if i := strings.IndexAny(flags, space); i >= 0 {
+		} else if i := strings.IndexAny(flags, goFlagSpace); i >= 0 {
 			arg, flags = flags[:i], flags[i:]
 		} else {
 			arg, flags = flags, ""

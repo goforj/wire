@@ -252,19 +252,39 @@ func TestDeclarationModuleStartupTags(t *testing.T) {
 	}
 }
 
-// TestDeclarationModuleTags checks that module discovery and Go agree on the
-// selected files even when Wire adds its own tag.
+// TestDeclarationModuleTags checks Wire's original space-separated argument
+// format and comma lists against Go's file selection.
 func TestDeclarationModuleTags(t *testing.T) {
 	req := moduleRequest(t, ".")
 	req.Fresh = true
-	want := filepath.Join(req.WD, "app.go")
-	writeTestFile(t, want, "//go:build wireinject && first && second\n\npackage app\n")
-	for _, tags := range []string{"first,second", "first second", "'first' second", `first "second"`} {
-		req.Tags = tags
+	var err error
+	req.active, err = queryGoEnv(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := filepath.Join(req.WD, "both.go")
+	one := filepath.Join(req.WD, "one.go")
+	writeTestFile(t, both, "//go:build wireinject && first && second\n\npackage app\n")
+	writeTestFile(t, one, "//go:build wireinject && first && !second\n\npackage app\n")
+	for _, tc := range []struct{ tags, want string }{
+		{"first,second", both},
+		{"first second", both},
+		{"'first' second", both},
+		{`first "second"`, both},
+		{"first\tsecond", both},
+		{`"first"`, one},
+		{"first \u00a0second", one},
+		{"first second\u3000", one},
+	} {
+		req.Tags = tc.tags
+		bc := req.selectedContext(t.Context())
+		if bc == nil || !slices.Contains(bc.BuildTags, "first") || slices.Contains(bc.BuildTags, "second") != (tc.want == both) {
+			t.Errorf("tags=%q: cache validation disagrees with file selection", tc.tags)
+		}
 		for _, list := range []func(context.Context, goListRequest) (map[string]*packageMeta, error){runGoList, goList} {
 			meta, err := list(t.Context(), req)
-			if got := meta["example.org/app"]; err != nil || got == nil || !slices.Equal(got.GoFiles, []string{want}) {
-				t.Fatalf("tags=%q: selected %+v, error %v", tags, got, err)
+			if got := meta["example.org/app"]; err != nil || got == nil || !slices.Equal(got.GoFiles, []string{tc.want}) {
+				t.Errorf("tags=%q: selected %+v, error %v", tc.tags, got, err)
 			}
 		}
 	}

@@ -207,7 +207,9 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	bc.CgoEnabled = env.CGO_ENABLED == "1"
 	tags := wireBuildTags(req.Tags)
 	if strings.Contains(tags, " ") {
-		bc.BuildTags = strings.Fields(tags)
+		bc.BuildTags = strings.FieldsFunc(tags, func(r rune) bool {
+			return strings.ContainsRune(goFlagSpace, r)
+		})
 	} else {
 		bc.BuildTags = strings.Split(tags, ",")
 	}

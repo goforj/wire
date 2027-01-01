@@ -59,17 +59,16 @@ type goListRequest struct {
 	SkipCompiled bool
 }
 
-// wireBuildTags keeps the user's delimiter so Go can parse quoted arguments
-// in its space-separated form without turning a comma list into a single tag.
+// wireBuildTags preserves Wire's original space prefix for quoted and
+// whitespace-separated tags. A comma list needs Go's comma parser instead.
 func wireBuildTags(tags string) string {
 	if tags == "" {
 		return "wireinject"
 	}
-	// Go switches to its legacy parser only for a space or a single quote.
-	if strings.ContainsAny(tags, " '") {
-		return "wireinject " + tags
+	if strings.Contains(tags, ",") {
+		return "wireinject," + tags
 	}
-	return "wireinject," + tags
+	return "wireinject " + tags
 }
 
 // runGoList shares input validation with generation for callers that only need metadata.

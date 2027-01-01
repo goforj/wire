@@ -252,7 +252,7 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 {{context.CgoEnabled}}
 {{join context.BuildTags "\n"}}`
 	out, err := goCommand(ctx, req, "list", "-f", format, "-tags="+wireBuildTags(req.Tags), "unsafe").Output()
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if err != nil || len(lines) < 6 || lines[5] != "wireinject" {
 		return nil
 	}
