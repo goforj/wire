@@ -17,12 +17,40 @@ package loader
 import (
 	"context"
 	"errors"
+	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+// TestDeclarationPositions limits display lookups to selected files and
+// leaves the full source check in charge of incomplete or changing inputs.
+func TestDeclarationPositions(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "providers.go")
+	d := &DiscoverySnapshot{meta: map[string]*packageMeta{"app": {GoFiles: []string{filename}}}}
+	fset := token.NewFileSet()
+	if names := d.DeclarationPositions(fset, "app", filename); names != nil {
+		t.Fatal("accepted missing source")
+	}
+	writeTestFile(t, filename, "package app\nfunc (")
+	if names := d.DeclarationPositions(fset, "app", filename); names != nil {
+		t.Fatal("accepted malformed source")
+	}
+	writeTestFile(t, filename, "package app\ntype Data struct{}\nfunc New() Data {return Data{}}\nfunc (Data) New() {}\n")
+	if names := d.DeclarationPositions(fset, "other", filename); names != nil {
+		t.Fatal("accepted an unselected file")
+	}
+	names := d.DeclarationPositions(fset, "app", filename)
+	if len(names) != 2 || fset.Position(names["New"]).Line != 3 || fset.Position(names["Data"]).Column != 6 {
+		t.Fatalf("incorrect declaration positions: %v", names)
+	}
+	d.stale.Store(true)
+	if names := d.DeclarationPositions(fset, "app", filename); names != nil {
+		t.Fatal("accepted a stale selection")
+	}
+}
 
 // TestDeclarationSources protects re-exported provider sets and local edits.
 func TestDeclarationSources(t *testing.T) {

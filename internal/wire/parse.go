@@ -284,8 +284,8 @@ func loadInfo(ctx context.Context, wd string, env []string, tags string, pattern
 		}
 		info, errs := analyzePackages(ctx, pkgs)
 		paths := diagnosticSources(errs)
-		if len(errs) == 0 && positions {
-			paths = info.providerSources()
+		if len(errs) == 0 && positions && req.LoaderMode == loader.ModeAuto {
+			paths = info.providerSources(req.Discovery)
 		}
 		if !requestSources(&req, paths) {
 			return info, errs
@@ -293,25 +293,40 @@ func loadInfo(ctx context.Context, wd string, env []string, tags string, pattern
 	}
 }
 
-// providerSources selects only packages whose displayed declarations are
-// missing column information in cached declarations.
-func (info *Info) providerSources() map[string]bool {
+// providerSources resolves displayed names from their original file first.
+// Fields and declarations that cannot be matched still need a source check.
+func (info *Info) providerSources(discovery *loader.DiscoverySnapshot) map[string]bool {
+	type sourceFile struct{ pkg, filename string }
 	paths := make(map[string]bool)
+	files := make(map[sourceFile]map[string]token.Pos)
 	for _, set := range info.Sets {
 		for _, typ := range set.Outputs() {
 			value := set.For(typ)
-			var pkg *types.Package
-			var pos token.Pos
-			switch {
-			case value.IsProvider():
-				provider := value.Provider()
-				pkg, pos = provider.Pkg, provider.Pos
-			case value.IsField():
+			if value.IsField() {
 				field := value.Field()
-				pkg, pos = field.Pkg, field.Pos
+				if field.Pkg != nil && info.Fset.Position(field.Pos).Column <= 1 {
+					paths[field.Pkg.Path()] = true
+				}
 			}
-			if pkg != nil && info.Fset.Position(pos).Column <= 1 {
-				paths[pkg.Path()] = true
+			if !value.IsProvider() {
+				continue
+			}
+			provider := value.Provider()
+			at := info.Fset.Position(provider.Pos)
+			if provider.Pkg == nil || at.Column > 1 {
+				continue
+			}
+			key := sourceFile{provider.Pkg.Path(), at.Filename}
+			names, ok := files[key]
+			if !ok {
+				names = discovery.DeclarationPositions(info.Fset, key.pkg, key.filename)
+				files[key] = names
+			}
+			exact := names[provider.Name]
+			if pos := info.Fset.Position(exact); pos.IsValid() && pos.Filename == at.Filename && pos.Line == at.Line {
+				provider.Pos = exact
+			} else {
+				paths[key.pkg] = true
 			}
 		}
 	}

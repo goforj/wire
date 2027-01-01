@@ -888,10 +888,11 @@ func TestCheckAndShowPositions(t *testing.T) {
 	}
 	writeAppShapeFile(t, filepath.Join(wd, "set.go"), `package app
 import (
+	"time"
 	"github.com/goforj/wire"
 	"example.com/importbench/dep0000"
 )
-var Set = wire.NewSet(dep0000.Provide)
+var Set = wire.NewSet(dep0000.Provide, time.Now)
 `)
 	env := append(os.Environ(), "GOFLAGS=-mod=mod", "GOENV=off", "GOWORK=off", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE=auto")
 	patterns := []string{"."}
@@ -903,17 +904,29 @@ var Set = wire.NewSet(dep0000.Provide)
 		if errs := Check(ctx, wd, env, "", patterns); len(errs) > 0 || !used {
 			t.Fatalf("check declarations=%t, errors=%v", used, errs)
 		}
-		info, errs := Load(t.Context(), wd, env, "", patterns)
+		loads := 0
+		ctx = WithTiming(t.Context(), func(label string, _ time.Duration) {
+			if label == "load.packages.backend=declarations" {
+				loads++
+			}
+		})
+		info, errs := Load(ctx, wd, env, "", patterns)
 		if len(errs) > 0 || len(info.Injectors) != 1 {
 			t.Fatalf("show: %v, %v", info, errs)
 		}
+		if loads != 1 {
+			t.Fatalf("show loaded the package graph %d times to display two providers", loads)
+		}
 		set := info.Sets[ProviderSetID{ImportPath: "example.com/importbench/app", VarName: "Set"}]
-		if set == nil || len(set.Providers) != 1 {
+		if set == nil || len(set.Providers) != 2 {
 			t.Fatalf("missing provider: %v", set)
 		}
 		pos := info.Fset.Position(set.Providers[0].Pos)
 		if filepath.Base(pos.Filename) != "dep.go" || pos.Line != 5 || pos.Column != 6 {
 			t.Fatalf("show position = %s, want dep.go:5:6", pos)
+		}
+		if pos := info.Fset.Position(set.Providers[1].Pos); pos.Column != 6 {
+			t.Fatalf("missing column for time.Now: %s", pos)
 		}
 	}
 	writeAppShapeFile(t, filepath.Join(filepath.Dir(wd), "dep0000/dep.go"), strings.Replace(importBenchDepFile(0, "base"), "Provide()", "Provide(string)", 1))

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -149,6 +150,39 @@ func importedErrorPosition(pkg *packages.Package) bool {
 		}
 	}
 	return false
+}
+
+// DeclarationPositions recovers the columns omitted by Go's export data
+// without rechecking a package. A line directive can name an unrelated file,
+// so only read files selected for this package. A miss triggers a source load.
+func (d *DiscoverySnapshot) DeclarationPositions(fset *token.FileSet, pkg, filename string) map[string]token.Pos {
+	if !slices.Contains(metaFiles(d.meta[pkg]), filename) {
+		return nil
+	}
+	src, err := d.readSource(filename)
+	if err != nil || d.stale.Load() {
+		return nil
+	}
+	file, err := parseGoSourceFile(fset, nil, filename, src)
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]token.Pos)
+	for _, decl := range file.Decls {
+		switch decl := decl.(type) {
+		case *ast.FuncDecl:
+			if decl.Recv == nil {
+				names[decl.Name.Name] = decl.Name.Pos()
+			}
+		case *ast.GenDecl:
+			for _, spec := range decl.Specs {
+				if typ, ok := spec.(*ast.TypeSpec); ok {
+					names[typ.Name.Name] = typ.Name.Pos()
+				}
+			}
+		}
+	}
+	return names
 }
 
 // reloadSource recovers exact declaration columns when the request cache

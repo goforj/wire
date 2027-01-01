@@ -84,13 +84,11 @@ A version manager can change the Go version or set `GOFLAGS=-race` without chang
 
 ## Diagnostics and loader modes
 
-Wire reports Go errors in the packages you request. For example, `wire gen ./app` can generate an injector even if an imported provider package has an error. When both packages belong to the same module, `wire check ./...` includes the provider package. Run your usual Go build and tests to check the whole application.
+Wire reports Go errors in the packages you request. For example, `wire gen ./app` can use an imported provider's valid signature while you finish writing its body. If you want to check the provider package too, run `wire check ./...` from the module root.
 
 `gen`, `diff`, `check`, and `show` use the same source loader. For example, if you type `db.NewPol` instead of `db.NewPool`, the exported declarations are enough to report the typo. For `db.newPool`, Wire may need to read the package again to distinguish an unexported function from a missing one.
 
-If a saved type lacks the column of a local provider, Wire rereads that package and its importers. For an external provider or a secondary error in another package, Wire can select source files again to recover the exact location.
-
-`wire check` and `wire show` share checked declarations in the discovery cache. `show` uses the provider's declared return type even if a consumer refers to that type through an alias.
+`wire check` and `wire show` share checked declarations in the discovery cache. If the saved declaration for `time.Now` has a line number but no column, `show` reads that file and looks up the function by name. Wire can recheck the source when the declaration doesn't match or a diagnostic needs more detail. `show` uses the provider's declared return type even if a consumer refers to it through an alias.
 
 [mode.go](./loader/mode.go) reads `WIRE_LOADER_MODE`. The default, `auto`, returns errors from the source loader directly. To compare with the older loaders, set `custom` for Wire's full source loader or `fallback` for `go/packages`. Only these explicit modes can use the [package driver](./loader/fallback.go). The custom mode can also reuse [typed package artifacts](./loader/artifact_cache.go).
 
