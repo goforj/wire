@@ -138,8 +138,9 @@ func inFunctionBody(files []*ast.File, pos token.Pos) bool {
 		if pos < file.FileStart || pos >= file.FileEnd {
 			continue
 		}
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && fn.Body.Pos() <= pos && pos < fn.Body.End() {
+		// Every block in a Go file is inside a function or function literal.
+		for node := range ast.Preorder(file) {
+			if block, ok := node.(*ast.BlockStmt); ok && block.Pos() <= pos && pos < block.End() {
 				return true
 			}
 		}

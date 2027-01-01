@@ -59,10 +59,17 @@ type goListRequest struct {
 	SkipCompiled bool
 }
 
-// wireBuildTags accepts both spellings supported by the Go command. Mixing
-// spaces with commas in a single flag can turn two tags into one literal tag.
-func wireBuildTags(tags string) []string {
-	return append([]string{"wireinject"}, strings.Fields(strings.ReplaceAll(tags, ",", " "))...)
+// wireBuildTags keeps the user's delimiter so Go can parse quoted arguments
+// in its space-separated form without turning a comma list into a single tag.
+func wireBuildTags(tags string) string {
+	if tags == "" {
+		return "wireinject"
+	}
+	// Go switches to its legacy parser only for a space or a single quote.
+	if strings.ContainsAny(tags, " '") {
+		return "wireinject " + tags
+	}
+	return "wireinject," + tags
 }
 
 // runGoList shares input validation with generation for callers that only need metadata.
@@ -84,6 +91,10 @@ func runGoList(ctx context.Context, req goListRequest) (map[string]*packageMeta,
 // listPackages returns the build context that selected local files in process.
 // A nil context means the Go command owns file selection.
 func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMeta, *build.Context, error) {
+	// Go's metadata-only list skips the builder's check for mixed delimiters.
+	if strings.Contains(req.Tags, ",") && strings.ContainsAny(req.Tags, " '") {
+		return nil, nil, fmt.Errorf("-tags space-separated list contains comma")
+	}
 	if req.SkipCompiled && ModeFromEnv(req.Env) == ModeAuto {
 		graph, err := listModule(ctx, req)
 		if err == nil {
@@ -284,7 +295,7 @@ func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMet
 	if !req.SkipCompiled {
 		args = append(args, "-compiled")
 	}
-	args = append(args, "-tags="+strings.Join(wireBuildTags(req.Tags), ","))
+	args = append(args, "-tags="+wireBuildTags(req.Tags))
 	args = append(args, "--")
 	args = append(args, req.Patterns...)
 

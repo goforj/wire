@@ -259,7 +259,7 @@ func TestDeclarationModuleTags(t *testing.T) {
 	req.Fresh = true
 	want := filepath.Join(req.WD, "app.go")
 	writeTestFile(t, want, "//go:build wireinject && first && second\n\npackage app\n")
-	for _, tags := range []string{"first,second", "first second"} {
+	for _, tags := range []string{"first,second", "first second", "'first' second", `first "second"`} {
 		req.Tags = tags
 		for _, list := range []func(context.Context, goListRequest) (map[string]*packageMeta, error){runGoList, goList} {
 			meta, err := list(t.Context(), req)

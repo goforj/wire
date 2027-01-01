@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"go/token"
-	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -65,7 +64,7 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 		Mode:       req.Mode,
 		Dir:        req.WD,
 		Env:        packageSelectionEnv(req.Env),
-		BuildFlags: []string{"-tags=" + strings.Join(wireBuildTags(req.Tags), ",")},
+		BuildFlags: []string{"-tags=" + wireBuildTags(req.Tags)},
 		Fset:       req.Fset,
 	}
 	if cfg.Fset == nil {

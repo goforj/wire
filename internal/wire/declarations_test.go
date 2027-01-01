@@ -165,15 +165,19 @@ func Wrap(in struct{ Data [len(Four)]byte }) int { return len(in.Data) }
 	}
 	// A provider body can be unfinished during a targeted generation. Asking
 	// Wire to check that package explicitly must still report the same error.
-	write("dep/dep.go", strings.Replace(src, "return len(in.Data)", "return unfinished", 1))
+	write("dep/dep.go", strings.Replace(src, "return len(in.Data)", "return unfinished", 1)+
+		"var Other = func() int { return incomplete }\n")
 	for _, mode := range []string{"auto", "custom", "fallback"} {
 		active := append(env, "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0")
 		got, errs := Generate(t.Context(), root, active, patterns, nil)
 		if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("One: in,")) {
 			t.Fatalf("%s: usable provider signature rejected: %v", mode, errs)
 		}
-		if errs := Check(t.Context(), root, active, "", []string{"./..."}); !strings.Contains(fmt.Sprint(errs), "undefined: unfinished") {
-			t.Fatalf("%s: missing provider body diagnostic: %v", mode, errs)
+		errs = Check(t.Context(), root, active, "", []string{"./..."})
+		for _, name := range []string{"unfinished", "incomplete"} {
+			if !strings.Contains(fmt.Sprint(errs), "undefined: "+name) {
+				t.Fatalf("%s: missing provider body diagnostic for %s: %v", mode, name, errs)
+			}
 		}
 	}
 }
@@ -488,8 +492,8 @@ func TestSourceImportCycle(t *testing.T) {
 	}
 }
 
-// TestTaggedProviderSelection verifies the CLI's comma-separated tag list
-// selects the same provider for Wire and the final Go build.
+// TestTaggedProviderSelection checks that adding wireinject preserves Go's
+// two ways of interpreting the -tags argument.
 func TestTaggedProviderSelection(t *testing.T) {
 	root, write := declarationFixture(t)
 	write("wire.go", "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Init() int {wire.Build(Set); return 0}\n")
@@ -497,19 +501,38 @@ func TestTaggedProviderSelection(t *testing.T) {
 	write("extra.go", "//go:build extra && more\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Extra() int { return 2 }\nvar Set = wire.NewSet(Extra)\n")
 	env := declarationCacheEnv(t)
 	for _, mode := range []string{"auto", "custom", "fallback"} {
-		for _, tags := range []string{"extra,more", "extra more"} {
+		for _, tc := range []struct{ tags, want string }{
+			{"extra,more", "Extra()"},
+			{"extra more", "Extra()"},
+			{"'extra' more", "Extra()"},
+			{`"extra" more`, "Extra()"},
+			{"'extra more'", "Normal()"},
+			{`extra,"more"`, "Normal()"},
+		} {
+			tags := tc.tags
 			opts := &GenerateOptions{Tags: tags}
 			gens, errs := Generate(t.Context(), root, append(env, "WIRE_LOADER_MODE="+mode), []string{"."}, opts)
-			if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte("Extra()")) {
-				t.Fatalf("mode=%s tags=%q: %v, %+v", mode, tags, errs, gens)
+			if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !bytes.Contains(gens[0].Content, []byte(tc.want)) {
+				t.Fatalf("mode=%s tags=%q: want %s, got %v and %d results", mode, tags, tc.want, errs, len(gens))
 			}
-			if mode == "auto" && tags == "extra,more" {
+			if mode == "auto" {
 				write("wire_gen.go", string(gens[0].Content))
+				generate := exec.CommandContext(t.Context(), "go", "generate", "-n", ".")
+				generate.Dir, generate.Env = root, env
+				if out, err := generate.CombinedOutput(); err != nil || !strings.Contains(string(out), "gen -tags "+tags) {
+					t.Fatalf("go generate lost tags %q: %v\n%s", tags, err, out)
+				}
 				cmd := exec.CommandContext(t.Context(), "go", "test", "-tags="+tags, ".")
 				cmd.Dir, cmd.Env = root, env
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("tagged build: %v\n%s", err, out)
 				}
+			}
+		}
+		for _, tags := range []string{"extra, more", "'extra"} {
+			gens, errs := Generate(t.Context(), root, append(env, "WIRE_LOADER_MODE="+mode), []string{"."}, &GenerateOptions{Tags: tags})
+			if len(gens) != 0 || !strings.Contains(fmt.Sprint(errs), "tags") {
+				t.Fatalf("mode=%s tags=%q: expected Go's tag diagnostic, got %v", mode, tags, errs)
 			}
 		}
 	}

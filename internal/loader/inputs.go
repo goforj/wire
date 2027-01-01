@@ -249,10 +249,11 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 {{context.GOOS}}/{{context.GOARCH}}
 {{join context.ReleaseTags " "}}
 {{join context.ToolTags " "}}
-{{context.CgoEnabled}}`
-	out, err := goCommand(ctx, req, "list", "-f", format, "unsafe").Output()
+{{context.CgoEnabled}}
+{{join context.BuildTags "\n"}}`
+	out, err := goCommand(ctx, req, "list", "-f", format, "-tags="+wireBuildTags(req.Tags), "unsafe").Output()
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if err != nil || len(lines) != 5 {
+	if err != nil || len(lines) < 6 || lines[5] != "wireinject" {
 		return nil
 	}
 	if req.resolvePath(lines[0]) != req.active.GOROOT || lines[1] != req.active.GOOS+"/"+req.active.GOARCH {
@@ -261,7 +262,7 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 	active := build.Default
 	active.GOROOT = req.active.GOROOT
 	active.GOOS, active.GOARCH = req.active.GOOS, req.active.GOARCH
-	active.BuildTags = wireBuildTags(req.Tags)
+	active.BuildTags = lines[5:]
 	active.ReleaseTags = strings.Fields(lines[2])
 	if n := len(active.ReleaseTags); n == 0 || active.ReleaseTags[n-1] != version.Lang(req.active.GOVERSION) {
 		return nil

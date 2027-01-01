@@ -205,7 +205,12 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	}
 	bc.GOROOT = canonicalLoaderPath(env.GOROOT)
 	bc.CgoEnabled = env.CGO_ENABLED == "1"
-	bc.BuildTags = wireBuildTags(req.Tags)
+	tags := wireBuildTags(req.Tags)
+	if strings.Contains(tags, " ") {
+		bc.BuildTags = strings.Fields(tags)
+	} else {
+		bc.BuildTags = strings.Split(tags, ",")
+	}
 	return &moduleGraph{manifest: file, moduleCache: env.GOMODCACHE,
 		main:     mainModule(root, file),
 		nested:   nested,
