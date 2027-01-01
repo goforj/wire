@@ -1014,6 +1014,37 @@ var Set = wire.NewSet(dep0000.Provide, time.Now)
 	}
 }
 
+// TestShowSetWithInvalidInjector keeps the provider name's source column
+// when show prints a usable set alongside a failing injector.
+func TestShowSetWithInvalidInjector(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	write("dep/dep.go", "package dep\nfunc New() int { return 42 }\n")
+	write("wire.go", `//go:build wireinject
+
+package app
+
+import ("example.com/di/dep"; "github.com/goforj/wire")
+
+var Set = wire.NewSet(dep.New)
+func Init() string { wire.Build(Set); return "" }
+`)
+	for range 2 {
+		info, errs := Load(t.Context(), root, env, "", []string{"."})
+		if info == nil || len(errs) != 1 || !strings.Contains(errs[0].Error(), "no provider found for string") {
+			t.Fatalf("missing injector error: %v", errs)
+		}
+		set := info.Sets[ProviderSetID{ImportPath: "example.com/di", VarName: "Set"}]
+		if set == nil || len(set.Providers) != 1 {
+			t.Fatalf("missing named set: %v", set)
+		}
+		pos := info.Fset.Position(set.Providers[0].Pos)
+		if filepath.Base(pos.Filename) != "dep.go" || pos.Line != 2 || pos.Column != 6 {
+			t.Fatalf("provider position = %s, want dep.go:2:6", pos)
+		}
+	}
+}
+
 // declarationCacheEnv isolates the request cache and enables the default loader.
 func declarationCacheEnv(t *testing.T) []string {
 	t.Helper()

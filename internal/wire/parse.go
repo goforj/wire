@@ -284,8 +284,10 @@ func loadInfo(ctx context.Context, wd string, env []string, tags string, pattern
 		}
 		info, errs := analyzePackages(ctx, pkgs)
 		paths := diagnosticSources(errs)
-		if len(errs) == 0 && positions && req.LoaderMode == loader.ModeAuto {
-			paths = info.providerSources(req.Discovery)
+		// Show prints valid sets even when an injector fails. Keep the source
+		// locations for both the sets and the diagnostic.
+		if positions && req.LoaderMode == loader.ModeAuto {
+			maps.Copy(paths, info.providerSources(req.Discovery))
 		}
 		if !requestSources(&req, paths) {
 			return info, errs
