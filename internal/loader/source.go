@@ -340,6 +340,7 @@ func (g *sourceGraph) checkExternal(n *sourcePackage, files []*ast.File) error {
 	m := n.meta
 	cfg := types.Config{
 		Sizes:            g.loader.sizes,
+		GoVersion:        m.Module.languageVersion(),
 		IgnoreFuncBodies: true,
 		Importer: importerFunc(func(name string) (*types.Package, error) {
 			if name == "unsafe" {

@@ -107,6 +107,10 @@ func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) 
 	if err == nil {
 		return nil
 	}
+	// Rebuilding Wire cannot fix a package selection error reported by Go.
+	if issue, ok := err.(packages.Error); ok && issue.Kind == packages.ListError {
+		return []error{err}
+	}
 	if hint := rebuildHint(r.Discovery, projectToolchain(ctx, req)); hint != "" {
 		err = fmt.Errorf("%w\n%s", err, hint)
 	}
@@ -118,7 +122,8 @@ func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) 
 func dependencyError(roots []*packages.Package) error {
 	for pkg := range packages.Postorder(roots) {
 		for _, issue := range pkg.Errors {
-			if issue.Kind == packages.ParseError || issue.Kind == packages.UnknownError {
+			// Only type errors have positions we can check against function bodies.
+			if issue.Kind != packages.TypeError {
 				return issue
 			}
 		}

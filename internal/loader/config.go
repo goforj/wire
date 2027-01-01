@@ -350,12 +350,28 @@ func (in *discoveryInputs) matchesModules(ctx context.Context, req goListRequest
 	return len(unresolved) == 0 || confirmModuleVersions(ctx, req, unresolved)
 }
 
-// matchesMain accounts for go list reporting the implicit Go version as
-// 1.16 in a standalone module and leaving it empty in a workspace.
+// implicitGoVersion is Go's default when a module omits its go directive.
+const implicitGoVersion = "1.16"
+
+// languageVersion lets go/types enforce the declaring module's language rules.
+// The standard library has no module. A newer module can still use declarations
+// that the embedded checker understands.
+func (m *goListModule) languageVersion() string {
+	if m == nil {
+		return ""
+	}
+	lang := version.Lang("go" + cmp.Or(m.GoVersion, implicitGoVersion))
+	if version.Compare(lang, runtime.Version()) > 0 {
+		return ""
+	}
+	return lang
+}
+
+// matchesMain accounts for go list reporting the implicit Go version in
+// a standalone module and leaving it empty in a workspace.
 func (m *goListModule) matchesMain(want *goListModule) bool {
-	const implicit = "1.16"
 	return m.Main && want != nil && sameDirectory(m.Dir, want.Dir) &&
-		cmp.Or(m.GoVersion, implicit) == cmp.Or(want.GoVersion, implicit)
+		cmp.Or(m.GoVersion, implicitGoVersion) == cmp.Or(want.GoVersion, implicitGoVersion)
 }
 
 // replacementRequirementsMatch detects a restored go.mod that needs a higher

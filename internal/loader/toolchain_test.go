@@ -32,11 +32,13 @@ func TestDependencyReleaseTag(t *testing.T) {
 	for _, active := range []string{"go1.98", "go1.99"} {
 		l := sourceFixture(t)
 		l.activeGo = func() projectGo { return projectGo{GOVERSION: active} }
+		l.meta["example.org/dep"].Module = &goListModule{GoVersion: "1.20"}
 		path := l.meta["example.org/dep"].GoFiles[0]
 		writeTestFile(t, path, `//go:build go1.99
 
 package dep
 import "example.org/dep/model"
+const Size = max(1, 2)
 func New() model.Value { return model.Value{} }
 `)
 		err := l.checkSourceGraph()
@@ -46,6 +48,37 @@ func New() model.Value { return model.Value{} }
 			}
 		} else if err != nil || len(l.packages["example.org/app"].Errors) != 0 {
 			t.Fatalf("active release tag: %v", err)
+		}
+	}
+}
+
+// TestModuleLanguage checks an external provider with a lower language
+// version than the application, including the implicit version of old modules.
+func TestModuleLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		lang string
+		fail bool
+	}{
+		{"", true},
+		{"1.20", true},
+		{"1.21.0", false},
+		{"1.99", false},
+	} {
+		l := sourceFixture(t)
+		dep := l.meta["example.org/dep"]
+		dep.Module = &goListModule{GoVersion: tc.lang}
+		writeTestFile(t, dep.GoFiles[0], `package dep
+import "example.org/dep/model"
+const Size = max(1, 2)
+func New() model.Value { return model.Value{} }
+`)
+		err := l.checkSourceGraph()
+		if tc.fail {
+			if err == nil || !strings.Contains(err.Error(), "requires go1.21") {
+				t.Errorf("go %q: expected a language error, got %v", tc.lang, err)
+			}
+		} else if err != nil {
+			t.Errorf("go %q: %v", tc.lang, err)
 		}
 	}
 }

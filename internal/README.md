@@ -30,7 +30,9 @@ After selecting local files itself, Wire can use Go's index to resolve exact dep
 
 [outline.go](./loader/outline.go) parses dependency source and keeps exported declarations, their methods, and the private declarations they need. Wire can skip type-checking an import used only in a dependency function body. [Go's type checker](./loader/custom.go) checks local packages, including function bodies. Wire keeps the syntax trees for injectors and provider sets so it can read expressions such as `wire.NewSet`.
 
-If an imported declaration has a syntax or type error, Wire reports the source location before matching providers. For example, a checker that cannot evaluate two array lengths could mistake a three-byte input for a four-byte input. An error confined to an imported function body can still leave its signature usable. Run `go test ./...` to check the implementation too.
+Wire checks declarations against each module's Go version and honors release tags on individual files. It reports import errors such as an inaccessible `internal` package and stops before matching providers if it cannot resolve their types. For example, a checker that cannot evaluate two array lengths could mistake a three-byte input for a four-byte input.
+
+An error confined to an imported function body can still leave its signature usable. Run `go test ./...` to check the implementation too.
 
 Wire uses the Go parser and type checker it was built with. After you upgrade Go, a dependency or even the standard library can use syntax that an older Wire binary cannot read. Wire keeps the original diagnostic and shows both Go versions. If you installed Wire with `go install ...@version`, it also prints a command to rebuild that version with the project's Go toolchain. For a local fork or a module replacement, rebuild from the same source.
 

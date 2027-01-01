@@ -182,6 +182,47 @@ func Wrap(in struct{ Data [len(Four)]byte }) int { return len(in.Data) }
 	}
 }
 
+// TestDependencyBuildErrors keeps a valid injector from hiding a build
+// error in the provider's package, even after a successful cached run.
+func TestDependencyBuildErrors(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", `//go:build wireinject
+
+package app
+import (
+	"example.com/di/dep"
+	"github.com/goforj/wire"
+)
+func Init() int { wire.Build(dep.New); return 0 }
+`)
+	write("outer/internal/impl/value.go", "package impl\nconst Value = 42\n")
+	for _, mode := range []string{"auto", "custom", "fallback"} {
+		env := append(declarationCacheEnv(t), "WIRE_LOADER_MODE="+mode)
+		write("dep/dep.go", "package dep\nfunc New() int { return 42 }\n")
+		if _, errs := Generate(t.Context(), root, env, []string{"."}, nil); len(errs) != 0 {
+			t.Fatalf("%s: %v", mode, errs)
+		}
+		write("dep/dep.go", `package dep
+import "example.com/di/outer/internal/impl"
+func New() int { return impl.Value }
+`)
+		requireLoadFailure(t, root, env, "use of internal package")
+		if version.Compare(runtime.Version(), "go1.27") >= 0 {
+			const dep = `package dep
+type Value struct{}
+func (Value) Map[T any](x T) T { return x }
+func New() int { return Value{}.Map(42) }
+`
+			write("dep/dep.go", dep)
+			requireLoadFailure(t, root, env, "requires go1.27")
+			write("dep/dep.go", "//go:build go1.27\n\n"+dep)
+			if errs := Check(t.Context(), root, env, "", []string{"."}); len(errs) != 0 {
+				t.Fatalf("%s: valid release tag: %v", mode, errs)
+			}
+		}
+	}
+}
+
 // TestInvalidGeneratedSource protects existing files when a custom header
 // prevents the formatter from producing valid Go.
 func TestInvalidGeneratedSource(t *testing.T) {

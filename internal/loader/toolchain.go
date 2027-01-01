@@ -59,7 +59,9 @@ func (l *customTypedGraphLoader) applyReleaseTags(files []*ast.File) {
 			continue
 		}
 		if version.Compare(file.GoVersion, l.activeGo().GOVERSION) <= 0 {
-			file.GoVersion = ""
+			// Clearing the tag would put the file back under the module's
+			// older language rules, rejecting features this checker supports.
+			file.GoVersion = version.Lang(runtime.Version())
 		}
 	}
 }

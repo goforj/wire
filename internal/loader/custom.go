@@ -345,7 +345,8 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
 		var typeErrors []packages.Error
 		cfg := &types.Config{
-			Sizes: l.sizes,
+			Sizes:     l.sizes,
+			GoVersion: meta.Module.languageVersion(),
 			// Even an immutable module can be a target with wire.Build calls.
 			IgnoreFuncBodies: !isLocal && !isTarget,
 			Importer: importerFunc(func(importPath string) (*types.Package, error) {
@@ -414,7 +415,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Errors = append(pkg.Errors, typeErrors...)
 	// Prefer the checker's precise source location when discovery and
 	// parsing diagnose the same file. Go alone enforces import visibility.
-	if l.source != nil && len(pkg.Errors) == 0 {
+	if len(pkg.Errors) == 0 {
 		appendPackageMetaError(pkg, meta)
 	}
 	pkg.IllTyped = pkg.IllTyped || len(pkg.Errors) != 0
@@ -457,7 +458,7 @@ func checkedTypeErrors(pkg *packages.Package, meta *packageMeta) bool {
 }
 
 func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isLocal bool) artifactPolicy {
-	if l.source != nil || l.requiredSource[meta.ImportPath] || !loaderArtifactEnabled(l.env) || isTarget {
+	if l.source != nil || meta.Error != nil || l.requiredSource[meta.ImportPath] || !loaderArtifactEnabled(l.env) || isTarget {
 		return artifactPolicy{}
 	}
 	if !isLocal && packageImportsWire(meta) {
