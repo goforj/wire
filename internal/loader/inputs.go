@@ -257,7 +257,7 @@ func (req goListRequest) selectedContext(ctx context.Context) *build.Context {
 	if err != nil || len(lines) != 5 {
 		return nil
 	}
-	if lines[0] != req.active.GOROOT || lines[1] != req.active.GOOS+"/"+req.active.GOARCH {
+	if req.resolvePath(lines[0]) != req.active.GOROOT || lines[1] != req.active.GOOS+"/"+req.active.GOARCH {
 		return nil
 	}
 	active := build.Default

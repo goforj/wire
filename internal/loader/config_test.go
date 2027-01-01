@@ -250,6 +250,38 @@ func TestLinkedProjectDefaults(t *testing.T) {
 	checkSDKChange(t, req, root)
 }
 
+// TestRelativeGoRoot checks that standard library files resolve from the
+// project directory even when Wire runs from another directory.
+func TestRelativeGoRoot(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	active, err := queryGoEnv(t.Context(), req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(active.GOROOT, filepath.Join(req.WD, "sdk")); err != nil {
+		t.Skip(err)
+	}
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\nimport _ \"time\"\n")
+	req.Env = append(req.Env, "GOROOT=sdk", "WIRE_CACHE_DIR="+t.TempDir())
+	want := filepath.Join(canonicalLoaderPath(active.GOROOT), "src", "time")
+	for _, flags := range []string{"", "-trimpath"} {
+		req.Env = append(req.Env, "GOFLAGS="+flags)
+		for _, hit := range []bool{false, true} {
+			c, err := discover[string](t.Context(), req, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m := c.snapshot.meta["time"]; c.reused != hit || m == nil || m.Dir != want {
+				t.Fatalf("GOFLAGS=%q, want %s with hit=%t, got %+v with hit=%t", flags, want, hit, m, c.reused)
+			}
+			if err := c.Store(nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // TestSDKLinkTarget covers a version manager that switches a current
 // directory link while leaving the GOROOT spelling and go.env unchanged.
 func TestSDKLinkTarget(t *testing.T) {

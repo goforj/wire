@@ -144,11 +144,7 @@ func (in *discoveryInputs) captureTarget(req goListRequest) bool {
 		}
 	}
 	for _, root := range roots {
-		if !filepath.IsAbs(root) {
-			// Resolve the working directory before joining a leading "..".
-			root = filepath.Join(canonicalLoaderPath(req.WD), root)
-		}
-		defaults := filepath.Join(root, "go.env")
+		defaults := filepath.Join(req.resolvePath(root), "go.env")
 		digest, ok := configDigest(defaults)
 		if !ok {
 			return false

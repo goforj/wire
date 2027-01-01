@@ -151,6 +151,15 @@ func goCommand(ctx context.Context, req goListRequest, args ...string) *exec.Cmd
 	return cmd
 }
 
+// resolvePath anchors paths reported by Go to its working directory.
+// Resolve links in that directory before applying a leading "..".
+func (req goListRequest) resolvePath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(canonicalLoaderPath(req.WD), path)
+}
+
 // queryGoEnv lets Go resolve saved settings, SDK defaults and launcher
 // overrides. Only the digest of the reply is saved for a launcher.
 func queryGoEnv(ctx context.Context, req goListRequest, launcher bool) (goEnvironment, error) {
@@ -172,6 +181,7 @@ func queryGoEnv(ctx context.Context, req goListRequest, launcher bool) (goEnviro
 	if env.GOVERSION == "" || env.GOROOT == "" || env.GOOS == "" || env.GOARCH == "" || env.CGO_ENABLED == "" {
 		return goEnvironment{}, fmt.Errorf("incomplete go env response")
 	}
+	env.GOROOT = req.resolvePath(env.GOROOT)
 	env.digest = contentDigest(out)
 	env.launcher = launcher
 	return env, nil
@@ -276,6 +286,7 @@ func queryGoList(ctx context.Context, req goListRequest) (map[string]*packageMet
 			continue
 		}
 		canonicalizeStart := time.Now()
+		meta.Dir = req.resolvePath(meta.Dir)
 		if dir := canonicalLoaderPath(meta.Dir); dir != meta.Dir {
 			meta.ImportDir, meta.Dir = meta.Dir, dir
 		}
