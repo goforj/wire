@@ -140,6 +140,18 @@ func TestGenerateCommandRoundTrip(t *testing.T) {
 				t.Fatalf("switching cached commands changed output: %v\n%s", err, after)
 			}
 			if !test.workspace {
+				// Losing the prefix on regeneration leaves two copies of each injector.
+				if err := os.Remove(generated); err != nil {
+					t.Fatal(err)
+				}
+				runGenerateFixture(t, app, "tool", "wire", "gen", "-tags", "fixture", "-generate_command", command, "-output_file_prefix", "dependency_")
+				runGenerateFixture(t, app, "generate", "-tags", "fixture", "dependency_wire_gen.go")
+				if _, err := os.Stat(generated); !os.IsNotExist(err) {
+					t.Fatalf("expected only dependency_wire_gen.go after go generate, stat wire_gen.go: %v", err)
+				}
+				if err := os.Remove(filepath.Join(app, "dependency_wire_gen.go")); err != nil {
+					t.Fatal(err)
+				}
 				for _, mode := range []string{"auto", "custom", "fallback"} {
 					t.Setenv("WIRE_LOADER_MODE", mode)
 					for _, cmd := range []string{"gen", "diff", "check", "show"} {
