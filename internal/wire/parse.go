@@ -144,6 +144,10 @@ type IfaceBinding struct {
 	// Provided is always a type that is assignable to Iface.
 	Provided types.Type
 
+	// alternate preserves a modern binding written against a legacy Google
+	// marker when the provider set has no provider of the legacy type.
+	alternate types.Type
+
 	// Pos is the position where the binding was declared.
 	Pos token.Pos
 }
@@ -856,7 +860,7 @@ func (oc *objectCache) processExpr(info *types.Info, pkgPath string, expr ast.Ex
 			pset, errs := oc.processNewSet(info, pkgPath, call, nil, varName)
 			return pset, notePositionAll(exprPos, errs)
 		case "Bind":
-			b, err := processBind(oc.fset, info, call)
+			b, err := processBind(oc.fset, info, call, pkg)
 			if err != nil {
 				return nil, []error{notePosition(exprPos, err)}
 			}
@@ -1223,7 +1227,7 @@ func isPrevented(tag string) bool {
 }
 
 // processBind creates an interface binding from a wire.Bind call.
-func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*IfaceBinding, error) {
+func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr, wirePkg *types.Package) (*IfaceBinding, error) {
 	// Assumes that call.Fun is wire.Bind.
 
 	if len(call.Args) != 2 {
@@ -1244,14 +1248,20 @@ func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*If
 			fmt.Errorf("first argument to Bind must be a pointer to an interface type; found %s", types.TypeString(ifaceArgType, nil)))
 	}
 
+	// Before Google Wire v0.3, the argument itself identified the provider.
+	// Both T and *T may implement the interface through value receivers.
 	provided := info.TypeOf(call.Args[1])
-	if bindShouldUsePointer(info, call) {
-		providedPtr, ok := provided.(*types.Pointer)
-		if !ok {
-			return nil, notePosition(fset.Position(call.Args[0].Pos()),
-				fmt.Errorf("second argument to Bind must be a pointer or a pointer to a pointer; found %s", types.TypeString(provided, nil)))
+	var alternate types.Type
+	legacy := loader.WireImportPath(wirePkg.Path()) == "github.com/google/wire" && wirePkg.Scope().Lookup("bindToUsePointer") == nil
+	if ptr, ok := provided.(*types.Pointer); ok {
+		if !legacy || !types.Implements(provided, methodSet) {
+			provided = ptr.Elem()
+		} else if !types.Identical(iface, ptr.Elem()) && types.Implements(ptr.Elem(), methodSet) {
+			alternate = ptr.Elem()
 		}
-		provided = providedPtr.Elem()
+	} else if !legacy {
+		return nil, notePosition(fset.Position(call.Args[0].Pos()),
+			fmt.Errorf("second argument to Bind must be a pointer or a pointer to a pointer; found %s", types.TypeString(provided, nil)))
 	}
 	if types.Identical(iface, provided) {
 		return nil, notePosition(fset.Position(call.Pos()),
@@ -1262,9 +1272,10 @@ func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*If
 			fmt.Errorf("%s does not implement %s", types.TypeString(provided, nil), types.TypeString(iface, nil)))
 	}
 	return &IfaceBinding{
-		Pos:      call.Pos(),
-		Iface:    iface,
-		Provided: provided,
+		Pos:       call.Pos(),
+		Iface:     iface,
+		Provided:  provided,
+		alternate: alternate,
 	}, nil
 }
 
@@ -1453,18 +1464,9 @@ func findInjectorBuild(info *types.Info, fn *ast.FuncDecl) (*ast.CallExpr, error
 	return wireBuildCall, nil
 }
 
+// isWireImport keeps marker recognition consistent with package discovery.
 func isWireImport(path string) bool {
-	// TODO(light): This is depending on details of the current loader.
-	const vendorPart = "vendor/"
-	if i := strings.LastIndex(path, vendorPart); i != -1 && (i == 0 || path[i-1] == '/') {
-		path = path[i+len(vendorPart):]
-	}
-	switch path {
-	case "github.com/goforj/wire", "github.com/google/wire":
-		return true
-	default:
-		return false
-	}
+	return loader.WireImportPath(path) != ""
 }
 
 func isProviderSetType(t types.Type) bool {
@@ -1559,20 +1561,4 @@ func (pt ProvidedType) Field() *Field {
 		panic("ProvidedType does not hold a Field")
 	}
 	return pt.f
-}
-
-// bindShouldUsePointer loads the wire package the user is importing from their
-// injector. The call is a wire marker function call.
-func bindShouldUsePointer(info *types.Info, call *ast.CallExpr) bool {
-	// These type assertions should not fail, otherwise panic.
-	fun := call.Fun.(*ast.SelectorExpr)                 // wire.Bind
-	pkgName := fun.X.(*ast.Ident)                       // wire
-	wireName := info.ObjectOf(pkgName).(*types.PkgName) // wire package
-	if imported := wireName.Imported(); imported != nil {
-		if isWireImport(imported.Path()) {
-			return true
-		}
-		return imported.Scope().Lookup("bindToUsePointer") != nil
-	}
-	return false
 }

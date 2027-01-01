@@ -459,6 +459,9 @@ func buildProviderMap(fset *token.FileSet, hasher typeutil.Hasher, set *Provider
 			continue
 		}
 		concrete := providerMap.At(b.Provided)
+		if concrete == nil && b.alternate != nil {
+			concrete = providerMap.At(b.alternate)
+		}
 		if concrete == nil {
 			setName := set.VarName
 			if setName == "" {

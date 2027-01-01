@@ -303,7 +303,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	}
 	// Ordinary imports rarely need expression maps. Keep them when Wire
 	// follows a provider variable back to its initializer.
-	needFullState := packageImportsWire(meta) || l.requiredSource[path] || isTarget && !isLocal || l.source == nil && isLocal
+	needFullState := needsWireSource(meta) || l.requiredSource[path] || isTarget && !isLocal || l.source == nil && isLocal
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -463,7 +463,7 @@ func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isL
 	if l.source != nil || meta.Error != nil || l.requiredSource[meta.ImportPath] || !loaderArtifactEnabled(l.env) || isTarget {
 		return artifactPolicy{}
 	}
-	if !isLocal && packageImportsWire(meta) {
+	if !isLocal && needsWireSource(meta) {
 		return artifactPolicy{}
 	}
 	policy := artifactPolicy{write: true}
@@ -781,12 +781,14 @@ func metaFiles(meta *packageMeta) []string {
 	return meta.GoFiles
 }
 
-// packageImportsWire reports whether the package directly imports the Wire
-// marker package. Such packages may define ProviderSet variables, which need
-// their source AST and type information for Wire's object cache.
-func packageImportsWire(meta *packageMeta) bool {
+// needsWireSource keeps provider set initializers and Google Wire's
+// unexported Bind convention marker, both absent from Go's export data.
+func needsWireSource(meta *packageMeta) bool {
 	if meta == nil {
 		return false
+	}
+	if WireImportPath(meta.ImportPath) == "github.com/google/wire" {
+		return true
 	}
 	for _, imp := range meta.Imports {
 		if isWireImportPath(imp) {
@@ -804,14 +806,22 @@ func packageImportsWire(meta *packageMeta) bool {
 	return false
 }
 
-// isWireImportPath matches both the Google Wire and GoForj Wire marker packages,
-// including vendored import paths.
+// isWireImportPath recognizes both supported marker packages.
 func isWireImportPath(path string) bool {
+	return WireImportPath(path) != ""
+}
+
+// WireImportPath returns the canonical marker package path, or an empty
+// string for non-Wire imports. GOPATH may qualify paths with a vendor prefix.
+func WireImportPath(path string) string {
 	const vendorPart = "vendor/"
 	if i := strings.LastIndex(path, vendorPart); i != -1 && (i == 0 || path[i-1] == '/') {
 		path = path[i+len(vendorPart):]
 	}
-	return path == "github.com/goforj/wire" || path == "github.com/google/wire"
+	if path == "github.com/goforj/wire" || path == "github.com/google/wire" {
+		return path
+	}
+	return ""
 }
 
 func packageHasProviderSetVar(pkg *types.Package) bool {

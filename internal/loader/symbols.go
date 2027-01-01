@@ -360,7 +360,7 @@ func sourcePackages(meta map[string]*packageMeta, workspace string, required, ch
 			continue
 		}
 		local := isLocalSourcePackage(workspace, m)
-		if (!checked[path] && (local || !m.DepOnly)) || packageImportsWire(m) || m.sourceChanged || required[path] {
+		if (!checked[path] && (local || !m.DepOnly)) || needsWireSource(m) || m.sourceChanged || required[path] {
 			source[path] = true
 			queue = append(queue, path)
 		}

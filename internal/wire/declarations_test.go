@@ -76,6 +76,86 @@ func requireLoadFailure(t *testing.T, root string, env []string, want string) {
 	}
 }
 
+// TestGoogleBindConvention uses a downloaded marker package so reading only
+// exported declarations would lose the distinction between the two versions.
+func TestGoogleBindConvention(t *testing.T) {
+	root, write := declarationFixture(t)
+	proxy := t.TempDir()
+	const marker = `package wire
+type ProviderSet struct{}
+func NewSet(...any) ProviderSet { return ProviderSet{} }
+func Build(...any) string { return "" }
+func Bind(any, any) any { return nil }
+`
+	const injector = `//go:build wireinject
+
+package app
+import . "github.com/google/wire"
+type Service struct{}
+func (*Service) Serve() {}
+type Server interface { Serve() }
+func New() *Service { return &Service{} }
+func Init() Server { Build(New, Bind(new(Server), new(Service))); return nil }
+`
+	env := append(declarationCacheEnv(t), "GOSUMDB=off", "GONOPROXY=none",
+		"GOMODCACHE="+tempTestCacheDir(t), "GOPROXY="+testFileURL(proxy))
+	for _, version := range []string{"v0.2.0", "v0.7.0"} {
+		src := marker
+		if version == "v0.7.0" {
+			src += "const bindToUsePointer = true\n"
+		}
+		writeTestModuleProxy(t, proxy, "github.com/google/wire", version, map[string]string{"wire.go": src})
+		write("go.mod", "module example.com/di\n\ngo 1.25.0\nrequire github.com/google/wire "+version+"\n")
+		cmd := exec.CommandContext(t.Context(), "go", "mod", "download", "github.com/google/wire")
+		cmd.Dir, cmd.Env = root, env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("populate module cache: %v\n%s", err, out)
+		}
+		for _, mode := range []string{"auto", "custom", "fallback"} {
+			t.Run(version+"/"+mode, func(t *testing.T) {
+				env := append(env, "GOPROXY=off", "WIRE_LOADER_MODE="+mode)
+				const sets = `//go:build wireinject
+
+package app
+import "github.com/google/wire"
+type Service struct{}
+func (Service) Serve() {}
+type Server interface { Serve() }
+func NewValue() Service { return Service{} }
+func NewPointer() *Service { return &Service{} }
+var Set = wire.NewSet(NewValue, NewPointer)
+func Init() Server { wire.Build(Set, wire.Bind(new(Server), new(Service))); return nil }
+`
+				legacy, both := "does not implement", "NewValue()"
+				if version == "v0.2.0" {
+					legacy, both = "New()", "NewPointer()"
+				}
+				for _, tc := range []struct{ src, want string }{
+					{injector, legacy},
+					{strings.Replace(injector, "new(Service)", "new(*Service)", 1), "New()"},
+					{sets, both},
+					{strings.Replace(sets, "NewValue, NewPointer", "NewValue", 1), "NewValue()"},
+				} {
+					write("wire.go", tc.src)
+					for range 2 {
+						got, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+						if len(errs) != 0 || len(got) != 1 {
+							t.Fatalf("want %s: %+v, %v", tc.want, got, errs)
+						}
+						if tc.want == "does not implement" {
+							if !strings.Contains(fmt.Sprint(got[0].Errs), tc.want) || len(got[0].Content) != 0 {
+								t.Fatalf("invalid modern binding accepted: %+v", got)
+							}
+						} else if len(got[0].Errs) != 0 || !bytes.Contains(got[0].Content, []byte(":= "+tc.want)) {
+							t.Fatalf("want %s, got %s, %v", tc.want, got[0].Content, got[0].Errs)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestOverlaySelection prevents a successful build with the provider from
 // disk when Go actually selected the injector in an overlay.
 func TestOverlaySelection(t *testing.T) {
