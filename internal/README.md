@@ -10,13 +10,17 @@ Use a comma list such as `-tags=sqlite,debug` to pass the same tags to `wire gen
 
 For a single module with its dependencies already downloaded, [dependencies.go](./loader/dependencies.go) can select standard library and dependency sources directly. Wire checks the selected versions and the module cache's checksum records against `go.mod` and `go.sum`. If a download is missing or a version is ambiguous, Go resolves the imports.
 
+A short module name such as `backend` can use the same path. If the name could overlap with the standard library, Wire lets Go resolve it. For example, in a module named `net`, a local `http` package could conflict with `net/http`.
+
 Workspaces, replacements, vendoring, and older module graphs can require `go list -deps`. Wire asks Go which files and imports belong to the build. The default loader never requests `-export`.
 
 Wire reads source files from disk. If `GOFLAGS` specifies an `-overlay`, Go can see a different provider in the replacement file. Wire stops before writing an injector. Save the replacements to disk and remove `-overlay` from `GOFLAGS` before running Wire.
 
 Before caching a selection, Wire checks that the current files still match it. It reuses the build settings from the local scan. When Go selected the files, Wire asks that toolchain for the active build tags. This prevents an edit to a constraint such as `//go:build go1.27` from saving the wrong provider after you upgrade Go.
 
-A directory containing only `_test.go` files can match `./...`. It contributes no injectors to `check` or `show`. As on previous releases, `gen` reports that it cannot determine an output directory for that package and still writes valid sibling injectors. Target the injector directory to avoid that diagnostic.
+When every pattern contains `...`, `wire gen` and `wire diff` skip directories containing only `_test.go` files. For example, `wire gen ./...` can generate an injector in `service` even if `integration` contains only tests. Both `wire gen ./integration` and `wire gen ./... ./integration` still report that Wire cannot determine the output directory.
+
+If your project generates an imported package, run its generator before Wire. When Go cannot find a package inside the selected main module, Wire suggests checking the import path and running the generator. This hint excludes imports from nested modules.
 
 For a cross-build, Wire checks the target against the active toolchain's list of platforms. It runs `go tool dist list -broken` because Go recognizes the platform name even when a port has known build failures. A native build skips this query.
 
@@ -46,9 +50,16 @@ For an imported function such as `func Read() int`, Wire can use the signature e
 
 [parse.go](./wire/parse.go) builds a `ProviderSet` from providers, interface bindings, values, fields, and injector arguments. [analyze.go](./wire/analyze.go) resolves dependencies. [wire.go](./wire/wire.go) renders the calls and cleanup functions, copies the injector file's other declarations, and formats the output.
 
+The imported Wire package determines what `wire.Bind(new(I), new(T))` means.
+
+- With Google Wire v0.2.0, Wire prefers `*T` when both `T` and `*T` implement `I` and both providers exist. If only a `T` provider exists and `T` implements `I`, Wire can still use it.
+- With modern Google Wire and GoForj Wire, the same call requests `T`. Use `new(*T)` to request `*T`.
+
 ## What happens after an edit
 
-[output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, Go executable, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores the inputs, complete results, package metadata, and checked declarations in one file. The saved declarations include the types of direct external imports.
+[output_cache.go](./wire/output_cache.go) identifies a generation request by the generator build, Go executable, working directory, patterns, build settings, and output options. [discovery_cache.go](./loader/discovery_cache.go) stores one file per request.
+
+[request_file.go](./loader/request_file.go) puts the package graph first and a small index at the end of the file. The index holds the input fingerprints, generated results, and a checksum of the graph. Wire verifies the index and checks the inputs first. On a hit, it can return the result without reading the graph. If it needs the saved declarations, it verifies the graph against the checksum before decoding it.
 
 For a release build, Wire uses its module version as the generator identity. If the build contains a module replacement or local edits, Wire fingerprints the executable so two builds with the same reported version cannot share generated output.
 
@@ -74,7 +85,7 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 | A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
 | A file joined or left a package, a package gained or lost an import, a build constraint or module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
 
-A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider.
+When only an imported function body changes, Wire can refresh the index and copy the encoded graph without decoding it. It marks the changed package so a later type check cannot reuse stale types. A declaration change invalidates the saved types for that package and every package that imports it, directly or indirectly. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider.
 
 With a direct Go installation or a link to a standard SDK, an unchanged request can skip starting Go. Wire checks the executable's path, link destination, size, and modification time. It also checks the `pkg/tool` directories Go uses to locate the SDK. Adding or removing one can switch SDKs without changing the executable.
 
