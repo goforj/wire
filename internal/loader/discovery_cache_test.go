@@ -15,6 +15,15 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+// readRequest tests cache validation without invoking the Go launcher.
+func readRequest[T any](path string) *CachedRequest[T] {
+	c, dec := openRequest[T](path)
+	if c == nil || !c.restore(dec) {
+		return nil
+	}
+	return c
+}
+
 // TestSourceInput checks which edits require a new package list and which
 // only invalidate the generated output.
 func TestSourceInput(t *testing.T) {
@@ -255,15 +264,14 @@ func TestReleaseTagMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.active = env
-	in := discoveryInputs{
-		Files: []sourceInput{{Path: path, Role: target, source: []byte(src), checkBuild: true}},
+	changed := func(role sourceRole, bc *build.Context) bool {
+		in := discoveryInputs{Files: []sourceInput{{Path: path, Role: role, checkBuild: true}}}
+		return in.selectionChanged(t.Context(), req, bc, time.Now().Add(time.Hour), nil)
 	}
-	start := time.Now().Add(time.Hour)
-	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
+	if !changed(target, nil) {
 		t.Fatal("accepted a file requiring a future release")
 	}
-	in.Files[0].Role = ignored
-	if in.selectionChanged(t.Context(), req, nil, start, nil) {
+	if changed(ignored, nil) {
 		t.Fatal("discarded an unchanged selection")
 	}
 	for _, change := range []func(*goEnvironment){
@@ -279,16 +287,16 @@ func TestReleaseTagMismatch(t *testing.T) {
 	} {
 		req.active = env
 		change(&req.active)
-		if !in.selectionChanged(t.Context(), req, nil, start, nil) {
+		if !changed(ignored, nil) {
 			t.Error("accepted build tags from a different Go environment")
 		}
 	}
 	req.active = env
 	req.WD = filepath.Join(req.WD, "missing")
-	if !in.selectionChanged(t.Context(), req, nil, start, nil) {
+	if !changed(ignored, nil) {
 		t.Fatal("accepted the listing without confirming release tags")
 	}
-	if in.selectionChanged(t.Context(), req, &build.Default, start, nil) {
+	if changed(ignored, &build.Default) {
 		t.Fatal("an in-process selection should reuse its original build context")
 	}
 }
@@ -881,6 +889,84 @@ exec "$GOROOT/bin/go" "$@"
 				}
 			}
 		})
+	}
+}
+
+// TestImportsDuringGoQuery keeps an editor that preserves timestamps from
+// pairing new source bytes with the imports of the old provider.
+func TestImportsDuringGoQuery(t *testing.T) {
+	for _, phase := range []string{"fresh", "warm"} {
+		t.Run(phase, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.sourceOnly = true
+			dir := useGoLauncher(t, &req, `#!/bin/sh
+set -e
+if [ -f "$STATE/pending" ]; then
+	if [ "$PHASE $1" = "warm env" ] || [ "$PHASE $1 $2" = "fresh list -f" ]; then
+		cat "$STATE/pending" > app.go
+		touch -r "$STATE/pending" app.go
+		rm "$STATE/pending"
+	fi
+fi
+exec "$REAL_GO" "$@"
+`)
+			req.Env = append(req.Env, "PHASE="+phase, "GOFLAGS=-trimpath")
+			for _, name := range []string{"old", "new"} {
+				writeTestFile(t, filepath.Join(req.WD, name, "lib.go"), "package lib\n")
+			}
+			save := func(path, name string) {
+				t.Helper()
+				writeTestFile(t, path, "//go:build wireinject\n\npackage app\nimport _ \"example.org/app/"+name+"\"\n")
+				stamp := time.Unix(1000000000, 0)
+				if err := os.Chtimes(path, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(filepath.Join(req.WD, "app.go"), "old")
+			if phase == "warm" {
+				if meta, err := runGoList(t.Context(), req); err != nil || meta["example.org/app/old"] == nil {
+					t.Fatalf("initial selection: %v, %v", meta, err)
+				}
+			}
+			save(filepath.Join(dir, "pending"), "new")
+			for range 2 {
+				meta, err := runGoList(t.Context(), req)
+				if err != nil || meta["example.org/app/new"] == nil || meta["example.org/app/old"] != nil {
+					t.Fatalf("expected only the new import: %v, %v", meta, err)
+				}
+			}
+		})
+	}
+}
+
+// TestWorkspaceLinkDuringTagCheck changes the provider directory without
+// touching either go.mod, the workspace or the original source files.
+func TestWorkspaceLinkDuringTagCheck(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "//go:build wireinject\n\npackage app\nimport _ \"example.org/lib\"\n")
+	dir := useGoLauncher(t, &req, `#!/bin/sh
+set -e
+if [ "$1" = list ] && [ "$2" = -f ] && [ -L "$STATE/next" ]; then
+	rm "$STATE/lib"
+	mv "$STATE/next" "$STATE/lib"
+fi
+exec "$REAL_GO" "$@"
+`)
+	work := filepath.Join(dir, "go.work")
+	writeTestFile(t, work, "go 1.25.0\nuse (\n"+req.WD+"\n./lib\n)\n")
+	req.Env = append(req.Env, "GOWORK="+work, "GOPROXY=off", "GOFLAGS=-trimpath")
+	for _, name := range []string{"lib", "next"} {
+		root := filepath.Join(dir, name+"-src")
+		writeTestFile(t, filepath.Join(root, "go.mod"), "module example.org/lib\ngo 1.25.0\n")
+		writeTestFile(t, filepath.Join(root, name+".go"), "package lib\n")
+		if err := os.Symlink(root, filepath.Join(dir, name)); err != nil {
+			t.Skip(err)
+		}
+	}
+	meta, err := runGoList(t.Context(), req)
+	if got := meta["example.org/lib"]; err != nil || got == nil || got.Dir != canonicalLoaderPath(filepath.Join(dir, "next-src")) {
+		t.Fatalf("expected the new provider directory on the first run, got %+v, %v", got, err)
 	}
 }
 

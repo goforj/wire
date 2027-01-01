@@ -131,10 +131,8 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 	if len(files) > 0 || len(inputs.Files) == 0 || !inputs.captureConfig(req, modules) {
 		return inputs, false
 	}
-	if !inputs.captureAlternatives(meta) {
-		return inputs, false
-	}
-	return inputs, inputs.checkSources(false) != rediscover
+	ok := inputs.captureAlternatives(meta)
+	return inputs, ok
 }
 
 // trackLink invalidates the selection if a path starts resolving to a
@@ -222,13 +220,13 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 			return true
 		}
 	}
-	if len(in.launcherDeps) > 0 || slices.ContainsFunc(in.Files, func(f sourceInput) bool { return f.checkBuild }) {
-		if bc == nil {
-			bc = req.selectedContext(ctx)
-		}
-		if bc == nil || !in.matchesBuild(ctx, *bc) {
-			return true
-		}
+	if bc == nil {
+		bc = req.selectedContext(ctx)
+	}
+	// Read sources after the last Go command. A save during that command
+	// can change the provider without changing the file timestamp.
+	if bc == nil || in.checkSources(false) == rediscover || !in.matchesBuild(ctx, *bc) {
+		return true
 	}
 	for _, dir := range in.Dirs {
 		if changed(dir.Path) {
@@ -300,23 +298,32 @@ func (in *discoveryInputs) matchesBuild(ctx context.Context, bc build.Context) b
 	return true
 }
 
-// validate reuses Go's package selection only when build inputs and package
-// membership still agree with the listing that produced the cached bytes.
-func (in *discoveryInputs) validate() cacheState {
+// configChanged checks the files and paths that determine which packages
+// Go selects. Discovery can reveal links outside the original module.
+func (in *discoveryInputs) configChanged() bool {
 	for _, path := range in.Absent {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			return rediscover
+			return true
 		}
 	}
 	for path, resolved := range in.Links {
 		if current, err := filepath.EvalSymlinks(path); err != nil || current != resolved {
-			return rediscover
+			return true
 		}
 	}
 	for path, digest := range in.Config {
 		if current, ok := configDigest(path); !ok || current != digest {
-			return rediscover
+			return true
 		}
+	}
+	return false
+}
+
+// validate reuses Go's package selection only when build inputs and package
+// membership still agree with the listing that produced the cached bytes.
+func (in *discoveryInputs) validate() cacheState {
+	if in.configChanged() {
+		return rediscover
 	}
 	if len(in.Dirs) == 0 && len(in.Files) == 0 {
 		return unchanged

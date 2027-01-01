@@ -98,21 +98,27 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	req.WD = wd
 	req.Env = req.commandEnv()
 	path, tool := requestCachePath(req, generator, options)
-	c := readRequest[T](path)
+	c, dec := openRequest[T](path)
 	launcher := c.usesLauncher(tool)
-	if path != "" && (c == nil || launcher) {
-		req.active, err = queryGoEnv(ctx, req, launcher)
-		if err != nil || indirectFlags(req.active.GOFLAGS) {
-			path, c = "", nil
-		}
+	if launcher {
+		// A launcher can change the checkout while selecting the SDK.
+		// Validate the files only after it finishes.
+		req.active, err = queryGoEnv(ctx, req, true)
 	}
-	req.toolRoots = tool.roots
-	logTiming(ctx, "loader.discovery.cache_read.wall", start)
-	if c != nil && c.inputs.LauncherDigest == req.active.digest {
+	if c != nil && c.inputs.LauncherDigest == req.active.digest && c.restore(dec) {
 		c.reused = true
+		logTiming(ctx, "loader.discovery.cache_read.wall", start)
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
 		return c, nil
 	}
+	if path != "" && !launcher {
+		req.active, err = queryGoEnv(ctx, req, false)
+	}
+	if err != nil || indirectFlags(req.active.GOFLAGS) {
+		path = ""
+	}
+	req.toolRoots = tool.roots
+	logTiming(ctx, "loader.discovery.cache_read.wall", start)
 	// A replacement or workspace edit can change which files will be
 	// discovered. Record the configuration before asking Go to choose.
 	var before discoveryInputs
@@ -149,11 +155,11 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if err != nil {
 			return c, nil
 		}
-		// Both selection checks can run Go. Recheck the original files
-		// and SDK links after the last command that can change them.
+		// Both selection checks can run Go. Verify the original settings
+		// and any paths discovered by Go after the last command.
 		if !inputs.matchesModules(ctx, selection, meta) ||
 			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) ||
-			before.validate() != unchanged ||
+			before.configChanged() || inputs.configChanged() ||
 			current.digest != req.active.digest {
 			before = inputs
 			continue
@@ -169,6 +175,13 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 			inputs.LauncherDigest = req.active.digest
 		}
 		c.inputs, c.path = inputs, path
+		// A saved file can keep the same timestamp while introducing a new
+		// import. Do not pair its bytes with an earlier dependency graph.
+		if !c.sameImports() {
+			c.path = ""
+			before = inputs
+			continue
+		}
 		break
 	}
 	return c, nil
@@ -261,7 +274,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v24", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v25", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.workspaceDir(), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
@@ -308,44 +321,50 @@ func buildEnvironment(env []string) map[string]string {
 	return build
 }
 
-// readRequest checks the entire file for corruption but leaves the package
-// graph encoded on an unchanged hit. Nil results still require checking the injector.
-func readRequest[T any](path string) *CachedRequest[T] {
+// openRequest verifies the cache file and reads the inputs first. A launcher
+// needs to confirm its build settings before we can reuse the saved selection.
+func openRequest[T any](path string) (*CachedRequest[T], *gob.Decoder) {
 	if path == "" {
-		return nil
+		return nil, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) <= sha256.Size {
-		return nil
+		return nil, nil
 	}
 	payload := data[:len(data)-sha256.Size]
 	digest := sha256.Sum256(payload)
 	if !bytes.Equal(data[len(payload):], digest[:]) {
-		return nil
+		return nil, nil
 	}
 	c := &CachedRequest[T]{path: path}
 	dec := gob.NewDecoder(bytes.NewReader(payload))
 	if dec.Decode(&c.inputs) != nil {
-		return nil
+		return nil, nil
 	}
+	return c, dec
+}
+
+// restore leaves the package graph encoded when the output is still valid.
+// An earlier error can leave types in the cache without generated results.
+func (c *CachedRequest[T]) restore(dec *gob.Decoder) bool {
 	state := c.inputs.validate()
 	if state == rediscover || dec.Decode(&c.Results) != nil {
-		return nil
+		return false
 	}
 	if state == unchanged && len(c.Results) > 0 {
-		return c
+		return true
 	}
 	if dec.Decode(&c.snapshot.meta) != nil || len(c.snapshot.meta) == 0 {
-		return nil
+		return false
 	}
 	if dec.Decode(&c.snapshot.localTypes) != nil {
-		return nil
+		return false
 	}
 	c.inputs.markChanges(c.snapshot.meta)
 	switch state {
 	case checkImports:
 		if !c.sameImports() {
-			return nil
+			return false
 		}
 		fallthrough
 	case regenerate:
@@ -353,7 +372,7 @@ func readRequest[T any](path string) *CachedRequest[T] {
 	case refresh:
 		_ = c.Store(c.Results)
 	}
-	return c
+	return true
 }
 
 // ExpectOutput records the file Generate may write after the snapshot is
