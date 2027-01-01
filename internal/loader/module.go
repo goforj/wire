@@ -176,7 +176,7 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 		return nil, err
 	}
 	file, err := modfile.Parse(env.GOMOD, data, nil)
-	if err != nil || file.Module == nil || module.CheckPath(file.Module.Mod.Path) != nil {
+	if err != nil || file.Module == nil || !localModulePath(file.Module.Mod.Path, env.GOROOT) {
 		return nil, fmt.Errorf("unrecognized module")
 	}
 	if file.Go != nil && version.Compare("go"+file.Go.Version, env.GOVERSION) > 0 {
@@ -220,6 +220,25 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 		packages: make(map[string]*packageMeta),
 		external: make(map[string]bool),
 	}, nil
+}
+
+// localModulePath allows a main module such as "backend" without requiring
+// a download domain. Leave special names and possible standard-library
+// collisions to Go, including a module such as "net" that imports "net/url".
+func localModulePath(path, goroot string) bool {
+	if module.CheckPath(path) == nil {
+		return true
+	}
+	first, _, _ := strings.Cut(path, "/")
+	if goroot == "" || strings.Contains(first, ".") || module.CheckImportPath(path) != nil {
+		return false
+	}
+	switch first {
+	case "C", "all", "cmd", "go", "main", "std", "toolchain", "unsafe":
+		return false
+	}
+	_, err := os.Stat(filepath.Join(goroot, "src", first))
+	return os.IsNotExist(err)
 }
 
 // mainModule gives source discovery and cache validation the same module

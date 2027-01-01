@@ -93,6 +93,42 @@ func TestDeclarationModuleSelection(t *testing.T) {
 	}
 }
 
+// TestShortModulePaths compares local import resolution with Go when the
+// module has no domain. Downloaded modules still need valid download paths.
+func TestShortModulePaths(t *testing.T) {
+	for _, path := range []string{"billing-api", "team/billing", "myApp"} {
+		t.Run(path, func(t *testing.T) {
+			req := moduleRequest(t, "./app")
+			req.sourceOnly = true
+			writeTestFile(t, filepath.Join(req.WD, "go.mod"), "module "+path+"\ngo 1.25.0\n")
+			writeTestFile(t, filepath.Join(req.WD, "app/app.go"), "package app\nimport _ \""+path+"/dep\"\n")
+			writeTestFile(t, filepath.Join(req.WD, "dep/dep.go"), "package dep\n")
+			graph, err := listModule(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := goList(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(graph.packages) != 2 || len(want) != 2 {
+				t.Fatalf("unexpected package selection: %v, want %v", graph.packages, want)
+			}
+			for name, ref := range want {
+				m := graph.packages[name]
+				if m == nil || m.Dir != ref.Dir || m.DepOnly != ref.DepOnly || !slices.Equal(m.GoFiles, ref.GoFiles) || !reflect.DeepEqual(m.Module, ref.Module) {
+					t.Fatalf("%s: got %+v, want %+v", name, m, ref)
+				}
+			}
+		})
+	}
+	for _, path := range []string{"C", "std", "all", "net", "net/url", "unsafe", "main", "bad/../app", "example.org/app/v1"} {
+		if localModulePath(path, runtime.GOROOT()) {
+			t.Errorf("expected Go to resolve %q", path)
+		}
+	}
+}
+
 // TestDeclarationModuleFallback keeps unsupported file selection under the
 // Go command, even when a local directory would appear to match.
 func TestDeclarationModuleFallback(t *testing.T) {
