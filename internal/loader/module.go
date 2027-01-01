@@ -140,6 +140,14 @@ func newModuleGraph(ctx context.Context, req goListRequest) (*moduleGraph, error
 	if env.GOVERSION != runtime.Version() || env.GOOS != runtime.GOOS || env.GOARCH != runtime.GOARCH || env.GOEXPERIMENT != "" {
 		return nil, fmt.Errorf("non-native build")
 	}
+	// Go checks compiler command quoting and relative paths even when
+	// the selected package contains no native files.
+	for _, compiler := range []string{env.CC, env.CXX, env.FC} {
+		relative := compiler != "" && !filepath.IsAbs(compiler) && filepath.Base(compiler) != compiler
+		if relative || strings.ContainsAny(compiler, "'\"") {
+			return nil, fmt.Errorf("compiler command needs Go validation")
+		}
+	}
 	// ToolTags are fixed at startup. Changing GOARCH on a copied context
 	// would still select the original architecture's feature files.
 	bc := build.Default

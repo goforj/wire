@@ -267,10 +267,9 @@ func generatePackages(ctx context.Context, pkgs []*packages.Package, opts *Gener
 			logTiming(ctx, "generate.package."+pkg.PkgPath+".format", formatStart)
 			if err != nil {
 				generated[i].Errs = append(generated[i].Errs, err)
-			} else {
-				goSrc = fmtSrc
+				continue
 			}
-			generated[i].Content = goSrc
+			generated[i].Content = fmtSrc
 		}
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".total", pkgStart)
 	}

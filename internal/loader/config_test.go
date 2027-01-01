@@ -26,6 +26,27 @@ import (
 	"github.com/goforj/wire/internal/cachepolicy"
 )
 
+// TestOverlayFlags keeps ordinary flag values distinct from actual Go overlays.
+func TestOverlayFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flags string
+		want  bool
+	}{
+		{"", false},
+		{"-overlay=files.json", true},
+		{"-trimpath\t--overlay=files.json\n", true},
+		{`"-overlay=a file.json" -race`, true},
+		{`'-ldflags=-X main.name=-overlay=ignored' -modfile=test-overlay.mod`, false},
+		{`'-trimpath''--overlay=files.json'`, true},
+		{"-overlay=a.json -overlay=", false},
+		{"-overlay= -overlay=b.json", true},
+	} {
+		if got := hasOverlay(tc.flags); got != tc.want {
+			t.Errorf("GOFLAGS=%q: hasOverlay = %v, want %v", tc.flags, got, tc.want)
+		}
+	}
+}
+
 // TestRequestConfig tracks workspace discovery above the module and local
 // replacements whose module files are outside the working directory.
 func TestRequestConfig(t *testing.T) {
@@ -439,6 +460,40 @@ func TestDiscoveryTargetRetry(t *testing.T) {
 	cached := readRequest[string](got.path)
 	if cached == nil || !reflect.DeepEqual(cached.snapshot.meta["syscall"].GoFiles, fresh["syscall"].GoFiles) {
 		t.Fatal("retry did not cache the selected architecture's syscall files")
+	}
+}
+
+// TestGoBuildSettings verifies that the module scan cannot bypass checks
+// Go performs even for a package with no native imports.
+func TestGoBuildSettings(t *testing.T) {
+	req := moduleRequest(t, ".")
+	req.sourceOnly = true
+	req.Env = append(req.Env, "WIRE_CACHE_DIR="+t.TempDir(), "CC=cc", "CXX=c++", "FC=")
+	writeTestFile(t, filepath.Join(req.WD, "app.go"), "package app\n")
+	path := filepath.Join(req.WD, "goenv")
+	writeTestFile(t, path, "FC=./tools/fc\n")
+	if _, err := runGoList(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ setting, want string }{
+		{"CC=./tools/cc", "./tools/cc"},
+		{"CXX=bin/c++", "bin/c++"},
+		{"FC=./tools/fc", "./tools/fc"},
+		{"GOENV=" + path, "./tools/fc"},
+		{`CC="unterminated`, "CC"},
+		{"GOROOT=" + filepath.Join(req.WD, "absent"), "absent"},
+		{"GOEXPERIMENT=unknownexperiment", "unknownexperiment"},
+		{"CC=cc -Os", ""},
+	} {
+		for _, fresh := range []bool{false, true} {
+			r := req
+			r.Fresh = fresh
+			r.Env = append(req.Env, tc.setting)
+			_, err := runGoList(t.Context(), r)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("%s, fresh=%v: wanted %q, got %v", tc.setting, fresh, tc.want, err)
+			}
+		}
 	}
 }
 

@@ -53,6 +53,9 @@ func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResu
 	if req.Discovery != nil {
 		req.Discovery.stale.Store(true)
 	}
+	if err := checkOverlay(ctx, goListRequest{WD: req.WD, Env: req.Env}); err != nil {
+		return nil, err
+	}
 	result := &PackageLoadResult{
 		Backend: ModeFallback,
 	}

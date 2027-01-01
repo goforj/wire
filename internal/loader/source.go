@@ -81,7 +81,7 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 		if n.err != nil {
 			switch n.err.(type) {
 			case scanner.ErrorList, types.Error:
-				if hint := l.rebuildHint(); hint != "" {
+				if hint := rebuildHint(l.discovery, l.activeGo); hint != "" {
 					return fmt.Errorf("%w\n%s", n.err, hint)
 				}
 			}

@@ -38,7 +38,8 @@ type projectGo struct {
 
 // projectToolchain shares a lazy query between dependency workers. Matching
 // release tags and successful checks need no additional Go command.
-func projectToolchain(ctx context.Context, req goListRequest) func() projectGo {
+func projectToolchain(ctx context.Context, r PackageLoadRequest) func() projectGo {
+	req := goListRequest{WD: r.WD, Env: r.Env}
 	return sync.OnceValue(func() projectGo {
 		out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "GOFLAGS", "GO111MODULE").Output()
 		var env projectGo
@@ -72,7 +73,7 @@ func (l *customTypedGraphLoader) addRebuildHint(roots []*packages.Package) {
 			if issue.Kind != packages.ParseError && issue.Kind != packages.TypeError {
 				continue
 			}
-			if hint := l.rebuildHint(); hint != "" {
+			if hint := rebuildHint(l.discovery, l.activeGo); hint != "" {
 				issue.Msg += "\n" + hint
 			}
 			return
@@ -82,11 +83,11 @@ func (l *customTypedGraphLoader) addRebuildHint(roots []*packages.Package) {
 
 // rebuildHint distinguishes the checker linked into Wire from the Go command
 // selected by the project. Patch releases share a language version.
-func (l *customTypedGraphLoader) rebuildHint() string {
-	if l.discovery != nil && l.discovery.sameGoVersion {
+func rebuildHint(discovery *DiscoverySnapshot, activeGo func() projectGo) string {
+	if discovery != nil && discovery.sameGoVersion {
 		return ""
 	}
-	active := l.activeGo()
+	active := activeGo()
 	if version.Compare(version.Lang(active.GOVERSION), version.Lang(runtime.Version())) <= 0 {
 		return ""
 	}

@@ -116,9 +116,13 @@ exec "$REAL_GO" "$@"
 	}
 	writeTestFile(t, src, "package provider\nconst Size uint = 1 << 40\ntype Value [Size % 3]byte\n")
 	for _, fresh := range []bool{false, true} {
-		pkg := load(fresh).Packages[0].Imports[dep]
+		result := load(fresh)
+		pkg := result.Packages[0].Imports[dep]
 		if pkg == nil || len(pkg.Errors) == 0 || !strings.Contains(pkg.Errors[0].Msg, "overflows") {
 			t.Fatalf("fresh=%t: missing 32-bit overflow in %v", fresh, pkg)
+		}
+		if errs := result.Errors(t.Context(), PackageLoadRequest{WD: req.WD, Env: req.Env}); len(errs) == 0 {
+			t.Fatalf("fresh=%t: invalid provider reached type matching", fresh)
 		}
 	}
 }

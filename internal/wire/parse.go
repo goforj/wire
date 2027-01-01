@@ -430,7 +430,7 @@ func load(ctx context.Context, req *loader.PackageLoadRequest) ([]*packages.Pack
 		}
 		req.Discovery = roots.Discovery
 		debugf(ctx, "load.packages.backend=declarations")
-		errs := collectLoadErrors(roots.Packages)
+		errs := roots.Errors(ctx, *req)
 		if len(errs) != 0 {
 			paths := make(map[string]bool)
 			for _, pkg := range roots.Packages {
@@ -492,22 +492,12 @@ func loadExplicit(ctx context.Context, req loader.PackageLoadRequest) ([]*packag
 	if err != nil {
 		return nil, []error{err}
 	}
-	errs := collectLoadErrors(typedPkgs)
+	errs := result.Errors(ctx, req)
 	logTiming(ctx, "load.packages.collect_errors", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
 	}
 	return typedPkgs, nil
-}
-
-func collectLoadErrors(pkgs []*packages.Package) []error {
-	var errs []error
-	for _, p := range pkgs {
-		for _, e := range p.Errors {
-			errs = append(errs, e)
-		}
-	}
-	return errs
 }
 
 // Info holds the result of Load.

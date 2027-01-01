@@ -105,11 +105,11 @@ func TestRebuildHintSelection(t *testing.T) {
 				t.Fatalf("flags %q, repeat %v: reused %v", flags, repeat, cache.reused)
 			}
 			queried := false
-			loader := customTypedGraphLoader{discovery: cache.Discovery(), activeGo: func() projectGo {
+			activeGo := func() projectGo {
 				queried = true
 				return projectGo{GOVERSION: runtime.Version()}
-			}}
-			if hint := loader.rebuildHint(); hint != "" || queried != wantQuery {
+			}
+			if hint := rebuildHint(cache.Discovery(), activeGo); hint != "" || queried != wantQuery {
 				t.Fatalf("flags %q, repeat %v: queried %v, hint %q", flags, repeat, queried, hint)
 			}
 			if err := cache.Store(nil); err != nil {
@@ -122,13 +122,13 @@ func TestRebuildHintSelection(t *testing.T) {
 // TestRebuildHint avoids blaming toolchain selection for ordinary type errors
 // when the project uses an older, identical or unknown Go language version.
 func TestRebuildHint(t *testing.T) {
-	l := newCustomTypedGraphLoader(t.Context(), PackageLoadRequest{WD: filepath.Join(t.TempDir(), "missing")}, nil)
-	if got := l.rebuildHint(); got != "" {
+	query := projectToolchain(t.Context(), PackageLoadRequest{WD: filepath.Join(t.TempDir(), "missing")})
+	if got := rebuildHint(nil, query); got != "" {
 		t.Errorf("unexpected guidance after failed Go query: %s", got)
 	}
 	for _, active := range []string{"", "go1.24.0", runtime.Version(), version.Lang(runtime.Version()) + ".999"} {
-		l := customTypedGraphLoader{activeGo: func() projectGo { return projectGo{GOVERSION: active} }}
-		if got := l.rebuildHint(); got != "" {
+		activeGo := func() projectGo { return projectGo{GOVERSION: active} }
+		if got := rebuildHint(nil, activeGo); got != "" {
 			t.Errorf("active %q: unexpected %s", active, got)
 		}
 	}

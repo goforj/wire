@@ -792,6 +792,12 @@ exec "$GOROOT/bin/go" "$@"
 	writeTestFile(t, flags, "-trimpath\n")
 	selectSDK(other, false)
 	selectSDK(other, true)
+	writeTestFile(t, flags, "-overlay=files.json\n")
+	if _, err := discover[string](t.Context(), req, "test", nil); err == nil || !strings.Contains(err.Error(), "remove -overlay") {
+		t.Fatalf("launcher overlay should prevent reuse: %v", err)
+	}
+	writeTestFile(t, flags, "-trimpath\n")
+	selectSDK(other, true)
 	writeTestFile(t, filepath.Join(req.WD, "alternate.mod"), "module example.org/app\n\ngo 1.25.0\n")
 	writeTestFile(t, flags, "-modfile=alternate.mod\n")
 	selectSDK(other, false)

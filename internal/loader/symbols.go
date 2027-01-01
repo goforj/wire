@@ -122,7 +122,7 @@ func targetSizes(ctx context.Context, req PackageLoadRequest) (types.Sizes, erro
 		arch = req.Discovery.goarch
 	}
 	if arch == "" {
-		out, err := goCommand(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOARCH").Output()
+		out, err := goOutput(ctx, goListRequest{WD: req.WD, Env: req.Env}, "env", "GOARCH")
 		if err != nil {
 			return nil, fmt.Errorf("go env GOARCH: %w", err)
 		}

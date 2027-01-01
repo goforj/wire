@@ -274,7 +274,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v25", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v26", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.workspaceDir(), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
@@ -309,7 +309,7 @@ func buildEnvironment(env []string) map[string]string {
 			continue
 		}
 		switch key {
-		case "PATH", "CC", "CXX", "HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE",
+		case "PATH", "CC", "CXX", "FC", "HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE",
 			ModeEnvVar, cachepaths.DiscoveryCacheDirEnv:
 			build[key] = value
 		default:

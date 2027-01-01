@@ -15,6 +15,8 @@
 package loader
 
 import (
+	"context"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"sync/atomic"
@@ -83,6 +85,66 @@ type PackageLoadResult struct {
 	Backend        Mode
 	FallbackReason FallbackReason
 	FallbackDetail string
+}
+
+// Errors reports problems in the requested packages first. If those are clean,
+// incomplete imports can still make two distinct provider types compare equal.
+func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) []error {
+	var errs []error
+	var broken []*packages.Package
+	for _, root := range r.Packages {
+		for _, issue := range root.Errors {
+			errs = append(errs, issue)
+		}
+		if root.IllTyped {
+			broken = append(broken, root)
+		}
+	}
+	if len(errs) != 0 || len(broken) == 0 {
+		return errs
+	}
+	err := dependencyError(broken)
+	if err == nil {
+		return nil
+	}
+	if hint := rebuildHint(r.Discovery, projectToolchain(ctx, req)); hint != "" {
+		err = fmt.Errorf("%w\n%s", err, hint)
+	}
+	return []error{err}
+}
+
+// dependencyError finds the original invalid declaration before a dependent
+// package can obscure its source location with a secondary type error.
+func dependencyError(roots []*packages.Package) error {
+	for pkg := range packages.Postorder(roots) {
+		for _, issue := range pkg.Errors {
+			if issue.Kind == packages.ParseError || issue.Kind == packages.UnknownError {
+				return issue
+			}
+		}
+		for _, issue := range pkg.TypeErrors {
+			if !inFunctionBody(pkg.Syntax, issue.Pos) {
+				return issue
+			}
+		}
+	}
+	return nil
+}
+
+// inFunctionBody preserves targeted generation when an imported function's
+// implementation is unfinished but its declaration is usable.
+func inFunctionBody(files []*ast.File, pos token.Pos) bool {
+	for _, file := range files {
+		if pos < file.FileStart || pos >= file.FileEnd {
+			continue
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && fn.Body.Pos() <= pos && pos < fn.Body.End() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ParseFileFunc lets callers record parse timings without changing file selection.

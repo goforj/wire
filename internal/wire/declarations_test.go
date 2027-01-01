@@ -17,6 +17,7 @@ package wire
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"go/version"
 	"os"
@@ -52,6 +53,154 @@ func declarationFixture(t *testing.T) (string, func(string, string)) {
 	}
 	write("go.mod", fmt.Sprintf("module example.com/di\n\ngo 1.25.0\nrequire github.com/goforj/wire v0.0.0\nreplace github.com/goforj/wire => %s\n", filepath.ToSlash(repo)))
 	return root, write
+}
+
+// requireLoadFailure checks that every entry point stops before using the
+// same invalid graph and reports the underlying cause.
+func requireLoadFailure(t *testing.T, root string, env []string, want string) {
+	t.Helper()
+	patterns := []string{"."}
+	out, gen := Generate(t.Context(), root, env, patterns, nil)
+	if len(out) != 0 {
+		t.Fatalf("Generate returned %d results despite %q", len(out), want)
+	}
+	_, show := Load(t.Context(), root, env, "", patterns)
+	for name, errs := range map[string][]error{
+		"Generate": gen,
+		"Load":     show,
+		"Check":    Check(t.Context(), root, env, "", patterns),
+	} {
+		if !strings.Contains(fmt.Sprint(errs), want) {
+			t.Fatalf("%s errors = %v, want %q", name, errs, want)
+		}
+	}
+}
+
+// TestOverlaySelection prevents a successful build with the provider from
+// disk when Go actually selected the injector in an overlay.
+func TestOverlaySelection(t *testing.T) {
+	root, write := declarationFixture(t)
+	const src = `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() int { wire.Build(Original); return 0 }
+`
+	write("wire.go", src)
+	write("app.go", "package app\nfunc Original() int { return 1 }\nfunc Alternate() int { return 2 }\n")
+	write("replacement.txt", strings.Replace(src, "Original", "Alternate", 1))
+	data, err := json.Marshal(map[string]map[string]string{"Replace": {
+		filepath.Join(root, "wire.go"): filepath.Join(root, "replacement.txt"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("overlay.json", string(data))
+	write("goenv", "GOFLAGS=-overlay=overlay.json\n")
+	env := declarationCacheEnv(t)
+	patterns := []string{"."}
+	check := func() {
+		t.Helper()
+		got, errs := Generate(t.Context(), root, env, patterns, nil)
+		if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("Original()")) {
+			t.Fatalf("ordinary generation: %v, %+v", errs, got)
+		}
+	}
+	check()
+	for _, settings := range [][]string{
+		{"GOFLAGS=-overlay=overlay.json"},
+		{"GOFLAGS='--overlay=overlay.json'", "WIRE_OUTPUT_CACHE=0"},
+		{"GOENV=" + filepath.Join(root, "goenv")},
+		{"GOFLAGS=-overlay=overlay.json", "WIRE_LOADER_MODE=custom"},
+		{"GOFLAGS=-overlay=overlay.json", "WIRE_LOADER_MODE=fallback"},
+	} {
+		requireLoadFailure(t, root, append(env, settings...), "-overlay")
+	}
+	check()
+}
+
+// TestInvalidDependencyTypes checks the targeted command, where errors in
+// dependencies used to leave unrelated anonymous structs looking identical.
+func TestInvalidDependencyTypes(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", `//go:build wireinject
+
+package app
+import (
+	"example.com/di/dep"
+	"github.com/goforj/wire"
+)
+func Init(in struct{ Data [3]byte }) dep.Output {
+	wire.Build(dep.MakeFour, dep.Wrap, wire.Struct(new(dep.Output), "*"))
+	return dep.Output{}
+}
+`)
+	const src = `package dep
+var Three = [3]int{}
+var Four = [4]int{}
+type Output struct { One struct{ Data [len(Three)]byte }; Two int }
+func MakeFour() struct{ Data [len(Four)]byte } { return struct{ Data [4]byte }{} }
+func Wrap(in struct{ Data [len(Four)]byte }) int { return len(in.Data) }
+`
+	env := declarationCacheEnv(t)
+	patterns := []string{"."}
+	check := func() {
+		t.Helper()
+		write("dep/dep.go", src)
+		got, errs := Generate(t.Context(), root, env, patterns, nil)
+		if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("One: in,")) {
+			t.Fatalf("valid dependency: %v, %+v", errs, got)
+		}
+	}
+	check()
+	for _, bad := range []string{
+		strings.NewReplacer("[3]int{}", "missingThree", "[4]int{}", "missingFour").Replace(src),
+		src + "func Broken(\n",
+	} {
+		write("dep/dep.go", bad)
+		for _, setting := range []string{"WIRE_OUTPUT_CACHE=1", "WIRE_OUTPUT_CACHE=0", "WIRE_LOADER_MODE=custom", "WIRE_LOADER_MODE=fallback"} {
+			requireLoadFailure(t, root, append(env, setting), "dep.go:")
+		}
+		check()
+	}
+	// A provider body can be unfinished during a targeted generation. Asking
+	// Wire to check that package explicitly must still report the same error.
+	write("dep/dep.go", strings.Replace(src, "return len(in.Data)", "return unfinished", 1))
+	for _, mode := range []string{"auto", "custom", "fallback"} {
+		active := append(env, "WIRE_LOADER_MODE="+mode, "WIRE_OUTPUT_CACHE=0")
+		got, errs := Generate(t.Context(), root, active, patterns, nil)
+		if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("One: in,")) {
+			t.Fatalf("%s: usable provider signature rejected: %v", mode, errs)
+		}
+		if errs := Check(t.Context(), root, active, "", []string{"./..."}); !strings.Contains(fmt.Sprint(errs), "undefined: unfinished") {
+			t.Fatalf("%s: missing provider body diagnostic: %v", mode, errs)
+		}
+	}
+}
+
+// TestInvalidGeneratedSource protects existing files when a custom header
+// prevents the formatter from producing valid Go.
+func TestInvalidGeneratedSource(t *testing.T) {
+	root, write := declarationFixture(t)
+	write("wire.go", `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() int { wire.Build(wire.Value(1)); return 0 }
+`)
+	const before = "//go:build !wireinject\n\npackage app\n"
+	write("wire_gen.go", before)
+	opts := &GenerateOptions{Header: []byte("package broken\n")}
+	got, errs := Generate(t.Context(), root, declarationCacheEnv(t), []string{"."}, opts)
+	if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) == 0 || len(got[0].Content) != 0 {
+		t.Fatalf("format failure must not produce writable content: %v, %+v", errs, got)
+	}
+	if wrote, err := got[0].CommitWithStatus(); wrote || err != nil {
+		t.Fatalf("wrote=%v, err=%v", wrote, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "wire_gen.go")); err != nil || string(data) != before {
+		t.Fatalf("overwrote existing injector: %v, %s", err, data)
+	}
 }
 
 // TestEmptyWildcard distinguishes an empty match from a missing package.
@@ -145,6 +294,28 @@ func Random(src rand.Source) *rand.Rand {
 		local := fmt.Sprint(Check(t.Context(), root, env, "", []string{"./..."}))
 		if !strings.Contains(local, "wire.go:5:") || !strings.Contains(local, "local.go:5:") || strings.Count(local, "rebuild Wire") != 1 {
 			t.Fatalf("expected both diagnostics and one rebuild hint: %s", local)
+		}
+		// A targeted command must reject partial types even when only the
+		// imported package uses newer syntax and the injector itself parses.
+		write("wire.go", `//go:build wireinject
+
+package app
+import (
+	"example.com/di/sub"
+	"github.com/goforj/wire"
+)
+func Init() int { wire.Build(sub.New); return 0 }
+`)
+		write("sub/local.go", `//go:build go1.27
+
+package sub
+type Box struct{}
+func (Box) Map[T any](v T) T { return v }
+func New() int { return Box{}.Map(42) }
+`)
+		got, errs = Generate(t.Context(), root, env, patterns, nil)
+		if len(got) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "local.go:5:") || !strings.Contains(errs[0].Error(), "rebuild Wire") {
+			t.Fatalf("expected a rebuild hint for the imported package: %v, %v", got, errs)
 		}
 		return
 	}
@@ -931,7 +1102,7 @@ func Init() lib.Box[time.Time] { wire.Build(relay.Set, Now); return lib.Box[time
 	check("Start", "", "")
 	check("End", "1", "")
 	write("lib/lib.go", strings.ReplaceAll(lib, "New(", "Other("))
-	check("Missing", "", "set.go:3:23: unknown pattern")
+	check("Missing", "", "set.go:3:27: undefined: lib.Next")
 	write("lib/lib.go", lib)
 	write("providers/set.go", set)
 	check("Fixed", "", "")

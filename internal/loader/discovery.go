@@ -40,6 +40,7 @@ const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,SwigFi
 type goEnvironment struct {
 	GOVERSION, GOROOT, GOMOD, GOMODCACHE, GOWORK, GOOS, GOARCH string
 	CGO_ENABLED, GOFLAGS, GOEXPERIMENT, GOAMD64, GOARM64       string
+	CC, CXX, FC                                                string
 	digest                                                     string
 	launcher                                                   bool
 }
@@ -93,6 +94,9 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 		}
 		debugf(ctx, "loader.discovery.full=%q", err)
 	}
+	if err := checkOverlay(ctx, req); err != nil {
+		return nil, nil, err
+	}
 	if req.sourceOnly && req.SkipCompiled {
 		if err := validateTarget(ctx, req); err != nil {
 			return nil, nil, err
@@ -102,12 +106,29 @@ func listPackages(ctx context.Context, req goListRequest) (map[string]*packageMe
 	return meta, nil, err
 }
 
+// checkOverlay runs before handing selection to Go. The module scan accepts
+// only simple flags, but Go can select files that differ from the bytes Wire reads.
+func checkOverlay(ctx context.Context, req goListRequest) error {
+	flags := req.active.GOFLAGS
+	if req.active.digest == "" {
+		out, err := goOutput(ctx, req, "env", "GOFLAGS")
+		if err != nil {
+			return fmt.Errorf("go env GOFLAGS: %w", err)
+		}
+		flags = string(out)
+	}
+	if hasOverlay(flags) {
+		return fmt.Errorf("Wire cannot read Go's -overlay replacements. Save the files to disk and remove -overlay from GOFLAGS before running Wire")
+	}
+	return nil
+}
+
 // validateTarget restores the target check Go skips when listing metadata
 // without compiler exports. Only cross-builds need the toolchain's port list.
 func validateTarget(ctx context.Context, req goListRequest) error {
 	goos, arch := envValue(req.Env, "GOOS"), envValue(req.Env, "GOARCH")
 	if goos == "" || arch == "" {
-		out, err := goCommand(ctx, req, "env", "GOOS", "GOARCH").Output()
+		out, err := goOutput(ctx, req, "env", "GOOS", "GOARCH")
 		if err != nil {
 			return fmt.Errorf("go env GOOS GOARCH: %w", err)
 		}
@@ -121,7 +142,7 @@ func validateTarget(ctx context.Context, req goListRequest) error {
 		return nil
 	}
 	// The Go builder also recognizes ports marked as broken by dist.
-	out, err := goCommand(ctx, req, "tool", "dist", "list", "-broken").Output()
+	out, err := goOutput(ctx, req, "tool", "dist", "list", "-broken")
 	if err != nil {
 		return fmt.Errorf("go tool dist list: %w", err)
 	}
@@ -151,6 +172,16 @@ func goCommand(ctx context.Context, req goListRequest, args ...string) *exec.Cmd
 	return cmd
 }
 
+// goOutput keeps Go's explanation of a missing SDK or invalid build setting
+// separate from the machine-readable response.
+func goOutput(ctx context.Context, req goListRequest, args ...string) ([]byte, error) {
+	out, err := goCommand(ctx, req, args...).Output()
+	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+		return nil, fmt.Errorf("%w: %s", err, bytes.TrimSpace(exit.Stderr))
+	}
+	return out, err
+}
+
 // resolvePath anchors paths reported by Go to its working directory.
 // Resolve links in that directory before applying a leading "..".
 func (req goListRequest) resolvePath(path string) string {
@@ -170,7 +201,7 @@ func queryGoEnv(ctx context.Context, req goListRequest, launcher bool) (goEnviro
 	defer logTiming(ctx, label, time.Now())
 	out, err := goCommand(ctx, req, "env", "-json", "GOVERSION", "GOROOT", "GOMOD", "GOMODCACHE",
 		"GOWORK", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS", "GOEXPERIMENT", "GOAMD64",
-		"GOARM64", "GO386", "GOARM", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM").Output()
+		"GOARM64", "GO386", "GOARM", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "CC", "CXX", "FC").Output()
 	if err != nil {
 		return goEnvironment{}, err
 	}

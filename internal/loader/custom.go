@@ -329,6 +329,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 			return nil, unsupportedError{reason: "no readable source for " + path}
 		}
 		appendPackageMetaError(pkg, meta)
+		pkg.IllTyped = len(pkg.Errors) > 0
 		return pkg, nil
 	}
 
@@ -357,6 +358,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 					return nil, err
 				}
 				pkg.Imports[importPath] = dep
+				pkg.IllTyped = pkg.IllTyped || dep.IllTyped
 				if dep.Types != nil {
 					return dep.Types, nil
 				}
@@ -369,7 +371,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 				return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
 			}),
 			Error: func(err error) {
-				if issue, ok := err.(types.Error); ok && isTarget {
+				if issue, ok := err.(types.Error); ok {
 					pkg.TypeErrors = append(pkg.TypeErrors, issue)
 				}
 				typeErrors = append(typeErrors, toPackagesError(l.fset, err))
@@ -392,6 +394,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		l.typesPkgs[path] = tpkg
 		info = newTypesInfo()
 		var secondDuration time.Duration
+		pkg.TypeErrors = nil
 		typeErrors, secondDuration = typecheck(tpkg, info)
 		typecheckDuration += secondDuration
 	}
@@ -401,7 +404,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	} else {
 		l.stats.externalTypecheck += typecheckDuration
 	}
-	if needFullState {
+	if needFullState || len(typeErrors) != 0 {
 		pkg.Syntax = files
 	} else {
 		pkg.Syntax = nil
@@ -414,9 +417,10 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	if l.source != nil && len(pkg.Errors) == 0 {
 		appendPackageMetaError(pkg, meta)
 	}
-	if l.source != nil && len(pkg.Errors) > 0 {
-		// Wire reports root diagnostics. A broken import may still expose
-		// types to its caller, but cannot authorize a reusable result.
+	pkg.IllTyped = pkg.IllTyped || len(pkg.Errors) != 0
+	if pkg.IllTyped {
+		// Only a complete injector check can supply a reusable diagnostic.
+		// Partial dependency types must never reach either cache.
 		if l.discovery != nil && (!isTarget || !checkedTypeErrors(pkg, meta)) {
 			l.discovery.stale.Store(true)
 		}
@@ -428,7 +432,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	if needFullState && !isLocal {
 		artifact = artifactPolicy{}
 	}
-	if artifact.write && len(pkg.Errors) == 0 {
+	if artifact.write {
 		_ = l.writeArtifact(meta, tpkg, isLocal)
 	}
 	return pkg, nil
@@ -473,6 +477,7 @@ func (l *customTypedGraphLoader) linkPackageImports(pkg *packages.Package, meta 
 			return err
 		}
 		pkg.Imports[imp] = dep
+		pkg.IllTyped = pkg.IllTyped || dep.IllTyped
 	}
 	return nil
 }
@@ -908,7 +913,7 @@ func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta
 		req.Fset = token.NewFileSet()
 	}
 	return &customTypedGraphLoader{
-		activeGo:         projectToolchain(ctx, goListRequest{WD: req.WD, Env: req.Env}),
+		activeGo:         projectToolchain(ctx, req),
 		sizes:            types.SizesFor("gc", runtime.GOARCH),
 		discovery:        req.Discovery,
 		workspace:        detectModuleRoot(req.WD),
