@@ -62,6 +62,32 @@ func TestFrameGenerateCommand(t *testing.T) {
 	}
 }
 
+// TestGoogleWireGenerateCommand verifies that both loaders preserve the marker
+// import when choosing the directive, even when the import is aliased.
+func TestGoogleWireGenerateCommand(t *testing.T) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := createImportBenchFixture(t, 1, stockWireModulePath, repo)
+	for _, mode := range []string{"auto", "fallback"} {
+		env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "WIRE_CACHE_DIR="+t.TempDir(), "WIRE_LOADER_MODE="+mode)
+		for _, test := range []struct{ command, want string }{
+			{"", `wire gen -tags "fixture"`},
+			{"go tool wire", `go tool wire gen -generate_command "go tool wire" -tags "fixture"`},
+		} {
+			opts := &GenerateOptions{Tags: "fixture", GenerateCommand: test.command}
+			results, errs := Generate(t.Context(), wd, env, []string{"."}, opts)
+			if len(errs) != 0 || len(results) != 1 || len(results[0].Errs) != 0 {
+				t.Fatalf("%s generation failed: %v, %v", mode, results, errs)
+			}
+			if !strings.Contains(string(results[0].Content), "//go:generate "+test.want+"\n") {
+				t.Errorf("%s missing %q in:\n%s", mode, test.want, results[0].Content)
+			}
+		}
+	}
+}
+
 // TestOutputCacheKeySeparatesGenerateCommands prevents one command's header leaking into another.
 func TestOutputCacheKeySeparatesGenerateCommands(t *testing.T) {
 	repo, err := importBenchRepoRoot()

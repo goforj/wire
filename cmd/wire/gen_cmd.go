@@ -23,6 +23,8 @@ import (
 	"github.com/google/subcommands"
 )
 
+const generateCommandHelp = "override the command prefix in the generated go:generate directive"
+
 type genCmd struct {
 	diagnostics     diagnosticOutput
 	generateCommand string
@@ -52,7 +54,7 @@ func (*genCmd) Usage() string {
 
 // SetFlags registers flags for the subcommand.
 func (cmd *genCmd) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&cmd.generateCommand, "generate_command", "", "command prefix for go:generate (default: go run -mod=mod github.com/goforj/wire/cmd/wire)")
+	f.StringVar(&cmd.generateCommand, "generate_command", "", generateCommandHelp)
 	f.StringVar(&cmd.headerFile, "header_file", "", "path to file to insert as a header in wire_gen.go")
 	f.StringVar(&cmd.prefixFileName, "output_file_prefix", "", "string to prepend to output file names.")
 	f.StringVar(&cmd.tags, "tags", "", "append build tags to the default wirebuild")

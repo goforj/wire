@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
-	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -66,9 +65,10 @@ func cacheGeneration(ctx context.Context, cache *loader.CachedRequest[GenerateRe
 
 // generatorIdentity avoids reading a development binary once per package.
 var generatorIdentity = sync.OnceValues(func() (string, error) {
-	info, _ := debug.ReadBuildInfo()
+	info := generatorBuildInfo
 	if version := loader.GeneratorVersion(info); version != "" {
-		return info.Main.Path + "@" + version, nil
+		// A local build and a versioned install can emit different directives.
+		return info.Path + "@" + version + ":" + info.Main.Sum, nil
 	}
 	// Local rebuilds can share a module version even when generated code changes.
 	path, err := os.Executable()

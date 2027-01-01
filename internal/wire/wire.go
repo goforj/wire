@@ -89,7 +89,7 @@ type GenerateOptions struct {
 	PrefixOutputFile string
 	Tags             string
 	// GenerateCommand overrides the command prefix in the go:generate directive.
-	// An empty value retains the default go run invocation.
+	// An empty value selects the default for the injector's Wire import.
 	GenerateCommand string
 }
 
@@ -417,7 +417,7 @@ func (g *gen) frame(tags, generateCommand string) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	command := "go run -mod=mod " + wireGoGeneratePath(g.pkg) + "/cmd/wire"
+	command := defaultGenerateCommand(g.pkg, generatorBuildInfo)
 	if generateCommand != "" {
 		command = generateCommand + " gen -generate_command " + quoteGenerateArgument(generateCommand)
 	} else if tags != "" {
@@ -465,10 +465,6 @@ func (g *gen) frame(tags, generateCommand string) []byte {
 	}
 	buf.Write(g.buf.Bytes())
 	return buf.Bytes()
-}
-
-func wireGoGeneratePath(pkg *packages.Package) string {
-	return "github.com/goforj/wire"
 }
 
 // inject emits the code for an injector.
@@ -740,6 +736,11 @@ func injectPass(name string, sig *types.Signature, calls []call, set *ProviderSe
 	}
 	if doc != nil {
 		for _, c := range doc.List {
+			// A directive belongs to the stub. Copying it would run a second
+			// generator after the command in wire_gen.go.
+			if strings.HasPrefix(c.Text, "//go:generate ") || strings.HasPrefix(c.Text, "//go:generate\t") {
+				continue
+			}
 			ig.p("%s\n", c.Text)
 		}
 	}
