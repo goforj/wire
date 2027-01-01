@@ -884,6 +884,40 @@ exec "$GOROOT/bin/go" "$@"
 	}
 }
 
+// TestEditDuringTagCheck simulates a save during the last go list.
+// The initial result should include both module and source file changes.
+func TestEditDuringTagCheck(t *testing.T) {
+	for _, edit := range []struct {
+		file, contents, module string
+		files                  int
+	}{
+		{"go.mod", "module example.org/renamed\n\ngo 1.25.0\n", "example.org/renamed", 1},
+		{"new.go", "package app\n", "example.org/app", 2},
+	} {
+		t.Run(edit.file, func(t *testing.T) {
+			req := moduleRequest(t, ".")
+			req.sourceOnly = true
+			writeTestFile(t, filepath.Join(req.WD, "app.go"), "//go:build wireinject\n\npackage app\n")
+			bin := useGoLauncher(t, &req, `#!/bin/sh
+set -e
+if [ "$1" = list ] && [ "$2" = -f ] && [ -f "$STATE/new" ]; then
+	mv "$STATE/new" "$EDIT"
+fi
+exec "$REAL_GO" "$@"
+`)
+			req.Env = append(req.Env, "GOFLAGS=-trimpath", "EDIT="+edit.file)
+			writeTestFile(t, filepath.Join(bin, "new"), edit.contents)
+			c, err := discover[string](t.Context(), req, "test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pkg := c.snapshot.meta[edit.module]; pkg == nil || len(pkg.GoFiles) != edit.files {
+				t.Fatalf("expected %s with %d files after the save, got %+v", edit.module, edit.files, pkg)
+			}
+		})
+	}
+}
+
 // TestTemporaryBuildFlags simulates a launcher switching CPU features for
 // both package selection and tag verification, then restoring the original
 // value. A stale provider would otherwise survive the switch.

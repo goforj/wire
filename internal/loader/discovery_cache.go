@@ -149,9 +149,11 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if err != nil {
 			return c, nil
 		}
+		// Both selection checks can run Go. Recheck the original files
+		// and SDK links after the last command that can change them.
 		if !inputs.matchesModules(ctx, selection, meta) ||
-			before.validate() != unchanged ||
 			inputs.selectionChanged(ctx, selection, buildContext, since, before.Config) ||
+			before.validate() != unchanged ||
 			current.digest != req.active.digest {
 			before = inputs
 			continue

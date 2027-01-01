@@ -222,25 +222,25 @@ func (in *discoveryInputs) selectionChanged(ctx context.Context, req goListReque
 			return true
 		}
 	}
+	if len(in.launcherDeps) > 0 || slices.ContainsFunc(in.Files, func(f sourceInput) bool { return f.checkBuild }) {
+		if bc == nil {
+			bc = req.selectedContext(ctx)
+		}
+		if bc == nil || !in.matchesBuild(ctx, *bc) {
+			return true
+		}
+	}
 	for _, dir := range in.Dirs {
 		if changed(dir.Path) {
 			return true
 		}
 	}
-	checkTags := false
 	for _, f := range in.Files {
 		if changed(f.Path) {
 			return true
 		}
-		checkTags = checkTags || f.checkBuild
 	}
-	if !checkTags && len(in.launcherDeps) == 0 {
-		return false
-	}
-	if bc == nil {
-		bc = req.selectedContext(ctx)
-	}
-	return bc == nil || !in.matchesBuild(ctx, *bc)
+	return false
 }
 
 // selectedContext verifies the Go command's build tags against the SDK
