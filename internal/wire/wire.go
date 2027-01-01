@@ -135,7 +135,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 			}
 			return nil, errs
 		}
-		results := generatePackages(ctx, pkgs, opts)
+		results := generatePackages(ctx, pkgs, patterns, opts)
 		if auto && completeInjectors(results) {
 			debugf(ctx, "generate.loader=declarations")
 		} else if auto {
@@ -229,12 +229,27 @@ func completeInjectors(results []GenerateResult) bool {
 	return hasContent
 }
 
+// wildcardOnly keeps explicit requests strict when a directory has only tests.
+func wildcardOnly(patterns []string) bool {
+	for _, pattern := range patterns {
+		if !strings.Contains(pattern, "...") {
+			return false
+		}
+	}
+	return len(patterns) > 0
+}
+
 // generatePackages shares the solver and renderer between both loading paths.
-func generatePackages(ctx context.Context, pkgs []*packages.Package, opts *GenerateOptions) []GenerateResult {
+func generatePackages(ctx context.Context, pkgs []*packages.Package, patterns []string, opts *GenerateOptions) []GenerateResult {
 	generated := make([]GenerateResult, len(pkgs))
 	for i, pkg := range pkgs {
 		pkgStart := time.Now()
 		generated[i].PkgPath = pkg.PkgPath
+		// Go includes test-only packages in ./... even though they have no
+		// source from which Wire could generate an injector.
+		if len(pkg.GoFiles) == 0 && pkg.Name != "" && wildcardOnly(patterns) {
+			continue
+		}
 		dirStart := time.Now()
 		outDir, err := detectOutputDir(pkg.GoFiles)
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".output_dir", dirStart)

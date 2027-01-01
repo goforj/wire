@@ -565,10 +565,31 @@ func Init() int { wire.Build(wire.Value(42)); return 0 }
 				if len(errs) != 0 || len(got) != 2 {
 					t.Fatalf("generate: %v, %v", got, errs)
 				}
-				if len(got[0].Errs) != 1 || !strings.Contains(got[0].Errs[0].Error(), "no files to derive output directory") ||
+				if got[0].PkgPath != "example.com/di/integration" || len(got[0].Errs) != 0 || got[0].OutputPath != "" || len(got[0].Content) != 0 ||
 					len(got[1].Errs) != 0 || !bytes.Contains(got[1].Content, []byte("func Init() int")) {
-					t.Fatalf("expected a test-only package error and a generated sibling, got %+v", got)
+					t.Fatalf("expected an empty test-only result and a generated sibling, got %+v", got)
 				}
+			}
+			for _, patterns := range [][]string{{"./integration"}, {"./...", "./integration"}} {
+				got, errs := Generate(t.Context(), root, env, patterns, nil)
+				if len(errs) != 0 || len(got) == 0 || len(got[0].Errs) != 1 || !strings.Contains(got[0].Errs[0].Error(), "no files to derive output directory") {
+					t.Fatalf("explicit test-only target %v lost its diagnostic: %+v, %v", patterns, got, errs)
+				}
+			}
+			write("integration/init.go", `//go:build wireinject
+
+package integration
+
+import "github.com/goforj/wire"
+
+func New() int { wire.Build(wire.Value(3)); return 0 }
+`)
+			got, errs := Generate(t.Context(), root, env, all, nil)
+			if len(errs) != 0 || len(got) != 2 || !bytes.Contains(got[0].Content, []byte("func New() int")) {
+				t.Fatalf("new injector hidden by cached test-only result: %+v, %v", got, errs)
+			}
+			if err := os.Remove(filepath.Join(root, "integration/init.go")); err != nil {
+				t.Fatal(err)
 			}
 			write("service/bad.go", "package service\nimport _ \"example.com/di/integration\"\n")
 			if errs := Check(t.Context(), root, env, "", all); len(errs) == 0 {
