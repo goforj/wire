@@ -190,6 +190,30 @@ func TestNativeFingerprint(t *testing.T) {
 	}
 }
 
+// TestHashNativeInput checks that streaming preserves the existing cache
+// fingerprint across buffer boundaries and fails on unreadable inputs.
+func TestHashNativeInput(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "large.c")
+	writeTestFile(t, file, strings.Repeat("/* native source */\n", 5000))
+	var want, got strings.Builder
+	if err := hashMetaFiles(&want, []string{file}, true); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32<<10)
+	if err := hashNativeInput(&got, file, buf); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want.String() {
+		t.Fatal("streamed fingerprint differs from the original file hash")
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "missing.h")} {
+		if err := hashNativeInput(&got, path, buf); err == nil {
+			t.Fatalf("accepted unreadable native input %s", path)
+		}
+	}
+}
+
 // TestNativeCacheEligibility keeps opaque tool inputs out of the saved
 // selection and verifies that switching the compiler forces another check.
 func TestNativeCacheEligibility(t *testing.T) {

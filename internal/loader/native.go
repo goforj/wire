@@ -3,6 +3,8 @@ package loader
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -126,6 +128,7 @@ func (b *nativeInputs) digest() string {
 		hashMetaFiles(sum, b.Files, true) != nil || hashMetaFiles(sum, b.Generated, true) != nil {
 		return ""
 	}
+	buf := make([]byte, 32<<10)
 	for _, dir := range slices.Sorted(maps.Keys(b.Local)) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -149,10 +152,27 @@ func (b *nativeInputs) digest() string {
 			default:
 				continue
 			}
-			if !e.Type().IsRegular() || hashMetaFiles(sum, []string{filepath.Join(dir, name)}, true) != nil {
+			if !e.Type().IsRegular() || hashNativeInput(sum, filepath.Join(dir, name), buf) != nil {
 				return ""
 			}
 		}
 	}
 	return string(sum.Sum(nil))
+}
+
+// hashNativeInput streams large C sources such as SQLite through the same
+// buffer as the other files in the package. Keep hashMetaFiles' framing.
+func hashNativeInput(sum io.Writer, path string, buf []byte) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	// Hide File.WriteTo so io.CopyBuffer uses the shared scratch space.
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(sum, "%s\n%x\n", path, h.Sum(nil))
+	return err
 }
