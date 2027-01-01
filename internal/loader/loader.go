@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 
 	"golang.org/x/tools/go/packages"
@@ -97,6 +99,14 @@ func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) 
 	var broken []*packages.Package
 	for _, root := range r.Packages {
 		for _, issue := range root.Errors {
+			// A direct import can surface as a type error before the loader
+			// reaches the missing package's own diagnostic.
+			if name, ok := strings.CutPrefix(issue.Msg, "could not import "); ok {
+				path, _, _ := strings.Cut(name, " ")
+				if hint := missingImportHint(root.Imports[path], r.Packages); hint != "" {
+					issue.Msg = hint
+				}
+			}
 			errs = append(errs, issue)
 		}
 		if root.IllTyped {
@@ -120,6 +130,30 @@ func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) 
 	return []error{err}
 }
 
+// missingImportHint replaces Go's download advice only for missing packages
+// inside a selected main module. A nested module may need its own dependency.
+func missingImportHint(dep *packages.Package, roots []*packages.Package) string {
+	if dep == nil || dep.Name != "" || len(dep.Errors) == 0 {
+		return ""
+	}
+	issue := dep.Errors[0]
+	if issue.Kind != packages.ListError || !(strings.HasPrefix(issue.Msg, "no required module provides package ") ||
+		strings.HasPrefix(issue.Msg, "cannot find module providing package ")) {
+		return ""
+	}
+	for _, root := range roots {
+		m := root.Module
+		if m == nil || !m.Main || m.Dir == "" || !hasModulePrefix(dep.PkgPath, m.Path) {
+			continue
+		}
+		dir := filepath.Join(m.Dir, filepath.FromSlash(strings.TrimPrefix(dep.PkgPath, m.Path)))
+		if detectModuleRoot(dir) == canonicalLoaderPath(m.Dir) {
+			return fmt.Sprintf("package %s is missing. Check the import path. If the package is generated, run its generator before Wire.", dep.PkgPath)
+		}
+	}
+	return ""
+}
+
 // dependencyError finds the original invalid declaration before a dependent
 // package can obscure its source location with a secondary type error.
 func dependencyError(roots []*packages.Package) error {
@@ -127,6 +161,9 @@ func dependencyError(roots []*packages.Package) error {
 		for _, issue := range pkg.Errors {
 			// Only type errors have positions we can check against function bodies.
 			if issue.Kind != packages.TypeError {
+				if hint := missingImportHint(pkg, roots); hint != "" {
+					issue.Msg = hint
+				}
 				return issue
 			}
 		}

@@ -37,6 +37,30 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+// TestMissingImportHint keeps Go's diagnostic for dependencies outside the
+// main module and for failures that a local generator cannot resolve.
+func TestMissingImportHint(t *testing.T) {
+	dir := canonicalLoaderPath(t.TempDir())
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n")
+	writeTestFile(t, filepath.Join(dir, "sub", "go.mod"), "module example.org/app/sub\n")
+	roots := []*packages.Package{{Module: &packages.Module{Main: true, Path: "example.org/app", Dir: dir}}}
+	for _, tc := range []struct {
+		path, problem string
+		want          bool
+	}{
+		{"example.org/app/api", "no required module provides package ", true},
+		{"example.org/app/api", "cannot find module providing package ", true},
+		{"example.org/app/sub/api", "no required module provides package ", false},
+		{"example.org/apple", "no required module provides package ", false},
+		{"example.org/app/api", "build constraints exclude all Go files in ", false},
+	} {
+		dep := &packages.Package{PkgPath: tc.path, Errors: []packages.Error{{Kind: packages.ListError, Msg: tc.problem + tc.path}}}
+		if hint := missingImportHint(dep, roots); (hint != "") != tc.want {
+			t.Errorf("%s%s: hint = %q", tc.problem, tc.path, hint)
+		}
+	}
+}
+
 func TestModeFromEnvDefaultAuto(t *testing.T) {
 	if got := ModeFromEnv(nil); got != ModeAuto {
 		t.Fatalf("ModeFromEnv(nil) = %q, want %q", got, ModeAuto)

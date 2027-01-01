@@ -487,7 +487,7 @@ func requestSources(req *loader.PackageLoadRequest, paths map[string]bool) bool 
 func loadExplicit(ctx context.Context, req loader.PackageLoadRequest) ([]*packages.Package, []error) {
 	parseStats := &parseFileStats{}
 	loadStart := time.Now()
-	req.Mode = packages.LoadAllSyntax
+	req.Mode = packages.LoadAllSyntax | packages.NeedModule
 	req.Fset = token.NewFileSet()
 	req.FreshDiscovery = false
 	req.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {

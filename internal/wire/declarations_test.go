@@ -76,6 +76,47 @@ func requireLoadFailure(t *testing.T, root string, env []string, want string) {
 	}
 }
 
+// TestMissingGeneratedImport checks both import positions and ensures that a
+// cached success stops working when the generated package disappears again.
+func TestMissingGeneratedImport(t *testing.T) {
+	for _, mode := range []string{"auto", "custom", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			root, write := declarationFixture(t)
+			env := append(declarationCacheEnv(t), "GOPROXY=off", "WIRE_LOADER_MODE="+mode)
+			const injector = `//go:build wireinject
+
+package app
+import ("example.com/di/dep"; "github.com/goforj/wire")
+func Init() int { wire.Build(dep.New); return 0 }
+`
+			write("wire.go", injector)
+			write("dep/dep.go", `package dep
+import "example.com/di/api"
+func New() int { return api.Port }
+`)
+			const hint = "run its generator before Wire"
+			requireLoadFailure(t, root, env, hint)
+			write("api/api.go", "package api\nconst Port = 80\n")
+			for range 2 {
+				got, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+				if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("dep.New()")) {
+					t.Fatalf("generation after creating api: %+v, %v", got, errs)
+				}
+			}
+			if err := os.RemoveAll(filepath.Join(root, "api")); err != nil {
+				t.Fatal(err)
+			}
+			_, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+			if msg := fmt.Sprint(errs); !strings.Contains(msg, hint) || !strings.Contains(msg, "dep.go:2:") || strings.Contains(msg, "go get") {
+				t.Fatalf("missing package after cache hit: %v", errs)
+			}
+			write("dep/dep.go", "package dep\nfunc New() int { return 42 }\n")
+			write("wire.go", strings.Replace(injector, "import (", `import (_ "example.com/di/api"; `, 1))
+			requireLoadFailure(t, root, append(env, "GOFLAGS=-mod=readonly"), hint)
+		})
+	}
+}
+
 // TestGoogleBindConvention uses a downloaded marker package so reading only
 // exported declarations would lose the distinction between the two versions.
 func TestGoogleBindConvention(t *testing.T) {
