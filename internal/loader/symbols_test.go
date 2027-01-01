@@ -276,7 +276,7 @@ func TestDeclarationModuleSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if depPkg := loaded.Packages[0].Imports[dep]; depPkg == nil || len(depPkg.Errors) != 1 || !strings.Contains(depPkg.Errors[0].Msg, "wrong") || !loaded.Discovery.stale.Load() {
+	if depPkg := loaded.Packages[0].Imports[dep]; depPkg == nil || len(depPkg.Errors) != 1 || !strings.Contains(depPkg.Errors[0].Msg, "wrong") || !loaded.Discovery.incomplete.Load() {
 		t.Fatalf("dependency error was lost or cached: %+v", depPkg)
 	}
 	writeTestFile(t, src, "package dep\nfunc New() int { return 2 }\n")

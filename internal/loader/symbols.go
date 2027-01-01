@@ -78,14 +78,18 @@ func checkDeclarations(ctx context.Context, r PackageLoadRequest) (*PackageLoadR
 	if r.Discovery != nil {
 		r.Discovery.stale.Store(true)
 	}
-	meta, err := goList(ctx, goListRequest{WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns, sourceOnly: true})
+	if r.Discovery != nil && r.Discovery.withBindings != nil {
+		r.Discovery, err = r.Discovery.withBindings(ctx)
+	} else {
+		r.Discovery = &DiscoverySnapshot{}
+		r.Discovery.meta, err = goList(ctx, goListRequest{WD: r.WD, Env: r.Env, Tags: r.Tags, Patterns: r.Patterns, sourceOnly: true})
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := prepareNativeSources(meta); err != nil {
+	if err := prepareNativeSources(r.Discovery.meta); err != nil {
 		return nil, err
 	}
-	r.Discovery = &DiscoverySnapshot{meta: meta}
 	return loadPackagesCustom(ctx, r, true)
 }
 

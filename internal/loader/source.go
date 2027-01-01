@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/tools/go/gcexportdata"
@@ -37,6 +38,7 @@ type sourceGraph struct {
 	nodes  map[string]*sourcePackage
 	slots  chan struct{}
 	tasks  sync.WaitGroup
+	native atomic.Bool
 }
 
 type sourcePackage struct {
@@ -65,6 +67,10 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 		if m.ImportPath != path {
 			return unsupportedError{reason: "inconsistent package selection for " + path}
 		}
+		// Native bodies need cgo before any local package can be checked.
+		if source[path] && m.needsGeneratedGo() {
+			return errNative
+		}
 		g.nodes[path] = &sourcePackage{meta: m, full: source[path], done: make(chan struct{})}
 	}
 	if err := g.validate(); err != nil {
@@ -76,6 +82,9 @@ func (l *customTypedGraphLoader) checkSourceGraph() error {
 		}
 	}
 	g.tasks.Wait()
+	if g.native.Load() {
+		return errNative
+	}
 	// Keep the original selection intact until all workers succeed.
 	for _, n := range g.nodes {
 		if n.err != nil {
@@ -202,6 +211,9 @@ func (g *sourceGraph) schedule(n *sourcePackage) {
 		g.tasks.Go(func() {
 			defer close(n.done)
 			n.err = g.check(n)
+			if n.err == errNative {
+				g.native.Store(true)
+			}
 		})
 	})
 }
@@ -215,7 +227,7 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 	m := n.meta
 	// SWIG creates declarations that are absent from Go source. A dependency
 	// using cgo may need C only inside function bodies that we can omit.
-	if len(m.SwigFiles)+len(m.SwigCXXFiles) > 0 || n.full && len(m.CgoFiles) > 0 {
+	if len(m.SwigFiles)+len(m.SwigCXXFiles) > 0 {
 		return errNative
 	}
 	if len(m.GoFiles)+len(m.CgoFiles) == 0 {
@@ -260,6 +272,9 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 	if err := g.loader.ctx.Err(); err != nil {
 		return err
 	}
+	if g.native.Load() {
+		return errNative
+	}
 	if n.full {
 		return g.checkFull(n)
 	}
@@ -269,6 +284,11 @@ func (g *sourceGraph) check(n *sourcePackage) error {
 // outline follows only imports still named by the exported API. A dependency
 // referring back into the project needs the complete source graph.
 func (g *sourceGraph) outline(n *sourcePackage) ([]*ast.File, []string, error) {
+	// Another worker can discover a C type while this package waits for
+	// a slot. The compiled selection will replace the entire graph.
+	if g.native.Load() {
+		return nil, nil, errNative
+	}
 	m := n.meta
 	files, err := g.loader.readDeclarations(n)
 	if err != nil {

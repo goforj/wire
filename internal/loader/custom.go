@@ -54,6 +54,8 @@ type packageMeta struct {
 	Export          string
 	GoFiles         []string
 	CgoFiles        []string
+	CgoPkgConfig    []string
+	EmbedPatterns   []string
 	SwigFiles       []string
 	SwigCXXFiles    []string
 	CompiledGoFiles []string
@@ -420,10 +422,10 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	}
 	pkg.IllTyped = pkg.IllTyped || len(pkg.Errors) != 0
 	if pkg.IllTyped {
-		// Only a complete injector check can supply a reusable diagnostic.
-		// Partial dependency types must never reach either cache.
+		// A targeted injector can still succeed with an unfinished imported
+		// function. Its output is usable, but its dependency types are not.
 		if l.discovery != nil && (!isTarget || !checkedTypeErrors(pkg, meta)) {
-			l.discovery.stale.Store(true)
+			l.discovery.incomplete.Store(true)
 		}
 		return pkg, nil
 	}

@@ -106,7 +106,7 @@ func TestPackageImports(t *testing.T) {
 			}
 			m := &packageMeta{Dir: dir, GoFiles: []string{file, peer}, Imports: []string{"fmt"}}
 			changed := sourceInput{Path: file, Role: dependency, source: []byte(tc.edit)}
-			c := CachedRequest[string]{path: "test", inputs: discoveryInputs{Files: []sourceInput{old, changed}}}
+			c := CachedRequest[string]{snapshot: &DiscoverySnapshot{}, path: "test", inputs: discoveryInputs{Files: []sourceInput{old, changed}}}
 			c.snapshot.meta = map[string]*packageMeta{"example.org/p": m}
 			switch tc.name {
 			case "last use removed", "different import":
@@ -1153,8 +1153,8 @@ func TestRequestCacheGoTool(t *testing.T) {
 // request is still checking its imports. The successful output must win.
 func TestLateInjectorError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "request.gob")
-	failed := CachedRequest[string]{path: path, snapshot: DiscoverySnapshot{sourceOnly: true}}
-	repaired := CachedRequest[string]{path: path}
+	failed := CachedRequest[string]{path: path, snapshot: &DiscoverySnapshot{sourceOnly: true}}
+	repaired := CachedRequest[string]{path: path, snapshot: &DiscoverySnapshot{}}
 	if err := repaired.Store([]string{"fixed"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1223,5 +1223,48 @@ func TestSDKLayoutChange(t *testing.T) {
 		if key(real) != plain {
 			t.Fatalf("failed to restore the original key after removing %s", marker)
 		}
+	}
+}
+
+// TestIncompleteRequest never publishes failed generation or a local type
+// bundle from an incomplete dependency, even when an earlier check succeeded.
+func TestIncompleteRequest(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "request.gob")
+	c := &CachedRequest[string]{path: file, snapshot: &DiscoverySnapshot{
+		sourceOnly: true,
+		meta:       map[string]*packageMeta{"app": {ImportPath: "app"}},
+		localTypes: declarationBundle{Paths: []string{"dep"}, Data: []byte("partial")},
+	}}
+	c.snapshot.incomplete.Store(true)
+	if err := c.Store(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("wrote a failed incomplete request: %v", err)
+	}
+	if err := c.Store([]string{"ok"}); err != nil {
+		t.Fatal(err)
+	}
+	hit := readRequest[string](file)
+	if hit == nil || !slices.Equal(hit.Results, []string{"ok"}) || !hit.inputs.RecheckBodies {
+		t.Fatal("missing output from successful targeted generation")
+	}
+	_, dec := openRequest[string](file)
+	var results []string
+	var meta map[string]*packageMeta
+	var saved declarationBundle
+	if dec.Decode(&results) != nil || dec.Decode(&meta) != nil || dec.Decode(&saved) != nil || meta["app"] == nil || len(saved.Paths)+len(saved.Data) != 0 {
+		t.Fatal("incomplete request published local types or lost the file selection")
+	}
+}
+
+// TestEmptyCachedRequest preserves the zero value for callers without a cache path.
+func TestEmptyCachedRequest(t *testing.T) {
+	var c CachedRequest[string]
+	if err := c.Store(nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := c.Discovery(); d.cacheTypes || c.Discovery() != d {
+		t.Fatal("uncached discovery should keep one empty snapshot")
 	}
 }

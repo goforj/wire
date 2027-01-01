@@ -59,6 +59,9 @@ type DiscoverySnapshot struct {
 	cacheTypes    bool
 	sourceOnly    bool
 	stale         atomic.Bool
+	incomplete    atomic.Bool
+	// withBindings replaces the selection only when a declaration actually needs C.
+	withBindings func(context.Context) (*DiscoverySnapshot, error)
 }
 
 // PackageLoadRequest describes one set of targets and their build environment.

@@ -60,7 +60,7 @@ If you save a file during generation, run Wire again after the save. The first r
 
 Wire only caches complete generated output. If the first run finds an error in the injector, Wire can still save its checked imports. The next run checks the injector again, so you see the current error or the repaired output. A failed run cannot replace a successful result with those imports.
 
-If Wire needs a new file selection to recover source locations or process native bindings, it skips the cache write for the original selection.
+A targeted run can still generate an injector when a dependency has a valid signature and a type error inside a function body. An unchanged repeat can reuse that output. Wire keeps the file selection and checked external declarations, discards the local types, and checks the local packages again after an edit. Run `wire check ./...` to check the provider package itself.
 
 [inputs.go](./loader/inputs.go) checks local source contents, directory entries, and configuration before reusing a result. It compares the contents of module and workspace files even when the file size and timestamp stay the same. A workspace module can change dependency versions even if the injector never imports it.
 
@@ -74,7 +74,7 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 | A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
 | A file joined or left a package, a package gained or lost an import, a build constraint or module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
 
-A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider. Local cgo and SWIG packages bypass this cache because a header can change a Go type.
+A change invalidates the saved types for that package and every package that imports it, directly or indirectly. Wire rechecks those packages and saves their updated types alongside the unchanged ones. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider.
 
 With a direct Go installation or a link to a standard SDK, an unchanged request can skip starting Go. Wire checks the executable's path, link destination, size, and modification time. It also checks the `pkg/tool` directories Go uses to locate the SDK. Adding or removing one can switch SDKs without changing the executable.
 
@@ -85,6 +85,14 @@ Wire tracks the SDK's `go.env` and the installation that `GOROOT` points to. Cha
 On a fresh scan, Wire uses one `go env` response for the module, toolchain, build flags, and target. Before saving the selection, Wire checks that the executable, SDK layout, and effective settings still match. It also checks that the standard library came from that SDK. When a launcher runs `go list`, Wire verifies the dependency files against the selected target before caching them. For example, a Linux build of `syscall` exposes different constants than a macOS build.
 
 A version manager can change the Go version or set `GOFLAGS=-race` without changing the launcher on `PATH`. For a launcher or an unfamiliar SDK layout, Wire asks Go for its effective settings before each reuse. Wire compares a digest of the response so the cache can detect a change without storing the raw flags.
+
+## When a provider uses C
+
+A C header can change a provider's return type from `[3]byte` to `[4]byte` without changing any Go source. When Wire needs native declarations, it asks Go for the generated bindings and replaces the original package selection. If another native package appears during that step, Wire retries before saving the result.
+
+On a repeat, [native.go](./loader/native.go) checks the package sources, headers, generated Go files and C compiler. A compiler dry run reports the active version without compiling the application. If a header changes or the Go build cache loses a binding, Wire asks Go for the bindings again.
+
+Wire skips this cache for SWIG, C++ and Fortran files, native packages with `pkg-config` or embedded files, and compiler setups it cannot verify. Go tracks headers in the package directory. If you change a system header or a library outside that directory, clear the Go build cache with `go clean -cache` before regenerating.
 
 ## Diagnostics and loader modes
 

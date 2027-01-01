@@ -37,12 +37,14 @@ const (
 
 type discoveryInputs struct {
 	Config         map[string]string
+	Bindings       *nativeInputs
 	Links          map[string]string
 	Absent         []string
 	Dirs           []discoveryDirMeta
 	Files          []sourceInput
 	GOARCH         string
 	SameGoVersion  bool
+	RecheckBodies  bool
 	LauncherDigest string
 	// Only fresh listings need these checks. Cache hits use Config.
 	mainModules  map[string]*goListModule
@@ -81,8 +83,11 @@ type sourceInput struct {
 
 // captureInputs records Go's active files and nearby candidates. Removing a
 // build constraint can activate a file without changing its directory entry.
-func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryInputs, bool) {
+func captureInputs(ctx context.Context, req goListRequest, meta map[string]*packageMeta) (discoveryInputs, bool) {
 	var inputs discoveryInputs
+	if req.bindings != nil && !inputs.captureBindings(ctx, req, meta) {
+		return inputs, false
+	}
 	root := detectModuleRoot(req.WD)
 	modules := map[string]bool{root: true}
 	dirs := map[string]bool{}
@@ -108,7 +113,7 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 			inputs.trackLink(m.ImportDir, m.Dir)
 		}
 		// C headers and compiler flags can affect types without a Go edit.
-		if m.needsGeneratedGo() {
+		if m.needsGeneratedGo() && inputs.Bindings == nil {
 			return inputs, false
 		}
 		if mod := localSourceModule(m.Module); mod != nil {
@@ -120,6 +125,9 @@ func captureInputs(req goListRequest, meta map[string]*packageMeta) (discoveryIn
 			role = dependency
 		}
 		for _, path := range m.GoFiles {
+			files[path] = role
+		}
+		for _, path := range m.CgoFiles {
 			files[path] = role
 		}
 	}
@@ -302,6 +310,9 @@ func (in *discoveryInputs) matchesBuild(ctx context.Context, bc build.Context) b
 // configChanged checks the files and paths that determine which packages
 // Go selects. Discovery can reveal links outside the original module.
 func (in *discoveryInputs) configChanged() bool {
+	if b := in.Bindings; b != nil && b.digest() != b.Digest {
+		return true
+	}
 	for _, path := range in.Absent {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			return true
@@ -329,7 +340,11 @@ func (in *discoveryInputs) validate() cacheState {
 	if len(in.Dirs) == 0 && len(in.Files) == 0 {
 		return unchanged
 	}
-	return in.checkSources(true)
+	state := in.checkSources(true)
+	if in.RecheckBodies && state == refresh {
+		return regenerate
+	}
+	return state
 }
 
 // markChanges remembers all edits since the last declaration bundle. A second
@@ -360,7 +375,9 @@ func (c *CachedRequest[T]) sameImports() bool {
 		if _, edited := dirs[m.Dir]; !edited {
 			continue
 		}
-		if !d.matchesImports(m) {
+		// Go adds imports to generated bindings. An edit to any of their
+		// original inputs always requires a fresh selection.
+		if (c.inputs.Bindings == nil || !c.inputs.Bindings.Local[m.Dir]) && !d.matchesImports(m) {
 			return false
 		}
 		dirs[m.Dir] = false

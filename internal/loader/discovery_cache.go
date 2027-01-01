@@ -26,7 +26,7 @@ import (
 type CachedRequest[T any] struct {
 	path     string
 	reused   bool
-	snapshot DiscoverySnapshot
+	snapshot *DiscoverySnapshot
 	inputs   discoveryInputs
 	Results  []T
 }
@@ -38,6 +38,9 @@ type checkedSource struct {
 
 // Discovery supplies the packages needed to regenerate or report diagnostics.
 func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
+	if c.snapshot == nil {
+		c.snapshot = &DiscoverySnapshot{}
+	}
 	c.snapshot.cacheTypes = c.path != ""
 	c.snapshot.goarch = c.inputs.GOARCH
 	c.snapshot.sameGoVersion = c.inputs.SameGoVersion
@@ -49,7 +52,7 @@ func (c *CachedRequest[T]) Discovery() *DiscoverySnapshot {
 			}
 		}
 	}
-	return &c.snapshot
+	return c.snapshot
 }
 
 // readSource verifies a deferred read against the original fingerprint. A
@@ -74,12 +77,25 @@ func (d *DiscoverySnapshot) readSource(path string) ([]byte, error) {
 // DiscoverGeneration includes every matched package, even those with no injectors.
 func DiscoverGeneration[T any](ctx context.Context, req PackageLoadRequest, generator string, options any) (*CachedRequest[T], error) {
 	sourceOnly := ModeFromEnv(req.Env) == ModeAuto
-	cache, err := discover[T](ctx, goListRequest{
+	selection := goListRequest{
 		WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
 		SkipCompiled: true, sourceOnly: sourceOnly,
-	}, generator, options)
-	if err == nil {
-		cache.snapshot.sourceOnly = sourceOnly
+	}
+	cache, err := discover[T](ctx, selection, generator, options)
+	if err == nil && sourceOnly {
+		cache.snapshot.sourceOnly = true
+		cache.snapshot.withBindings = func(ctx context.Context) (*DiscoverySnapshot, error) {
+			// The compiled selection has different files and imports. Save its
+			// inputs and checked types together, replacing the entire request.
+			selection.bindings = cache.snapshot.meta
+			native, err := discover[T](ctx, selection, generator, options)
+			if err != nil {
+				return nil, err
+			}
+			*cache = *native
+			cache.snapshot.sourceOnly = true
+			return cache.Discovery(), nil
+		}
 	}
 	return cache, err
 }
@@ -98,12 +114,22 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	req.WD = wd
 	req.Env = req.commandEnv()
 	path, tool := requestCachePath(req, generator, options)
-	c, dec := openRequest[T](path)
+	var c *CachedRequest[T]
+	var dec *gob.Decoder
+	if req.bindings == nil {
+		c, dec = openRequest[T](path)
+	}
 	launcher := c.usesLauncher(tool)
 	if launcher {
 		// A launcher can change the checkout while selecting the SDK.
 		// Validate the files only after it finishes.
 		req.active, err = queryGoEnv(ctx, req, true)
+	}
+	if c != nil && c.inputs.Bindings != nil {
+		b := c.inputs.Bindings
+		if cCompilerVersion(ctx, req, b.CC) != b.Version {
+			c = nil
+		}
 	}
 	if c != nil && c.inputs.LauncherDigest == req.active.digest && c.restore(dec) {
 		c.reused = true
@@ -128,6 +154,12 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	for range 2 {
 		since := time.Now()
 		selection := req
+		if req.bindings != nil {
+			selection.SkipCompiled = false
+			if path != "" && !before.captureBindings(ctx, req, req.bindings) {
+				path = ""
+			}
+		}
 		if path != "" && req.sourceOnly {
 			selection.Env = req.active.targetEnv(req.Env)
 		}
@@ -135,18 +167,21 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 		if err != nil {
 			return nil, err
 		}
-		c = &CachedRequest[T]{}
-		c.snapshot.meta = meta
+		c = &CachedRequest[T]{snapshot: &DiscoverySnapshot{meta: meta}}
 		// An uncacheable selection still needs its original type sizes.
 		c.inputs.GOARCH = req.active.GOARCH
 		if path == "" {
 			return c, nil
 		}
 		start = time.Now()
-		inputs, ok := captureInputs(req, meta)
+		inputs, ok := captureInputs(ctx, req, meta)
 		logTiming(ctx, "loader.discovery.cache_build.wall", start)
 		if !ok {
 			return c, nil
+		}
+		if !inputs.Bindings.sameSources(before.Bindings) {
+			req.bindings, before = meta, inputs
+			continue
 		}
 		// Check the environment between listing packages and verifying
 		// their tags. Otherwise a temporary SDK switch can affect both
@@ -274,7 +309,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v26", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v27", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.workspaceDir(), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
@@ -336,7 +371,7 @@ func openRequest[T any](path string) (*CachedRequest[T], *gob.Decoder) {
 	if !bytes.Equal(data[len(payload):], digest[:]) {
 		return nil, nil
 	}
-	c := &CachedRequest[T]{path: path}
+	c := &CachedRequest[T]{path: path, snapshot: &DiscoverySnapshot{}}
 	dec := gob.NewDecoder(bytes.NewReader(payload))
 	if dec.Decode(&c.inputs) != nil {
 		return nil, nil
@@ -403,7 +438,7 @@ func (c *CachedRequest[T]) ExpectOutput(path string, content []byte) {
 
 // Store preserves successful output if an edit breaks the injector.
 func (c *CachedRequest[T]) Store(results []T) error {
-	return c.store(results, len(results) == 0 && c.snapshot.sourceOnly)
+	return c.store(results, len(results) == 0 && c.snapshot != nil && c.snapshot.sourceOnly)
 }
 
 // store publishes one consistent selection. Only a failed generation needs
@@ -411,6 +446,16 @@ func (c *CachedRequest[T]) Store(results []T) error {
 func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 	if c.path == "" || c.snapshot.stale.Load() || importsOnly && c.reused {
 		return nil
+	}
+	declarations := c.snapshot.localTypes
+	c.inputs.RecheckBodies = c.snapshot.incomplete.Load()
+	if c.inputs.RecheckBodies {
+		// A successful injector can reuse its package selection and checked
+		// external APIs. Recheck all local types on the first edit.
+		if len(results) == 0 || !c.snapshot.sourceOnly {
+			return nil
+		}
+		declarations = declarationBundle{}
 	}
 	if c.snapshot.typesUpdated {
 		// Only a replacement bundle incorporates the edits. Refreshing file
@@ -430,7 +475,7 @@ func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 	defer os.Remove(f.Name())
 	sum := sha256.New()
 	enc := gob.NewEncoder(io.MultiWriter(f, sum))
-	for _, record := range []any{c.inputs, results, c.snapshot.meta, c.snapshot.localTypes} {
+	for _, record := range []any{c.inputs, results, c.snapshot.meta, declarations} {
 		if err := enc.Encode(record); err != nil {
 			f.Close()
 			return err

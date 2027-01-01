@@ -33,7 +33,7 @@ import (
 
 // goListFields excludes transitive dependency lists and other data that would
 // otherwise be encoded and discarded for every package in the graph.
-const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,SwigFiles,SwigCXXFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
+const goListFields = "ImportPath,Name,Dir,DepOnly,Export,GoFiles,CgoFiles,CgoPkgConfig,EmbedPatterns,SwigFiles,SwigCXXFiles,CompiledGoFiles,Imports,ImportMap,Module,Error"
 
 // goEnvironment keeps file selection and type sizes on the same settings,
 // even if a version manager switches toolchains during discovery.
@@ -48,6 +48,8 @@ type goEnvironment struct {
 type goListRequest struct {
 	// sourceOnly asks for package membership without building compiler exports.
 	sourceOnly bool
+	// bindings supplies the original package directories before Go runs cgo.
+	bindings map[string]*packageMeta
 	// toolRoots lists the SDKs whose defaults can affect this selection.
 	toolRoots    []string
 	active       goEnvironment

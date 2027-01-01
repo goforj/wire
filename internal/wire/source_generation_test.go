@@ -164,19 +164,108 @@ func Init() [1]byte { wire.Build(native.New); return [1]byte{} }
 	if err := os.Chmod(header, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, number := range []string{"char", "long long", "char"} {
+	stamp := time.Now().Add(-time.Hour)
+	for _, number := range []string{"char", "char", "long", "char"} {
 		writeTestSourceFile(t, header, "typedef "+number+" Number;\n")
+		if err := os.Chtimes(header, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
 		gens, errs := Generate(t.Context(), root, env, []string{"."}, nil)
 		if len(errs) != 0 || len(gens) != 1 {
 			t.Fatalf("C type %s: %v, %+v", number, errs, gens)
 		}
 		gen := gens[0]
-		if number == "long long" {
+		if number == "long" {
 			if len(gen.Errs) != 1 || !strings.Contains(gen.Errs[0].Error(), "no provider found for [1]byte") {
 				t.Fatalf("widened C field: got errors %v, want missing [1]byte provider", gen.Errs)
 			}
 		} else if len(gen.Errs) != 0 || !bytes.Contains(gen.Content, []byte("native.New()")) {
 			t.Fatalf("one-byte C field: %v\n%s", gen.Errs, gen.Content)
+		}
+	}
+}
+
+// TestCgoSelectionDuringSave introduces a second native package between
+// selection and cgo. Its new header must never validate the older bindings.
+func TestCgoSelectionDuringSave(t *testing.T) {
+	requireCgo(t)
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	write("native.go", "package app\n/* static int number(void) { return 1; } */\nimport \"C\"\nfunc One() [1]byte { _ = C.number(); return [1]byte{} }\n")
+	write("wire.go", `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() [1]byte { wire.Build(One); return [1]byte{} }
+`)
+	write("other/native.go", `package other
+// #include "width.h"
+import "C"
+func New() [C.sizeof_Number]byte { return [C.sizeof_Number]byte{} }
+`)
+	stamp := time.Now().Add(-time.Hour)
+	save := func(path, contents string) {
+		t.Helper()
+		write(path, contents)
+		if err := os.Chtimes(filepath.Join(root, path), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("other/width.h", "typedef char Number;\n")
+	var lists int
+	ctx := WithTiming(t.Context(), func(label string, elapsed time.Duration) {
+		if label != "loader.discovery.golist.wall" || elapsed == 0 {
+			return
+		}
+		lists++
+		switch lists {
+		case 1:
+			save("wire.go", `//go:build wireinject
+
+package app
+import ("github.com/goforj/wire"; "example.com/di/other")
+func Init() [1]byte { wire.Build(other.New); return [1]byte{} }
+`)
+		case 2:
+			save("other/width.h", "typedef long Number;\n")
+		}
+	})
+	_, _ = Generate(ctx, root, env, []string{"."}, nil)
+	if lists < 2 {
+		t.Fatalf("expected native selection, got %d lists", lists)
+	}
+	got, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+	if len(errs) != 0 || len(got) != 1 || len(got[0].Errs) != 1 || !strings.Contains(got[0].Errs[0].Error(), "no provider found for [1]byte") {
+		t.Fatalf("reused stale native declaration: %v, %+v", errs, got)
+	}
+}
+
+// TestCgoFlags keeps the compiler's macro definitions in the request key.
+func TestCgoFlags(t *testing.T) {
+	requireCgo(t)
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	write("native.go", `package app
+import "C"
+func New() [C.WIRE_WIDTH]byte { return [C.WIRE_WIDTH]byte{} }
+`)
+	write("wire.go", `//go:build wireinject
+
+package app
+import "github.com/goforj/wire"
+func Init() [3]byte { wire.Build(New); return [3]byte{} }
+`)
+	for _, width := range []string{"3", "4", "3"} {
+		got, errs := Generate(t.Context(), root, append(env, "CGO_CFLAGS=-DWIRE_WIDTH="+width), []string{"."}, nil)
+		if len(errs) != 0 || len(got) != 1 {
+			t.Fatalf("width %s: %v, %+v", width, errs, got)
+		}
+		if width == "4" {
+			if len(got[0].Errs) != 1 || !strings.Contains(got[0].Errs[0].Error(), "no provider found for [3]byte") {
+				t.Fatalf("changed flags: %+v", got)
+			}
+		} else if len(got[0].Errs) != 0 || !bytes.Contains(got[0].Content, []byte("New()")) {
+			t.Fatalf("restored flags: %+v", got)
 		}
 	}
 }
@@ -459,14 +548,14 @@ func TestCgoInjectorDirectory(t *testing.T) {
 	write("native.go", "package app\n/* static int value(void) { return 7; } */\nimport \"C\"\nfunc Number() int { return int(C.value()) }\n")
 	write("wire.go", "//go:build wireinject\n\npackage app\nimport \"github.com/goforj/wire\"\nfunc Init() int { wire.Build(Number); return 0 }\n")
 	env := declarationCacheEnv(t)
-	for range 2 {
+	for i := range 2 {
 		var source, cached bool
 		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
 			source = source || label == "generate.loader=declarations"
 			cached = cached || label == "generate.output_cache=hit"
 		})
 		gens, errs := Generate(ctx, root, env, []string{"."}, nil)
-		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || !source || cached ||
+		if len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 || source == cached || i == 0 && cached ||
 			gens[0].OutputPath != filepath.Join(root, "wire_gen.go") || !bytes.Contains(gens[0].Content, []byte("Number()")) {
 			t.Fatalf("native injector: source=%v cached=%v errors=%v results=%+v", source, cached, errs, gens)
 		}
