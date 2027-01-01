@@ -1,14 +1,11 @@
 package loader
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"debug/buildinfo"
-	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,9 +112,9 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 	req.Env = req.commandEnv()
 	path, tool := requestCachePath(req, generator, options)
 	var c *CachedRequest[T]
-	var dec *gob.Decoder
+	var graph requestGraph
 	if req.bindings == nil {
-		c, dec = openRequest[T](path)
+		c, graph = openRequest[T](path)
 	}
 	launcher := c.usesLauncher(tool)
 	if launcher {
@@ -131,7 +128,7 @@ func discover[T any](ctx context.Context, req goListRequest, generator string, o
 			c = nil
 		}
 	}
-	if c != nil && c.inputs.LauncherDigest == req.active.digest && c.restore(dec) {
+	if c != nil && c.inputs.LauncherDigest == req.active.digest && c.restore(graph) {
 		c.reused = true
 		logTiming(ctx, "loader.discovery.cache_read.wall", start)
 		logDuration(ctx, "loader.discovery.golist.wall", 0)
@@ -309,7 +306,7 @@ func requestCachePath(req goListRequest, generator string, options any) (string,
 	}
 	roots := goToolRoots(tool, resolved)
 	data, err := json.Marshal([]any{
-		"wire-request-v27", generator, options, cachepolicy.ModeLabel(),
+		"wire-request-v28", generator, options, cachepolicy.ModeLabel(),
 		tool, resolved, roots, info.Size(), info.ModTime().UnixNano(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, build,
 		canonicalLoaderPath(req.WD), req.workspaceDir(), req.Tags, req.Patterns, req.SkipCompiled, req.sourceOnly,
@@ -356,43 +353,21 @@ func buildEnvironment(env []string) map[string]string {
 	return build
 }
 
-// openRequest verifies the cache file and reads the inputs first. A launcher
-// needs to confirm its build settings before we can reuse the saved selection.
-func openRequest[T any](path string) (*CachedRequest[T], *gob.Decoder) {
-	if path == "" {
-		return nil, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) <= sha256.Size {
-		return nil, nil
-	}
-	payload := data[:len(data)-sha256.Size]
-	digest := sha256.Sum256(payload)
-	if !bytes.Equal(data[len(payload):], digest[:]) {
-		return nil, nil
-	}
-	c := &CachedRequest[T]{path: path, snapshot: &DiscoverySnapshot{}}
-	dec := gob.NewDecoder(bytes.NewReader(payload))
-	if dec.Decode(&c.inputs) != nil {
-		return nil, nil
-	}
-	return c, dec
-}
-
-// restore leaves the package graph encoded when the output is still valid.
-// An earlier error can leave types in the cache without generated results.
-func (c *CachedRequest[T]) restore(dec *gob.Decoder) bool {
+// restore needs the package graph only when the result has to change.
+// A body edit still records the new source fingerprint and marks the old
+// declarations dirty for a subsequent change to the injector.
+func (c *CachedRequest[T]) restore(graph requestGraph) bool {
 	state := c.inputs.validate()
-	if state == rediscover || dec.Decode(&c.Results) != nil {
+	if state == rediscover {
 		return false
 	}
-	if state == unchanged && len(c.Results) > 0 {
+	if len(c.Results) > 0 && (state == unchanged || state == refresh) {
+		if state == refresh {
+			_ = c.publish(c.Results, false, graph.copy)
+		}
 		return true
 	}
-	if dec.Decode(&c.snapshot.meta) != nil || len(c.snapshot.meta) == 0 {
-		return false
-	}
-	if dec.Decode(&c.snapshot.localTypes) != nil {
+	if !graph.load(c.snapshot) {
 		return false
 	}
 	c.inputs.markChanges(c.snapshot.meta)
@@ -464,6 +439,13 @@ func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 			c.inputs.Files[i].Changed = false
 		}
 	}
+	return c.publish(results, importsOnly, func(f *os.File) (requestGraph, error) {
+		return writeGraph(f, c.snapshot.meta, declarations)
+	})
+}
+
+// publish replaces one file only after the graph and its index are complete.
+func (c *CachedRequest[T]) publish(results []T, importsOnly bool, graph func(*os.File) (requestGraph, error)) error {
 	dir := filepath.Dir(c.path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -473,15 +455,11 @@ func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	sum := sha256.New()
-	enc := gob.NewEncoder(io.MultiWriter(f, sum))
-	for _, record := range []any{c.inputs, results, c.snapshot.meta, declarations} {
-		if err := enc.Encode(record); err != nil {
-			f.Close()
-			return err
-		}
+	index, err := graph(f)
+	if err == nil {
+		err = writeIndex(f, c.inputs, results, index.digest)
 	}
-	if _, err := f.Write(sum.Sum(nil)); err != nil {
+	if err != nil {
 		f.Close()
 		return err
 	}

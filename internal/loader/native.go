@@ -163,16 +163,10 @@ func (b *nativeInputs) digest() string {
 // hashNativeInput streams large C sources such as SQLite through the same
 // buffer as the other files in the package. Keep hashMetaFiles' framing.
 func hashNativeInput(sum io.Writer, path string, buf []byte) error {
-	f, err := os.Open(path)
+	digest, err := fileDigest(path, buf)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	h := sha256.New()
-	// Hide File.WriteTo so io.CopyBuffer uses the shared scratch space.
-	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(sum, "%s\n%x\n", path, h.Sum(nil))
+	_, err = fmt.Fprintf(sum, "%s\n%x\n", path, digest)
 	return err
 }

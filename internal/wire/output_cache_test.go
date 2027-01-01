@@ -84,7 +84,7 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 			t.Fatalf("cached output differs from regeneration:\n%s\nwant:\n%s", got, want)
 		}
 	}
-	generate(env)
+	initial := generate(env)
 	writeImportBenchDepFile(t, filepath.Dir(wd), 0, "body")
 	check(true)
 	entries, err := filepath.Glob(filepath.Join(dir, "output-cache", "*.gob"))
@@ -95,7 +95,12 @@ func TestGenerateDependencyBodyEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data[len(data)/2] ^= 1
+	// Corrupt the actual output regardless of where it sits in the entry.
+	offset := bytes.LastIndex(data, initial)
+	if offset < 0 || len(initial) == 0 {
+		t.Fatal("missing generated source in the cache")
+	}
+	data[offset] ^= 1
 	if err := os.WriteFile(entries[0], data, 0600); err != nil {
 		t.Fatal(err)
 	}

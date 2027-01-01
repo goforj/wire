@@ -420,24 +420,38 @@ func (d *DiscoverySnapshot) matchesImports(m *packageMeta) bool {
 	return slices.Equal(slices.Sorted(maps.Keys(imports)), m.Imports)
 }
 
-// checkSources reads each file once. More than four concurrent directory
-// scans increased filesystem contention on large local projects.
+// checkSources limits parallelism to avoid filesystem contention. On a hit,
+// each worker can verify every unchanged file with one scratch buffer.
 func (in *discoveryInputs) checkSources(checkDirs bool) cacheState {
 	workers := min(runtime.GOMAXPROCS(0), 4)
 	states := make([]cacheState, workers)
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Go(func() {
+			var buf []byte
 			if checkDirs {
 				for i := w; i < len(in.Dirs); i += workers {
 					if !matchesDiscoveryDir(&in.Dirs[i]) {
 						return
 					}
 				}
+				buf = make([]byte, 32<<10)
 			}
 			state := unchanged
 			for i := w; i < len(in.Files); i += workers {
-				state = min(state, in.Files[i].check())
+				f := &in.Files[i]
+				if checkDirs {
+					sum, err := fileDigest(f.Path, buf)
+					if err != nil {
+						return
+					}
+					if f.Content == string(sum) {
+						f.source = nil
+						continue
+					}
+				}
+				// On an edit, fingerprint the exact bytes kept for the checker.
+				state = min(state, f.check())
 				if state == rediscover {
 					return
 				}
@@ -447,6 +461,22 @@ func (in *discoveryInputs) checkSources(checkDirs bool) cacheState {
 	}
 	wg.Wait()
 	return slices.Min(states)
+}
+
+// fileDigest streams large Go and native inputs without allocating their size
+// on every validation pass.
+func fileDigest(path string, buf []byte) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	// Hide File.WriteTo so io.CopyBuffer uses the shared scratch space.
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
 }
 
 // check distinguishes changes to Go's file selection, generated output, and

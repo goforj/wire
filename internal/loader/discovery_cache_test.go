@@ -17,8 +17,8 @@ import (
 
 // readRequest tests cache validation without invoking the Go launcher.
 func readRequest[T any](path string) *CachedRequest[T] {
-	c, dec := openRequest[T](path)
-	if c == nil || !c.restore(dec) {
+	c, graph := openRequest[T](path)
+	if c == nil || !c.restore(graph) {
 		return nil
 	}
 	return c
@@ -1249,11 +1249,9 @@ func TestIncompleteRequest(t *testing.T) {
 	if hit == nil || !slices.Equal(hit.Results, []string{"ok"}) || !hit.inputs.RecheckBodies {
 		t.Fatal("missing output from successful targeted generation")
 	}
-	_, dec := openRequest[string](file)
-	var results []string
-	var meta map[string]*packageMeta
-	var saved declarationBundle
-	if dec.Decode(&results) != nil || dec.Decode(&meta) != nil || dec.Decode(&saved) != nil || meta["app"] == nil || len(saved.Paths)+len(saved.Data) != 0 {
+	_, graph := openRequest[string](file)
+	var saved DiscoverySnapshot
+	if !graph.load(&saved) || saved.meta["app"] == nil || len(saved.localTypes.Paths)+len(saved.localTypes.Data) != 0 {
 		t.Fatal("incomplete request published local types or lost the file selection")
 	}
 }
