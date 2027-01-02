@@ -87,7 +87,9 @@ Adding a `vendor` directory can change which packages Go selects before `vendor/
 | A file added an import already used by a sibling file | Verify the package's imports and check the edited code using the existing graph. |
 | A file joined or left a package, a package gained or lost an import, a build constraint or module changed, or a package symlink points elsewhere | Select files again and resolve the new imports. |
 
-When only an imported function body changes, Wire can refresh the index and copy the encoded graph without decoding it. It marks the changed package so a later type check cannot reuse stale types. A declaration change invalidates the saved types for that package and every package that imports it, directly or indirectly. If you rename a provider in one package and then edit a second package, the next run still uses the renamed provider.
+Suppose you edit the body of an imported provider and run Wire. Wire can reuse the output and record the edit in the index without decoding the package graph. If you then rename the injector, Wire checks the edited package again. When the check succeeds and the declarations still match, Wire can reuse the types of packages that import it.
+
+A signature change also affects the packages that import the provider, directly or indirectly. Wire checks those packages again. If the edited package fails its check or changes again while Wire reads it, Wire rechecks the local import chain.
 
 With a direct Go installation or a link to a standard SDK, an unchanged request can skip starting Go. Wire checks the executable's path, link destination, size, and modification time. It also checks the `pkg/tool` directories Go uses to locate the SDK. Adding or removing one can switch SDKs without changing the executable.
 

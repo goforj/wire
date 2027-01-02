@@ -1474,6 +1474,111 @@ func Init(ctx context.Context) lib.Box[lib.Stamp] { wire.Build(relay.Set, Now); 
 	checkDeclarationEdit(t, root, env, "./app", "Deadline", "1", "")
 }
 
+// TestBodyEditBeforeInjectorEdit keeps one identity for a named type shared
+// by the edited package, its cached importer and the injector.
+func TestBodyEditBeforeInjectorEdit(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	const model = `package model
+import "time"
+type Key int
+func New() Key { return Key(time.Now().Unix()) }
+`
+	const injector = `//go:build wireinject
+
+package app
+import ("example.com/di/model"; "example.com/di/view"; "github.com/goforj/wire")
+func Init() string { wire.Build(model.New, view.Render); return "" }
+`
+	write("model/model.go", model)
+	write("view/view.go", "package view\nimport \"example.com/di/model\"\nfunc Render(k model.Key) string { return \"\" }\n")
+	check := func(name, reused, want string) {
+		t.Helper()
+		write("app/wire.go", strings.Replace(injector, "Init", name, 1))
+		checkDeclarationEdit(t, root, env, "./app", name, reused, want)
+	}
+	check("Init", "", "")
+	check("Before", "2", "")
+	for _, edit := range []string{"UnixMilli", "UnixNano"} {
+		write("model/model.go", strings.Replace(model, "Unix", edit, 1))
+		var hit bool
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			hit = hit || label == "generate.output_cache=hit"
+		})
+		if _, errs := Generate(ctx, root, env, []string{"./app"}, nil); !hit || len(errs) != 0 {
+			t.Fatalf("body edit %s: hit=%t errors=%v", edit, hit, errs)
+		}
+	}
+	check("After", "1", "")
+	check("Next", "2", "")
+	// Removing the only use of time puts a diagnostic on the import,
+	// outside the edited function. A saved signature cannot detect it.
+	write("model/model.go", strings.Replace(model, "Key(time.Now().Unix())", "1", 1))
+	check("Unused", "", "imported and not used")
+	write("model/model.go", model)
+	check("Fixed", "1", "")
+	write("model/model.go", strings.Replace(model, "New()", "New(enabled bool)", 1))
+	check("Changed", "", "no provider found for bool")
+}
+
+// TestBodyEditDuringSave changes a pending body into a new signature after
+// cache validation. The checker must not pair it with the old importers.
+func TestBodyEditDuringSave(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	const injector = `//go:build wireinject
+
+package app
+import ("example.com/di/model"; "github.com/goforj/wire")
+func Init() int { wire.Build(model.New); return 0 }
+`
+	write("wire.go", injector)
+	patterns := []string{"."}
+	for _, body := range []string{"1", "2"} {
+		write("model/model.go", "package model\nfunc New() int { return "+body+" }\n")
+		if gens, errs := Generate(t.Context(), root, env, patterns, nil); len(errs) != 0 || len(gens) != 1 || len(gens[0].Errs) != 0 {
+			t.Fatalf("seed: %v, %+v", errs, gens)
+		}
+	}
+	write("wire.go", strings.Replace(injector, "Init", "Next", 1))
+	saved := false
+	ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+		if !saved && label == "loader.discovery.cache_read.wall" {
+			saved = true
+			write("model/model.go", "package model\nfunc New() string { return \"\" }\n")
+		}
+	})
+	gens, errs := Generate(ctx, root, env, patterns, nil)
+	for _, gen := range gens {
+		errs = append(errs, gen.Errs...)
+	}
+	if !saved || !strings.Contains(fmt.Sprint(errs), "no provider found for int") {
+		t.Fatalf("save during generation: saved=%v, errors=%v", saved, errs)
+	}
+}
+
+// TestBodyEditDiagnosticPositions checks that a moved provider still points
+// to its current declaration after reusing checked imports.
+func TestBodyEditDiagnosticPositions(t *testing.T) {
+	root, write := declarationFixture(t)
+	env := declarationCacheEnv(t)
+	const injector = `//go:build wireinject
+
+package app
+import ("example.com/di/model"; "github.com/goforj/wire")
+func Init() int { wire.Build(model.New, wire.Value("ok")); return 0 }
+`
+	const dep = "package model\nfunc pad() int { return 1 }\nfunc New(s string) int {return len(s)}\n"
+	write("model/model.go", dep)
+	write("wire.go", injector)
+	checkDeclarationEdit(t, root, env, ".", "Init", "", "")
+	write("model/model.go", strings.Replace(dep, "return 1", "\n\nreturn 2", 1))
+	write("wire.go", strings.Replace(injector, "Init", "Next", 1))
+	checkDeclarationEdit(t, root, env, ".", "Next", "", "")
+	write("wire.go", strings.Replace(injector, `, wire.Value("ok")`, "", 1))
+	checkDeclarationEdit(t, root, env, ".", "Init", "1", "model.go:5:6")
+}
+
 // TestDeclarationCachedImporters checks that editing a method invalidates all
 // aliases that reach it. Unrelated packages remain available for both patterns.
 func TestDeclarationCachedImporters(t *testing.T) {

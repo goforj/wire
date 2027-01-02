@@ -156,3 +156,45 @@ func TestConcurrentRequestPublication(t *testing.T) {
 		t.Fatal("no usable final request")
 	}
 }
+
+// TestPendingBodyChanges keeps a declaration edit pending across later body
+// edits, including edits in a second file in the same package.
+func TestPendingBodyChanges(t *testing.T) {
+	dir := t.TempDir()
+	entry := sourceInput{Path: filepath.Join(dir, "dep.go"), Role: dependency}
+	edit := func(signature, body string) {
+		t.Helper()
+		writeTestFile(t, entry.Path, "package dep\nfunc New() "+signature+" { return "+body+" }\n")
+		if entry.check() == rediscover {
+			t.Fatal("unexpected change to the package selection")
+		}
+	}
+	edit("int", "1")
+	edit("int", "2")
+	if !entry.Changed || !entry.BodyOnly {
+		t.Fatal("expected a pending body check")
+	}
+	meta := map[string]*packageMeta{"dep": {Dir: dir}}
+	check := func(in discoveryInputs, generated, onlyBody bool) {
+		t.Helper()
+		in.markChanges(meta, generated)
+		if m := meta["dep"]; m.bodyChanged != onlyBody || m.sourceChanged == onlyBody {
+			t.Fatalf("body=%t, declarations=%t, want body only=%t", m.bodyChanged, m.sourceChanged, onlyBody)
+		}
+	}
+	in := discoveryInputs{Files: []sourceInput{entry}}
+	check(in, true, true)
+	check(in, false, false)
+	in.Bindings = &nativeInputs{}
+	check(in, true, false)
+	in.Bindings = nil
+	in.Files = append(in.Files, sourceInput{Path: filepath.Join(dir, "other.go"), Changed: true})
+	check(in, true, false)
+	slices.Reverse(in.Files)
+	check(in, true, false)
+	edit("bool", "true")
+	edit("bool", "false")
+	if !entry.Changed || entry.BodyOnly {
+		t.Fatal("a later body edit hid the pending signature change")
+	}
+}

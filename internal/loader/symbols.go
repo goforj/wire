@@ -204,6 +204,34 @@ type declarationBundle struct {
 	Data  []byte
 }
 
+// recheckBodies checks edited packages for errors such as an unused import.
+// Each check borrows its imports but keeps its own types separate. Replacing
+// a named type would break its identity in the cached importers.
+func (l *customTypedGraphLoader) recheckBodies(checked map[string]bool) (int, bool) {
+	var count int
+	for path := range checked {
+		m := l.meta[path]
+		if !m.bodyChanged {
+			continue
+		}
+		w := *l
+		w.source = map[string]bool{path: true}
+		w.packages = make(map[string]*packages.Package)
+		w.typesPkgs = make(map[string]*types.Package, len(m.Imports))
+		for _, dep := range m.Imports {
+			w.typesPkgs[dep] = l.typesPkgs[dep]
+		}
+		pkg, err := w.loadPackage(path)
+		l.stats = w.stats
+		// A save between validation and parsing may have changed the signature.
+		if err != nil || pkg.IllTyped || pkg.TypesInfo != nil || l.discovery.stale.Load() {
+			return 0, false
+		}
+		count++
+	}
+	return count, true
+}
+
 // useDeclarations checks fresh imports once. On edits, the importer shares
 // identities with the local declarations restored from the same request.
 func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
@@ -229,18 +257,38 @@ func (l *customTypedGraphLoader) useDeclarations(req PackageLoadRequest) error {
 		return err
 	}
 	l.source = source
-	if checked != nil {
-		if err := l.restoreDeclarations(d.localTypes, checked); err != nil {
-			d.localTypes = declarationBundle{}
-			return err
+	if checked == nil {
+		return nil
+	}
+	if err := l.restoreDeclarations(d.localTypes, checked); err != nil {
+		d.localTypes = declarationBundle{}
+		return err
+	}
+	rechecked, ok := l.recheckBodies(checked)
+	if !ok {
+		// Rebuild the local import chain to report the original error.
+		// The cached external declarations are still valid.
+		clear(l.typesPkgs)
+		d.localTypes = declarationBundle{}
+		l.reusable = make(map[string]*types.Package)
+		l.source, err = sourcePackages(l.meta, l.workspace, req.SourcePackages, nil)
+		return err
+	}
+	if reused := len(checked) - rechecked; reused > 0 {
+		logInt(l.ctx, "loader.declarations.reused", reused)
+	}
+	if len(checked) == len(d.localTypes.Paths) {
+		if rechecked > 0 {
+			d.typesUpdated = true
 		}
-		// Merge the untouched packages with their rechecked neighbors.
-		// A request for source positions alone does not change the types.
-		if len(checked) < len(d.localTypes.Paths) && len(req.SourcePackages) == 0 {
-			l.reusable = make(map[string]*types.Package, len(d.localTypes.Paths))
-			for path := range checked {
-				l.reusable[path] = l.typesPkgs[path]
-			}
+		return nil
+	}
+	// Merge the untouched packages with their rechecked neighbors.
+	// A request for source positions alone does not change the types.
+	if len(req.SourcePackages) == 0 {
+		l.reusable = make(map[string]*types.Package, len(d.localTypes.Paths))
+		for path := range checked {
+			l.reusable[path] = l.typesPkgs[path]
 		}
 	}
 	return nil
@@ -260,8 +308,11 @@ func hasDeclarations(meta map[string]*packageMeta) bool {
 // remaining source files. For example, a local alias of time.Time must point
 // at exactly the same type as a direct import of time by the injector.
 func (l *customTypedGraphLoader) restoreDeclarations(saved declarationBundle, checked map[string]bool) error {
-	for path := range l.source {
-		for _, dep := range l.meta[path].Imports {
+	for path, m := range l.meta {
+		if !l.source[path] && !m.bodyChanged {
+			continue
+		}
+		for _, dep := range m.Imports {
 			if l.source[dep] || checked[dep] || dep == "unsafe" {
 				continue
 			}
@@ -290,9 +341,6 @@ func (l *customTypedGraphLoader) restoreDeclarations(saved declarationBundle, ch
 	for path := range l.source {
 		delete(l.typesPkgs, path)
 		delete(checked, path)
-	}
-	if len(checked) > 0 {
-		logInt(l.ctx, "loader.declarations.reused", len(checked))
 	}
 	return nil
 }

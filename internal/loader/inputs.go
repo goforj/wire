@@ -73,7 +73,7 @@ const (
 type sourceInput struct {
 	Path                                   string
 	Role                                   sourceRole
-	Changed                                bool
+	Changed, BodyOnly                      bool
 	Content, Header, Imports, Declarations string
 	// New and modified inputs can be parsed directly from the checked bytes.
 	// Unchanged hits need only the fingerprint, even for large generated files.
@@ -347,17 +347,20 @@ func (in *discoveryInputs) validate() cacheState {
 	return state
 }
 
-// markChanges remembers all edits since the last declaration bundle. A second
-// edit elsewhere must not resurrect an older declaration from the first file.
-func (in *discoveryInputs) markChanges(meta map[string]*packageMeta) {
-	dirs := make(map[string]bool)
+// markChanges lets a successful generation recheck a dependency by itself
+// only when every edit in that package preserved its declarations.
+func (in *discoveryInputs) markChanges(meta map[string]*packageMeta, generated bool) {
+	declChanged := make(map[string]bool)
 	for _, file := range in.Files {
 		if file.Changed {
-			dirs[filepath.Dir(file.Path)] = true
+			dir := filepath.Dir(file.Path)
+			declChanged[dir] = declChanged[dir] || !file.BodyOnly
 		}
 	}
 	for _, m := range meta {
-		m.sourceChanged = dirs[m.Dir]
+		declarations, edited := declChanged[m.Dir]
+		m.bodyChanged = edited && !declarations && generated && in.Bindings == nil
+		m.sourceChanged = edited && !m.bodyChanged
 	}
 }
 
@@ -533,6 +536,8 @@ func (f *sourceInput) check() cacheState {
 	}
 	state := refresh
 	if f.Role != ignored {
+		// A later body edit must never hide an earlier signature change.
+		f.BodyOnly = f.Role == dependency && f.Declarations == decls && (!f.Changed || f.BodyOnly)
 		f.Changed = f.Changed || f.Content != ""
 		if f.Declarations != decls {
 			state = regenerate

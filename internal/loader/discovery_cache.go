@@ -370,7 +370,7 @@ func (c *CachedRequest[T]) restore(graph requestGraph) bool {
 	if !graph.load(c.snapshot) {
 		return false
 	}
-	c.inputs.markChanges(c.snapshot.meta)
+	c.inputs.markChanges(c.snapshot.meta, len(c.Results) > 0)
 	switch state {
 	case checkImports:
 		if !c.sameImports() {
@@ -433,10 +433,11 @@ func (c *CachedRequest[T]) store(results []T, importsOnly bool) error {
 		declarations = declarationBundle{}
 	}
 	if c.snapshot.typesUpdated {
-		// Only a replacement bundle incorporates the edits. Refreshing file
-		// fingerprints alone must never revive a previously invalidated type.
+		// Clear pending edits only after checking them. A fingerprint
+		// refresh alone says nothing about errors in the new bodies.
 		for i := range c.inputs.Files {
 			c.inputs.Files[i].Changed = false
+			c.inputs.Files[i].BodyOnly = false
 		}
 	}
 	return c.publish(results, importsOnly, func(f *os.File) (requestGraph, error) {
