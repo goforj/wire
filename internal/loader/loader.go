@@ -150,8 +150,10 @@ func missingImportHint(dep *packages.Package, roots []*packages.Package) string 
 		if m == nil || !m.Main || m.Dir == "" || !hasModulePrefix(dep.PkgPath, m.Path) {
 			continue
 		}
-		dir := filepath.Join(m.Dir, filepath.FromSlash(strings.TrimPrefix(dep.PkgPath, m.Path)))
-		if detectModuleRoot(dir) == canonicalLoaderPath(m.Dir) {
+		// Resolve the existing module first. EvalSymlinks cannot resolve a missing package.
+		rootDir := canonicalLoaderPath(m.Dir)
+		dir := filepath.Join(rootDir, filepath.FromSlash(strings.TrimPrefix(dep.PkgPath, m.Path)))
+		if detectModuleRoot(dir) == rootDir {
 			return fmt.Sprintf("package %s is missing. Check the import path. If the package is generated, run its generator before Wire.", dep.PkgPath)
 		}
 	}
