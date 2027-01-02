@@ -400,7 +400,7 @@ func (g *moduleGraph) walkImports(ctx context.Context, selectFiles func(*package
 // scanPackages bounds concurrent filesystem work for both discovery and
 // verification. Workers only read the graph until the whole batch finishes.
 func scanPackages(ctx context.Context, batch []*packageMeta, scan func(*packageMeta) error) error {
-	n := min(len(batch), runtime.GOMAXPROCS(0), 8)
+	n := min(len(batch), runtime.GOMAXPROCS(0), 4)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
