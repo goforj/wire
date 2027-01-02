@@ -42,15 +42,22 @@ func (v diagnosticView) style(code, s string) string {
 
 // location preserves the line and column suffix used by editor terminals.
 func (v diagnosticView) location(pos string) string {
-	if pos == "" {
-		return ""
-	}
 	last := strings.LastIndexByte(pos, ':')
-	if last > 0 {
-		if i := strings.LastIndexByte(pos[:last], ':'); i > 0 {
-			if rel, err := filepath.Rel(v.dir, pos[:i]); err == nil && filepath.IsLocal(rel) {
-				return rel + pos[i:]
-			}
+	if last <= 0 {
+		return pos
+	}
+	i := strings.LastIndexByte(pos[:last], ':')
+	if i <= 0 {
+		return pos
+	}
+	rel, err := filepath.Rel(v.dir, pos[:i])
+	if err == nil && filepath.IsLocal(rel) {
+		return rel + pos[i:]
+	}
+	// Go can resolve a symlink in the working directory before reporting a file.
+	if dir, err := filepath.EvalSymlinks(v.dir); err == nil && dir != v.dir {
+		if rel, err := filepath.Rel(dir, pos[:i]); err == nil && filepath.IsLocal(rel) {
+			return rel + pos[i:]
 		}
 	}
 	return pos

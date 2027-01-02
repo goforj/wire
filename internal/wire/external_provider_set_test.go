@@ -17,15 +17,17 @@ package wire
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
+// TestGenerateWarmArtifactsExternalProviderSet needs both the expression
+// behind a downloaded provider set and the types shared with its importers.
 func TestGenerateWarmArtifactsExternalProviderSet(t *testing.T) {
 	root := t.TempDir()
 	proxyDir := t.TempDir()
@@ -132,8 +134,22 @@ func Init() string { wire.Build(bundle.Set, adapter.Use); return "" }
 		t.Fatalf("go mod tidy: %v\n%s", err, out)
 	}
 
-	for attempt := 1; attempt <= 2; attempt++ {
-		gens, errs := Generate(context.Background(), appDir, env, []string{"."}, &GenerateOptions{})
+	env = append(env, "WIRE_LOADER_MODE=auto", "GOPROXY=off")
+	for attempt, cache := range []string{"0", "1", "1"} {
+		if attempt == 2 {
+			path := filepath.Join(appDir, "wire.go")
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestSourceFile(t, path, strings.Replace(string(src), "func Init()", "func Updated()", 1))
+		}
+		var source, legacy bool
+		ctx := WithTiming(t.Context(), func(label string, _ time.Duration) {
+			source = source || label == "generate.loader=declarations"
+			legacy = legacy || label == "generate.load"
+		})
+		gens, errs := Generate(ctx, appDir, append(env, "WIRE_OUTPUT_CACHE="+cache), []string{"."}, nil)
 		if len(errs) != 0 {
 			t.Fatalf("attempt %d: Generate errors = %v", attempt, errs)
 		}
@@ -145,6 +161,10 @@ func Init() string { wire.Build(bundle.Set, adapter.Use); return "" }
 		}
 		if !bytes.Contains(gens[0].Content, []byte("adapter.Use")) {
 			t.Fatalf("attempt %d: generated content missing adapter.Use:\n%s", attempt, gens[0].Content)
+		}
+		if legacy || !source || !bytes.Contains(gens[0].Content, []byte("extdep.NewThing()")) ||
+			attempt == 2 && !bytes.Contains(gens[0].Content, []byte("func Updated()")) {
+			t.Fatalf("attempt %d: source=%v legacy=%v\n%s", attempt, source, legacy, gens[0].Content)
 		}
 	}
 }

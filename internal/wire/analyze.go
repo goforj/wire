@@ -94,6 +94,22 @@ type call struct {
 	ptrToField bool
 }
 
+// inaccessibleName checks the call emitted in the injector package. An
+// exported variable or provider set can hide a private function or receiver.
+func (p *Provider) inaccessibleName(from string) string {
+	if p.Pkg != nil && p.Pkg.Path() != from {
+		for name := range strings.SplitSeq(p.Name, ".") {
+			if !token.IsExported(name) {
+				return name
+			}
+		}
+	}
+	if name := p.privateReceiver; name != nil && name.Pkg().Path() != from {
+		return name.Name()
+	}
+	return ""
+}
+
 // solve finds the sequence of calls required to produce an output type
 // with an optional set of provided inputs.
 func solve(fset *token.FileSet, out types.Type, given *types.Tuple, set *ProviderSet) ([]call, []error) {
@@ -150,12 +166,12 @@ dfs:
 						step.Display = pv.Provider().Pkg.Name() + "." + pv.Provider().Name
 					}
 					step.Provider = pv.Provider().Name
-					step.Position = fset.Position(pv.Provider().Pos).String()
+					step.Position = missing.providerPosition(pv.Provider().Pkg, fset.Position(pv.Provider().Pos))
 				} else if pv.IsField() {
 					field := pv.Field()
 					step.Display = "wire.FieldsOf"
 					step.Field = shortType(field.Parent) + "." + field.Name
-					step.Position = fset.Position(field.Pos).String()
+					step.Position = missing.providerPosition(field.Pkg, fset.Position(field.Pos))
 				}
 				missing.Chain = append(missing.Chain, step)
 			}
@@ -181,6 +197,12 @@ dfs:
 			// Continue, already added to stk.
 		case pv.IsProvider():
 			p := pv.Provider()
+			if name := p.inaccessibleName(set.PkgPath); name != "" {
+				err := fmt.Errorf("provider %s uses unexported identifier %s", p.Name, name)
+				ec.add(providerError(fset.Position(p.Pos), p.Pkg, err))
+				index.Set(curr.t, errAbort)
+				continue
+			}
 			// Ensure that all argument types have been visited. If not, push them
 			// on the stack in reverse order so that calls are added in argument
 			// order.
@@ -437,6 +459,9 @@ func buildProviderMap(fset *token.FileSet, hasher typeutil.Hasher, set *Provider
 			continue
 		}
 		concrete := providerMap.At(b.Provided)
+		if concrete == nil && b.alternate != nil {
+			concrete = providerMap.At(b.alternate)
+		}
 		if concrete == nil {
 			setName := set.VarName
 			if setName == "" {
@@ -529,11 +554,11 @@ func cycleError(fset *token.FileSet, providerMap *typeutil.Map, path []types.Typ
 		t := providerMap.At(typ).(*ProvidedType)
 		if t.IsProvider() {
 			p := t.Provider()
-			issue.Steps = append(issue.Steps, GraphStep{Name: p.Pkg.Name() + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			issue.Steps = append(issue.Steps, GraphStep{Name: p.Pkg.Name() + "." + p.Name, Position: issue.providerPosition(p.Pkg, fset.Position(p.Pos))})
 			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Pkg.Path(), p.Name)
 		} else {
 			p := t.Field()
-			issue.Steps = append(issue.Steps, GraphStep{Name: shortType(p.Parent) + "." + p.Name, Position: fset.Position(p.Pos).String()})
+			issue.Steps = append(issue.Steps, GraphStep{Name: shortType(p.Parent) + "." + p.Name, Position: issue.providerPosition(p.Pkg, fset.Position(p.Pos))})
 			fmt.Fprintf(sb, "%s (%s.%s) ->\n", types.TypeString(typ, nil), p.Parent, p.Name)
 		}
 	}
@@ -552,10 +577,11 @@ func bindingConflictError(fset *token.FileSet, typ types.Type, set *ProviderSet,
 	fmt.Fprintf(sb, "multiple bindings for %s\n", types.TypeString(typ, nil))
 	fmt.Fprintf(sb, "current:\n<- %s\n", strings.Join(cur.trace(fset, typ), "\n<- "))
 	fmt.Fprintf(sb, "previous:\n<- %s", strings.Join(prev.trace(fset, typ), "\n<- "))
-	return notePosition(fset.Position(set.Pos), &GraphError{
+	issue := &GraphError{
 		message: sb.String(), Title: "Multiple bindings", Subject: shortType(typ),
 		Position: fset.Position(set.Pos).String(),
-		Steps:    []GraphStep{bindingStep(fset, typ, prev), bindingStep(fset, typ, cur)},
 		Hint:     "Keep only one binding for this type in the injector graph.",
-	})
+	}
+	issue.Steps = []GraphStep{issue.bindingStep(fset, typ, prev), issue.bindingStep(fset, typ, cur)}
+	return notePosition(fset.Position(set.Pos), issue)
 }

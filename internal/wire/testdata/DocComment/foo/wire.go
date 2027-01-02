@@ -22,11 +22,14 @@ import (
 )
 
 /* blockComment returns Foo and has a /*- style doc comment */
+//go:generate wire
 func blockComment() *Foo {
 	panic(wire.Build(wire.Struct(new(Foo))))
 }
 
 // lineComment returns Bar and has a //- style doc comment
+//
+//go:generate	wire ./wire.go
 func lineComment() *Bar {
 	panic(wire.Build(wire.Struct(new(Bar))))
 }

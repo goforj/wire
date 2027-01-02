@@ -286,8 +286,8 @@ the `-generate_command` flag, and any build tags to the command you supply. If
 you use a wrapper script, make sure it forwards those arguments. Quoting and
 environment variables follow `go generate` rules; shell operators aren't supported.
 
-Without the flag, Wire generates its usual `go run -mod=mod` directive. Run
-`wire gen` without the flag to switch back to that default.
+Run `wire gen` without the flag to restore the default. Injectors that import
+`github.com/goforj/wire` use `go run -mod=mod github.com/goforj/wire/cmd/wire`.
 
 ## Moving from Google Wire
 
@@ -299,14 +299,18 @@ imports Google Wire, keep that dependency in your `go.mod`. You don't need a
 Install the fork, then run it in your application's module:
 
 ```sh
-go install github.com/goforj/wire/cmd/wire@v1.3.0
+go install github.com/goforj/wire/cmd/wire@latest
 wire gen ./...
 ```
 
-Review and commit the regenerated files. Their `//go:generate` command now points
-to `github.com/goforj/wire/cmd/wire`, so you'll see a diff even if your providers
-haven't changed. To pin the generator version or use it in a `go.work` workspace,
-follow [Pinning Wire in your project](#pinning-wire-in-your-project).
+Review and commit the regenerated files. For injectors that import Google Wire,
+the new `//go:generate` command pins the GoForj Wire version you installed.
+This lets `go generate` run the same generator without adding GoForj Wire to
+your application's `go.mod`. Run `wire gen` again after upgrading the generator
+to update the pin.
+
+If you build Wire from a local checkout, the directive uses `wire` from your
+`PATH`. To choose a different command, see [Pinning Wire in your project](#pinning-wire-in-your-project).
 
 New projects can import `github.com/goforj/wire` directly. Its module and generator
 require Go 1.25. The generated initialization code has no runtime dependency on

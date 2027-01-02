@@ -97,6 +97,29 @@ func TestGraphDiagnostic(t *testing.T) {
 	}
 }
 
+// TestLinkedDiagnosticPath covers a shell working directory like /tmp on
+// macOS when the selected source uses its physical path.
+func TestLinkedDiagnosticPath(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "app")
+	if err := os.Symlink(root, link); err != nil {
+		t.Skip(err)
+	}
+	view := diagnosticView{dir: link}
+	for _, dir := range []string{root, link} {
+		if got := view.location(filepath.Join(dir, "wire.go") + ":8:2"); got != "wire.go:8:2" {
+			t.Errorf("location for %s = %q", dir, got)
+		}
+	}
+	other := filepath.Join(filepath.Dir(root), "other.go") + ":1:1"
+	if got := view.location(other); got != other {
+		t.Errorf("external path changed to %q", got)
+	}
+}
+
 // TestMissingFieldParent keeps the field declaration visible when no constructor consumes the missing type.
 func TestMissingFieldParent(t *testing.T) {
 	dir, err := os.Getwd()

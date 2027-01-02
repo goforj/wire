@@ -19,6 +19,7 @@ package wire
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -26,6 +27,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,6 +36,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/goforj/wire/internal/loader"
 
 	"golang.org/x/tools/go/ast/astutil"
 	"golang.org/x/tools/go/packages"
@@ -85,7 +89,7 @@ type GenerateOptions struct {
 	PrefixOutputFile string
 	Tags             string
 	// GenerateCommand overrides the command prefix in the go:generate directive.
-	// An empty value retains the default go run invocation.
+	// An empty value selects the default for the injector's Wire import.
 	GenerateCommand string
 }
 
@@ -108,20 +112,144 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 	if err := validateGenerateCommand(opts.GenerateCommand); err != nil {
 		return nil, []error{err}
 	}
-	cacheCandidates, cached, discovery, ok := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
-	if ok {
-		return cached, nil
+	cache := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Generating: true}
+	if cache != nil {
+		if len(cache.Results) > 0 {
+			return cache.Results, nil
+		}
+		req.Discovery = cache.Discovery()
 	}
-	loadStart := time.Now()
-	pkgs, errs := load(ctx, wd, env, opts.Tags, patterns, discovery)
-	logTiming(ctx, "generate.load", loadStart)
-	if len(errs) > 0 {
-		return nil, errs
+	req.FreshDiscovery = cache == nil
+	for {
+		start := time.Now()
+		pkgs, errs := load(ctx, &req)
+		auto := req.LoaderMode == loader.ModeAuto
+		if !auto {
+			logTiming(ctx, "generate.load", start)
+		}
+		if len(errs) > 0 {
+			if auto && pkgs != nil {
+				debugf(ctx, "generate.diagnostics=declarations")
+				cacheGeneration(ctx, cache, opts, nil)
+			}
+			return nil, errs
+		}
+		results := generatePackages(ctx, pkgs, patterns, opts)
+		if auto && completeInjectors(results) {
+			debugf(ctx, "generate.loader=declarations")
+		} else if auto {
+			debugf(ctx, "generate.diagnostics=declarations")
+			paths := make(map[string]bool)
+			for _, result := range results {
+				maps.Copy(paths, diagnosticSources(result.Errs))
+			}
+			if requestSources(&req, paths) {
+				continue
+			}
+		}
+		cacheGeneration(ctx, cache, opts, results)
+		return results, nil
 	}
+}
+
+// privateImports finds packages that need another check to distinguish a
+// private name from a typo. The exported API already covers public names.
+func privateImports(pkg *packages.Package) map[string]bool {
+	names := make(map[string][]string)
+	for _, file := range pkg.Syntax {
+		for node := range ast.Preorder(file) {
+			sel, ok := node.(*ast.SelectorExpr)
+			if !ok || sel.Sel.IsExported() || pkg.TypesInfo.Uses[sel.Sel] != nil {
+				continue
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if name, ok := pkg.TypesInfo.Uses[id].(*types.PkgName); ok {
+				path := name.Imported().Path()
+				names[path] = append(names[path], sel.Sel.Name)
+			}
+		}
+	}
+	paths := make(map[string]bool)
+	for path, selectors := range names {
+		// Check the scope directly instead of scanning the same files for each name.
+		if len(selectors) > 1 || mayDeclare(pkg.Imports[path], selectors[0]) {
+			paths[path] = true
+		}
+	}
+	return paths
+}
+
+// mayDeclare rules out a misspelling without loading the package graph.
+// Go identifiers appear literally in source. A match in a comment or string
+// only costs another check, and unreadable files require the same retry.
+func mayDeclare(pkg *packages.Package, name string) bool {
+	if pkg == nil || len(pkg.GoFiles) == 0 {
+		return true
+	}
+	for _, path := range pkg.GoFiles {
+		src, err := os.ReadFile(path)
+		if err != nil || bytes.Contains(src, []byte(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// diagnosticSources collects every recoverable source location, even when
+// another injector in the same package has an unrelated error.
+func diagnosticSources(errs []error) map[string]bool {
+	paths := make(map[string]bool)
+	for _, err := range errs {
+		var issue interface{ requiredSources() []string }
+		if !errors.As(err, &issue) {
+			continue
+		}
+		for _, path := range issue.requiredSources() {
+			if path != "" {
+				paths[path] = true
+			}
+		}
+	}
+	return paths
+}
+
+// completeInjectors rejects partial and empty output so neither can enter the cache.
+func completeInjectors(results []GenerateResult) bool {
+	hasContent := false
+	for _, result := range results {
+		hasContent = hasContent || len(result.Content) > 0
+		if len(result.Errs) != 0 {
+			return false
+		}
+	}
+	return hasContent
+}
+
+// wildcardOnly keeps explicit requests strict when a directory has only tests.
+func wildcardOnly(patterns []string) bool {
+	for _, pattern := range patterns {
+		if !strings.Contains(pattern, "...") {
+			return false
+		}
+	}
+	return len(patterns) > 0
+}
+
+// generatePackages shares the solver and renderer between both loading paths.
+func generatePackages(ctx context.Context, pkgs []*packages.Package, patterns []string, opts *GenerateOptions) []GenerateResult {
 	generated := make([]GenerateResult, len(pkgs))
 	for i, pkg := range pkgs {
 		pkgStart := time.Now()
 		generated[i].PkgPath = pkg.PkgPath
+		// Go includes test-only packages in ./... even though they have no
+		// source from which Wire could generate an injector.
+		if len(pkg.GoFiles) == 0 && pkg.Name != "" && wildcardOnly(patterns) {
+			continue
+		}
 		dirStart := time.Now()
 		outDir, err := detectOutputDir(pkg.GoFiles)
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".output_dir", dirStart)
@@ -143,7 +271,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		copyNonInjectorDecls(g, injectorFiles, pkg.TypesInfo)
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".copy_non_injectors", copyStart)
 		frameStart := time.Now()
-		goSrc := g.frame(opts.Tags, opts.GenerateCommand)
+		goSrc := g.frame(opts)
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".frame", frameStart)
 		if len(goSrc) > 0 {
 			if len(opts.Header) > 0 {
@@ -154,15 +282,13 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 			logTiming(ctx, "generate.package."+pkg.PkgPath+".format", formatStart)
 			if err != nil {
 				generated[i].Errs = append(generated[i].Errs, err)
-			} else {
-				goSrc = fmtSrc
+				continue
 			}
-			generated[i].Content = goSrc
+			generated[i].Content = fmtSrc
 		}
 		logTiming(ctx, "generate.package."+pkg.PkgPath+".total", pkgStart)
 	}
-	writeGenerateOutputCache(cacheCandidates, generated)
-	return generated, nil
+	return generated
 }
 
 func detectOutputDir(paths []string) (string, error) {
@@ -300,20 +426,25 @@ func newGen(pkg *packages.Package) *gen {
 	}
 }
 
-// frame bakes the built up source body into an unformatted Go source file.
-func (g *gen) frame(tags, generateCommand string) []byte {
+// frame keeps the generated file and its go:generate command in sync.
+func (g *gen) frame(opts *GenerateOptions) []byte {
 	if g.buf.Len() == 0 {
 		return nil
 	}
 	var buf bytes.Buffer
-	command := "go run -mod=mod " + wireGoGeneratePath(g.pkg) + "/cmd/wire"
-	if generateCommand != "" {
-		command = generateCommand + " gen -generate_command " + quoteGenerateArgument(generateCommand)
-		if tags != "" {
-			command += " -tags " + quoteGenerateArgument(tags)
-		}
-	} else if len(tags) > 0 {
-		command += fmt.Sprintf(" gen -tags \"%s\"", tags)
+	// go generate already runs in the output directory.
+	_, prefix := filepath.Split(opts.PrefixOutputFile)
+	command := defaultGenerateCommand(g.pkg, generatorBuildInfo)
+	if opts.GenerateCommand != "" {
+		command = opts.GenerateCommand + " gen -generate_command " + quoteGenerateArgument(opts.GenerateCommand)
+	} else if opts.Tags != "" || prefix != "" {
+		command += " gen"
+	}
+	if opts.Tags != "" {
+		command += " -tags " + quoteGenerateArgument(opts.Tags)
+	}
+	if prefix != "" {
+		command += " -output_file_prefix " + quoteGenerateArgument(prefix)
 	}
 	buf.WriteString("// Code generated by Wire. DO NOT EDIT.\n\n")
 	buf.WriteString("//go:generate " + command + "\n")
@@ -354,10 +485,6 @@ func (g *gen) frame(tags, generateCommand string) []byte {
 	}
 	buf.Write(g.buf.Bytes())
 	return buf.Bytes()
-}
-
-func wireGoGeneratePath(pkg *packages.Package) string {
-	return "github.com/goforj/wire"
 }
 
 // inject emits the code for an injector.
@@ -629,6 +756,11 @@ func injectPass(name string, sig *types.Signature, calls []call, set *ProviderSe
 	}
 	if doc != nil {
 		for _, c := range doc.List {
+			// A directive belongs to the stub. Copying it would run a second
+			// generator after the command in wire_gen.go.
+			if strings.HasPrefix(c.Text, "//go:generate ") || strings.HasPrefix(c.Text, "//go:generate\t") {
+				continue
+			}
 			ig.p("%s\n", c.Text)
 		}
 	}

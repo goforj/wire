@@ -59,7 +59,7 @@ func (*diffCmd) Usage() string {
 
 // SetFlags registers flags for the subcommand.
 func (cmd *diffCmd) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&cmd.generateCommand, "generate_command", "", "command prefix for go:generate (default: go run -mod=mod github.com/goforj/wire/cmd/wire)")
+	f.StringVar(&cmd.generateCommand, "generate_command", "", generateCommandHelp)
 	f.StringVar(&cmd.headerFile, "header_file", "", "path to file to insert as a header in wire_gen.go")
 	f.StringVar(&cmd.tags, "tags", "", "append build tags to the default wirebuild")
 	cmd.profile.addFlags(f)

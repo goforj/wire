@@ -80,7 +80,7 @@ func TestGenerateCommandRoundTrip(t *testing.T) {
 			files := map[string]string{
 				"go.mod":       fmt.Sprintf("module example.com/generatecommand\n\ngo 1.25.0\n\ntool github.com/goforj/wire/cmd/wire\n\nrequire github.com/goforj/wire v0.0.0\n\nreplace github.com/goforj/wire => %s\n", strconv.Quote(filepath.ToSlash(repo))),
 				"providers.go": "package fixture\n\n// Service is the fixture dependency.\ntype Service struct{}\n",
-				"tagged.go":    "//go:build fixture\n\npackage fixture\n\n// newService requires the custom build tag to be preserved.\nfunc newService() *Service { return &Service{} }\n",
+				"tagged.go":    "//go:build fixture || (extra && more)\n\npackage fixture\n\n// newService requires the custom build tags to be preserved.\nfunc newService() *Service { return &Service{} }\n",
 				"wire.go":      "//go:build wireinject\n\npackage fixture\n\nimport \"github.com/goforj/wire\"\n\n// InitializeService declares the fixture dependency graph.\nfunc InitializeService() *Service { wire.Build(newService); return nil }\n",
 			}
 			for name, content := range files {
@@ -138,6 +138,26 @@ func TestGenerateCommandRoundTrip(t *testing.T) {
 			after, err := os.ReadFile(generated)
 			if err != nil || !bytes.Equal(before, after) {
 				t.Fatalf("switching cached commands changed output: %v\n%s", err, after)
+			}
+			if !test.workspace {
+				// Losing the prefix on regeneration leaves two copies of each injector.
+				if err := os.Remove(generated); err != nil {
+					t.Fatal(err)
+				}
+				runGenerateFixture(t, app, "tool", "wire", "gen", "-tags", "fixture", "-generate_command", command, "-output_file_prefix", "dependency_")
+				runGenerateFixture(t, app, "generate", "-tags", "fixture", "dependency_wire_gen.go")
+				if _, err := os.Stat(generated); !os.IsNotExist(err) {
+					t.Fatalf("expected only dependency_wire_gen.go after go generate, stat wire_gen.go: %v", err)
+				}
+				if err := os.Remove(filepath.Join(app, "dependency_wire_gen.go")); err != nil {
+					t.Fatal(err)
+				}
+				for _, mode := range []string{"auto", "custom", "fallback"} {
+					t.Setenv("WIRE_LOADER_MODE", mode)
+					for _, cmd := range []string{"gen", "diff", "check", "show"} {
+						runGenerateFixture(t, app, "tool", "wire", cmd, "-tags=extra,more")
+					}
+				}
 			}
 		})
 	}

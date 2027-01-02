@@ -22,6 +22,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"reflect"
 	"strconv"
@@ -143,6 +144,10 @@ type IfaceBinding struct {
 	// Provided is always a type that is assignable to Iface.
 	Provided types.Type
 
+	// alternate preserves a modern binding written against a legacy Google
+	// marker when the provider set has no provider of the legacy type.
+	alternate types.Type
+
 	// Pos is the position where the binding was declared.
 	Pos token.Pos
 }
@@ -159,6 +164,10 @@ type Provider struct {
 	// MethodExprRecv is the receiver type for a method expression provider.
 	// It is nil for package-level function providers.
 	MethodExprRecv types.Type
+
+	// privateReceiver is the first private type named by a method expression.
+	// A bound method calls the variable directly and never names its type.
+	privateReceiver *types.TypeName
 
 	// Pos is the source position of the func keyword or type spec
 	// defining this provider.
@@ -257,12 +266,82 @@ type Field struct {
 // In case of duplicate environment variables, the last one in the list
 // takes precedence.
 func Load(ctx context.Context, wd string, env []string, tags string, patterns []string) (*Info, []error) {
-	loadStart := time.Now()
-	pkgs, errs := load(ctx, wd, env, tags, patterns, nil)
-	logTiming(ctx, "load.packages", loadStart)
-	if len(errs) > 0 {
-		return nil, errs
+	return loadInfo(ctx, wd, env, tags, patterns, true)
+}
+
+// Check validates the same graph as Load without requesting source locations
+// for the providers of a successful injector.
+func Check(ctx context.Context, wd string, env []string, tags string, patterns []string) []error {
+	_, errs := loadInfo(ctx, wd, env, tags, patterns, false)
+	return errs
+}
+
+// loadInfo requests source columns only when they will be displayed.
+func loadInfo(ctx context.Context, wd string, env []string, tags string, patterns []string, positions bool) (*Info, []error) {
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: tags, Patterns: patterns}
+	for {
+		start := time.Now()
+		pkgs, errs := load(ctx, &req)
+		logTiming(ctx, "load.packages", start)
+		if len(errs) > 0 {
+			return nil, errs
+		}
+		info, errs := analyzePackages(ctx, pkgs)
+		paths := diagnosticSources(errs)
+		// Show prints valid sets even when an injector fails. Keep the source
+		// locations for both the sets and the diagnostic.
+		if positions && req.LoaderMode == loader.ModeAuto {
+			maps.Copy(paths, info.providerSources(req.Discovery))
+		}
+		if !requestSources(&req, paths) {
+			return info, errs
+		}
 	}
+}
+
+// providerSources resolves displayed names from their original file first.
+// Fields and declarations that cannot be matched still need a source check.
+func (info *Info) providerSources(discovery *loader.DiscoverySnapshot) map[string]bool {
+	type sourceFile struct{ pkg, filename string }
+	paths := make(map[string]bool)
+	files := make(map[sourceFile]map[string]token.Pos)
+	for _, set := range info.Sets {
+		for _, typ := range set.Outputs() {
+			value := set.For(typ)
+			if value.IsField() {
+				field := value.Field()
+				if field.Pkg != nil && info.Fset.Position(field.Pos).Column <= 1 {
+					paths[field.Pkg.Path()] = true
+				}
+			}
+			if !value.IsProvider() {
+				continue
+			}
+			provider := value.Provider()
+			at := info.Fset.Position(provider.Pos)
+			if provider.Pkg == nil || at.Column > 1 {
+				continue
+			}
+			key := sourceFile{provider.Pkg.Path(), at.Filename}
+			names, ok := files[key]
+			if !ok {
+				names = discovery.DeclarationPositions(info.Fset, key.pkg, key.filename)
+				files[key] = names
+			}
+			exact := names[provider.Name]
+			if pos := info.Fset.Position(exact); pos.IsValid() && pos.Filename == at.Filename && pos.Line == at.Line {
+				provider.Pos = exact
+			} else {
+				paths[key.pkg] = true
+			}
+		}
+	}
+	return paths
+}
+
+// analyzePackages gives check and show the same provider and injector analysis
+// regardless of which loader supplied the source.
+func analyzePackages(ctx context.Context, pkgs []*packages.Package) (*Info, []error) {
 	if len(pkgs) == 0 {
 		return new(Info), nil
 	}
@@ -274,8 +353,8 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 	oc := newObjectCache(pkgs)
 	ec := new(errorCollector)
 	for _, pkg := range pkgs {
-		if isWireImport(pkg.PkgPath) {
-			// The marker function package confuses analysis.
+		if len(pkg.Syntax) == 0 || isWireImport(pkg.PkgPath) {
+			// Neither an ordinary dependency stub nor Wire's own markers can define an injector.
 			continue
 		}
 		pkgStart := time.Now()
@@ -355,37 +434,69 @@ func Load(ctx context.Context, wd string, env []string, tags string, patterns []
 	return info, ec.errors
 }
 
-// load typechecks the packages that match the given patterns and
-// includes source for all transitive dependencies. The patterns are
-// defined by the underlying build system. For the go tool, this is
-// described at https://golang.org/cmd/go/#hdr-Package_lists_and_patterns
-//
-// wd is the working directory and env is the set of environment
-// variables to use when loading the packages specified by patterns. If
-// env is nil or empty, it is interpreted as an empty set of variables.
-// In case of duplicate environment variables, the last one in the list
-// takes precedence.
-func load(ctx context.Context, wd string, env []string, tags string, patterns []string, discovery *loader.DiscoverySnapshot) ([]*packages.Package, []error) {
-	fset := token.NewFileSet()
-	loaderMode := effectiveLoaderMode(ctx, wd, env)
+// load uses the same declaration checker for generation, check and show.
+// A private selector can require names omitted from the cached public API.
+func load(ctx context.Context, req *loader.PackageLoadRequest) ([]*packages.Package, []error) {
+	req.LoaderMode = loader.ModeFromEnv(req.Env)
+	if req.LoaderMode != loader.ModeAuto {
+		return loadExplicit(ctx, *req)
+	}
+	for {
+		roots, err := loader.LoadPackages(withLoaderTiming(ctx), *req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, []error{ctx.Err()}
+			}
+			return nil, []error{err}
+		}
+		req.Discovery = roots.Discovery
+		debugf(ctx, "load.packages.backend=declarations")
+		errs := roots.Errors(ctx, *req)
+		if len(errs) != 0 {
+			paths := make(map[string]bool)
+			for _, pkg := range roots.Packages {
+				if len(pkg.TypeErrors) > 0 && pkg.TypesInfo != nil {
+					maps.Copy(paths, privateImports(pkg))
+				}
+			}
+			if requestSources(req, paths) {
+				continue
+			}
+		}
+		return roots.Packages, errs
+	}
+}
+
+// requestSources follows chains such as var New = service.New one package
+// at a time. Each retry must add a package, so a genuine error terminates.
+func requestSources(req *loader.PackageLoadRequest, paths map[string]bool) bool {
+	if req.LoaderMode != loader.ModeAuto || len(paths) == 0 {
+		return false
+	}
+	if req.SourcePackages == nil {
+		req.SourcePackages = paths
+		return true
+	}
+	before := len(req.SourcePackages)
+	maps.Copy(req.SourcePackages, paths)
+	return len(req.SourcePackages) != before
+}
+
+// loadExplicit preserves the custom and fallback modes for callers that
+// specifically requested them, including their parser timing information.
+func loadExplicit(ctx context.Context, req loader.PackageLoadRequest) ([]*packages.Package, []error) {
 	parseStats := &parseFileStats{}
 	loadStart := time.Now()
-	result, err := loader.New().LoadPackages(withLoaderTiming(ctx), loader.PackageLoadRequest{
-		WD:         wd,
-		Env:        env,
-		Tags:       tags,
-		Patterns:   append([]string(nil), patterns...),
-		Mode:       packages.LoadAllSyntax,
-		LoaderMode: loaderMode,
-		Fset:       fset,
-		Discovery:  discovery,
-		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
-			start := time.Now()
-			file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
-			parseStats.record(false, time.Since(start), err, false)
-			return file, err
-		},
-	})
+	req.Mode = packages.LoadAllSyntax | packages.NeedModule
+	req.Fset = token.NewFileSet()
+	req.FreshDiscovery = false
+	req.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+		start := time.Now()
+		file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
+		parseStats.record(false, time.Since(start), err, false)
+		return file, err
+	}
+	result, err := loader.LoadPackages(withLoaderTiming(ctx), req)
 	logTiming(ctx, "load.packages.load", loadStart)
 	var typedPkgs []*packages.Package
 	if result != nil {
@@ -398,26 +509,16 @@ func load(ctx context.Context, wd string, env []string, tags string, patterns []
 			}
 		}
 	}
-	logLoadDebug(ctx, "typed", packages.LoadAllSyntax, strings.Join(patterns, ","), wd, typedPkgs, parseStats)
+	logLoadDebug(ctx, "typed", req.Mode, strings.Join(req.Patterns, ","), req.WD, typedPkgs, parseStats)
 	if err != nil {
 		return nil, []error{err}
 	}
-	errs := collectLoadErrors(typedPkgs)
+	errs := result.Errors(ctx, req)
 	logTiming(ctx, "load.packages.collect_errors", loadStart)
 	if len(errs) > 0 {
 		return nil, errs
 	}
 	return typedPkgs, nil
-}
-
-func collectLoadErrors(pkgs []*packages.Package) []error {
-	var errs []error
-	for _, p := range pkgs {
-		for _, e := range p.Errors {
-			errs = append(errs, e)
-		}
-	}
-	return errs
 }
 
 // Info holds the result of Load.
@@ -517,6 +618,10 @@ func (oc *objectCache) registerPackages(pkgs []*packages.Package, replace bool) 
 // get converts a Go object into a Wire structure. It may return a *Provider, an
 // *IfaceBinding, a *ProviderSet, a *Value, or a []*Field.
 func (oc *objectCache) get(obj types.Object) (val interface{}, errs []error) {
+	// Predeclared values such as nil and true have no package to look up.
+	if obj.Pkg() == nil {
+		return nil, []error{fmt.Errorf("%s is not a provider or a provider set", obj.Name())}
+	}
 	ref := objRef{
 		importPath: obj.Pkg().Path(),
 		name:       obj.Name(),
@@ -533,8 +638,12 @@ func (oc *objectCache) get(obj types.Object) (val interface{}, errs []error) {
 	switch obj := obj.(type) {
 	case *types.Var:
 		spec := oc.varDecl(obj)
-		if spec == nil || len(spec.Values) == 0 {
-			return nil, []error{fmt.Errorf("%v is not a provider or a provider set", obj)}
+		if spec == nil || len(spec.Values) != len(spec.Names) {
+			err := fmt.Errorf("%v is not a provider or a provider set", obj)
+			if pkg := oc.packages[ref.importPath]; pkg == nil || len(pkg.Syntax) == 0 {
+				err = providerSourceError{err, providerPositions{ref.importPath}}
+			}
+			return nil, []error{err}
 		}
 		var i int
 		for i = range spec.Names {
@@ -751,7 +860,7 @@ func (oc *objectCache) processExpr(info *types.Info, pkgPath string, expr ast.Ex
 			pset, errs := oc.processNewSet(info, pkgPath, call, nil, varName)
 			return pset, notePositionAll(exprPos, errs)
 		case "Bind":
-			b, err := processBind(oc.fset, info, call)
+			b, err := processBind(oc.fset, info, call, pkg)
 			if err != nil {
 				return nil, []error{notePosition(exprPos, err)}
 			}
@@ -907,13 +1016,37 @@ func processMethodProvider(fset *token.FileSet, info *types.Info, expr *ast.Sele
 		}
 		return processProviderSignature(fset, receiver.Pkg(), receiver.Name()+"."+obj.Name(), nil, expr.Pos(), sig)
 	}
-	return processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
+	p, errs := processProviderSignature(fset, obj.Pkg(), obj.Name(), sel.Recv(), expr.Pos(), sig)
+	if len(errs) != 0 {
+		return nil, errs
+	}
+	// A method expression can also name a private type in a type argument,
+	// as in Builder[option].Make. Builtin types have no declaring package.
+	for node := range ast.Preorder(expr.X) {
+		if id, ok := node.(*ast.Ident); ok && !id.IsExported() {
+			if name, ok := info.Uses[id].(*types.TypeName); ok && name.Pkg() != nil {
+				p.privateReceiver = name
+				break
+			}
+		}
+	}
+	return p, nil
 }
 
+// providerError requests an exact column when cached declarations retain
+// only the line number of the invalid provider.
+func providerError(pos token.Position, pkg *types.Package, err error) error {
+	if pkg != nil && pos.Column <= 1 {
+		err = providerSourceError{err, providerPositions{pkg.Path()}}
+	}
+	return notePosition(pos, err)
+}
+
+// processProviderSignature verifies that a function can supply a single value.
 func processProviderSignature(fset *token.FileSet, pkg *types.Package, name string, recv types.Type, pos token.Pos, sig *types.Signature) (*Provider, []error) {
 	providerSig, err := funcOutput(sig)
 	if err != nil {
-		return nil, []error{notePosition(fset.Position(pos), fmt.Errorf("wrong signature for provider %s: %v", name, err))}
+		return nil, []error{providerError(fset.Position(pos), pkg, fmt.Errorf("wrong signature for provider %s: %v", name, err))}
 	}
 	params := sig.Params()
 	provider := &Provider{
@@ -933,7 +1066,7 @@ func processProviderSignature(fset *token.FileSet, pkg *types.Package, name stri
 		}
 		for j := 0; j < i; j++ {
 			if types.Identical(provider.Args[i].Type, provider.Args[j].Type) {
-				return nil, []error{notePosition(fset.Position(pos), fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))}
+				return nil, []error{providerError(fset.Position(pos), pkg, fmt.Errorf("provider has multiple parameters of type %s", types.TypeString(provider.Args[j].Type, nil)))}
 			}
 		}
 	}
@@ -1094,7 +1227,7 @@ func isPrevented(tag string) bool {
 }
 
 // processBind creates an interface binding from a wire.Bind call.
-func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*IfaceBinding, error) {
+func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr, wirePkg *types.Package) (*IfaceBinding, error) {
 	// Assumes that call.Fun is wire.Bind.
 
 	if len(call.Args) != 2 {
@@ -1115,14 +1248,20 @@ func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*If
 			fmt.Errorf("first argument to Bind must be a pointer to an interface type; found %s", types.TypeString(ifaceArgType, nil)))
 	}
 
+	// Before Google Wire v0.3, the argument itself identified the provider.
+	// Both T and *T may implement the interface through value receivers.
 	provided := info.TypeOf(call.Args[1])
-	if bindShouldUsePointer(info, call) {
-		providedPtr, ok := provided.(*types.Pointer)
-		if !ok {
-			return nil, notePosition(fset.Position(call.Args[0].Pos()),
-				fmt.Errorf("second argument to Bind must be a pointer or a pointer to a pointer; found %s", types.TypeString(provided, nil)))
+	var alternate types.Type
+	legacy := loader.WireImportPath(wirePkg.Path()) == "github.com/google/wire" && wirePkg.Scope().Lookup("bindToUsePointer") == nil
+	if ptr, ok := provided.(*types.Pointer); ok {
+		if !legacy || !types.Implements(provided, methodSet) {
+			provided = ptr.Elem()
+		} else if !types.Identical(iface, ptr.Elem()) && types.Implements(ptr.Elem(), methodSet) {
+			alternate = ptr.Elem()
 		}
-		provided = providedPtr.Elem()
+	} else if !legacy {
+		return nil, notePosition(fset.Position(call.Args[0].Pos()),
+			fmt.Errorf("second argument to Bind must be a pointer or a pointer to a pointer; found %s", types.TypeString(provided, nil)))
 	}
 	if types.Identical(iface, provided) {
 		return nil, notePosition(fset.Position(call.Pos()),
@@ -1133,9 +1272,10 @@ func processBind(fset *token.FileSet, info *types.Info, call *ast.CallExpr) (*If
 			fmt.Errorf("%s does not implement %s", types.TypeString(provided, nil), types.TypeString(iface, nil)))
 	}
 	return &IfaceBinding{
-		Pos:      call.Pos(),
-		Iface:    iface,
-		Provided: provided,
+		Pos:       call.Pos(),
+		Iface:     iface,
+		Provided:  provided,
+		alternate: alternate,
 	}, nil
 }
 
@@ -1324,18 +1464,9 @@ func findInjectorBuild(info *types.Info, fn *ast.FuncDecl) (*ast.CallExpr, error
 	return wireBuildCall, nil
 }
 
+// isWireImport keeps marker recognition consistent with package discovery.
 func isWireImport(path string) bool {
-	// TODO(light): This is depending on details of the current loader.
-	const vendorPart = "vendor/"
-	if i := strings.LastIndex(path, vendorPart); i != -1 && (i == 0 || path[i-1] == '/') {
-		path = path[i+len(vendorPart):]
-	}
-	switch path {
-	case "github.com/goforj/wire", "github.com/google/wire":
-		return true
-	default:
-		return false
-	}
+	return loader.WireImportPath(path) != ""
 }
 
 func isProviderSetType(t types.Type) bool {
@@ -1430,20 +1561,4 @@ func (pt ProvidedType) Field() *Field {
 		panic("ProvidedType does not hold a Field")
 	}
 	return pt.f
-}
-
-// bindShouldUsePointer loads the wire package the user is importing from their
-// injector. The call is a wire marker function call.
-func bindShouldUsePointer(info *types.Info, call *ast.CallExpr) bool {
-	// These type assertions should not fail, otherwise panic.
-	fun := call.Fun.(*ast.SelectorExpr)                 // wire.Bind
-	pkgName := fun.X.(*ast.Ident)                       // wire
-	wireName := info.ObjectOf(pkgName).(*types.PkgName) // wire package
-	if imported := wireName.Imported(); imported != nil {
-		if isWireImport(imported.Path()) {
-			return true
-		}
-		return imported.Scope().Lookup("bindToUsePointer") != nil
-	}
-	return false
 }

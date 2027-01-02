@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
-	importerpkg "go/importer"
 	"go/parser"
 	"go/scanner"
 	"go/token"
@@ -26,13 +25,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/tools/go/gcexportdata"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -44,6 +41,13 @@ func (e unsupportedError) Error() string { return e.reason }
 
 // packageMeta preserves Go's file classification so native sources cannot disappear during cached discovery.
 type packageMeta struct {
+	sourceChanged bool
+	bodyChanged   bool
+	verifyFiles   bool // A Go launcher chose these files outside Wire.
+	// ImportDir preserves the path Go selected when Dir resolves through a symlink.
+	ImportDir string `json:"-"`
+	// Declarations holds the checked API of a direct import on a cached edit.
+	Declarations    []byte `json:"-"`
 	ImportPath      string
 	Name            string
 	Dir             string
@@ -51,6 +55,10 @@ type packageMeta struct {
 	Export          string
 	GoFiles         []string
 	CgoFiles        []string
+	CgoPkgConfig    []string
+	EmbedPatterns   []string
+	SwigFiles       []string
+	SwigCXXFiles    []string
 	CompiledGoFiles []string
 	Imports         []string
 	ImportMap       map[string]string
@@ -58,39 +66,42 @@ type packageMeta struct {
 	Error           *goListError
 }
 
+// needsGeneratedGo reports whether checking this package requires Go's
+// translation of a native binding into Go declarations.
+func (m *packageMeta) needsGeneratedGo() bool {
+	return len(m.CgoFiles)+len(m.SwigFiles)+len(m.SwigCXXFiles) > 0
+}
+
 type goListModule struct {
-	Path    string
-	Version string
-	Main    bool
-	Dir     string
-	GoMod   string
-	Replace *goListModule
+	Path      string
+	Version   string
+	Main      bool
+	Dir       string
+	GoMod     string
+	GoVersion string
+	Replace   *goListModule
 }
 
 type goListError struct {
+	Pos string
 	Err string
 }
 
-type customValidator struct {
-	fset     *token.FileSet
-	meta     map[string]*packageMeta
-	touched  map[string]struct{}
-	packages map[string]*types.Package
-	importer types.Importer
-	loading  map[string]bool
-}
-
 type customTypedGraphLoader struct {
+	activeGo         func() projectGo
+	discovery        *DiscoverySnapshot
+	source           map[string]bool
+	sizes            types.Sizes
+	requiredSource   map[string]bool
 	workspace        string
 	ctx              context.Context
 	env              []string
 	fset             *token.FileSet
 	meta             map[string]*packageMeta
-	targets          map[string]struct{}
 	parseFile        ParseFileFunc
 	packages         map[string]*packages.Package
 	typesPkgs        map[string]*types.Package
-	importer         types.Importer
+	reusable         map[string]*types.Package
 	loading          map[string]bool
 	isLocalCache     map[string]bool
 	artifactPrefetch map[string]artifactPrefetchEntry
@@ -138,284 +149,100 @@ type artifactPolicy struct {
 	write bool
 }
 
-func validateTouchedPackagesCustom(ctx context.Context, req TouchedValidationRequest) (*TouchedValidationResult, error) {
-	if len(req.Touched) == 0 {
-		return &TouchedValidationResult{Backend: ModeCustom}, nil
-	}
-	meta, err := discoverTouchedMetadata(ctx, req)
-	if err != nil {
+// loadPackagesCustom shares package selection and type identity between
+// declaration analysis and the explicitly selected custom mode.
+func loadPackagesCustom(ctx context.Context, req PackageLoadRequest, declarations bool) (*PackageLoadResult, error) {
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	validator := &customValidator{
-		fset:     token.NewFileSet(),
-		meta:     meta,
-		touched:  make(map[string]struct{}, len(req.Touched)),
-		packages: make(map[string]*types.Package, len(meta)),
-		importer: importerpkg.ForCompiler(token.NewFileSet(), "gc", nil),
-		loading:  make(map[string]bool, len(meta)),
-	}
-	for _, path := range req.Touched {
-		if !metadataMatchesFingerprint(path, meta, req.Local) {
-			return nil, unsupportedError{reason: "metadata fingerprint mismatch"}
+	var meta map[string]*packageMeta
+	if req.Discovery != nil {
+		meta = req.Discovery.meta
+		// A caller switching to explicit custom mode needs the imports
+		// omitted from a declaration-only selection.
+		if !declarations && req.Discovery.sourceOnly {
+			req.Discovery.stale.Store(true)
+			req.Discovery = nil
+			meta = nil
 		}
-		validator.touched[path] = struct{}{}
 	}
-	out := make([]*packages.Package, 0, len(req.Touched))
-	for _, path := range req.Touched {
-		pkg, err := validator.validatePackage(path)
+	if meta == nil {
+		var err error
+		meta, err = runGoList(ctx, goListRequest{
+			WD: req.WD, Env: req.Env, Tags: req.Tags, Patterns: req.Patterns,
+			SkipCompiled: declarations, Fresh: req.FreshDiscovery,
+			sourceOnly: declarations,
+		})
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, pkg)
 	}
-	return &TouchedValidationResult{
-		Packages: out,
-		Backend:  ModeCustom,
-	}, nil
-}
-
-func loadRootGraphCustom(ctx context.Context, req RootLoadRequest) (*RootLoadResult, error) {
-	meta, discoveryDuration, err := loadCustomMeta(ctx, goListRequest{
-		WD:           req.WD,
-		Env:          req.Env,
-		Tags:         req.Tags,
-		Patterns:     req.Patterns,
-		NeedDeps:     req.NeedDeps,
-		SkipCompiled: true,
-	})
-	if err != nil {
-		return nil, err
+	paths := nonDepRootImportPaths(meta)
+	if declarations && len(meta) == 0 {
+		// Go returns no records for an unmatched wildcard. A missing
+		// explicit target instead has a record with a package error.
+		return &PackageLoadResult{Backend: ModeCustom, Discovery: req.Discovery}, nil
 	}
-	logDuration(ctx, "loader.custom.root.discovery", discoveryDuration)
-	pkgs := packageStubGraphFromMeta(nil, meta)
-	rootPaths := nonDepRootImportPaths(meta)
-	roots := make([]*packages.Package, 0, len(rootPaths))
-	for _, path := range rootPaths {
-		if pkg := pkgs[path]; pkg != nil {
-			roots = append(roots, pkg)
-		}
-	}
-	if len(roots) == 0 {
+	if len(paths) == 0 {
 		return nil, unsupportedError{reason: "no root packages from metadata"}
 	}
-	sort.Slice(roots, func(i, j int) bool { return roots[i].PkgPath < roots[j].PkgPath })
-	return &RootLoadResult{
-		Packages:  roots,
-		Backend:   ModeCustom,
-		Discovery: discoverySnapshotForMeta(meta, req.NeedDeps),
-	}, nil
-}
-
-func loadTypedPackageGraphCustom(ctx context.Context, req LazyLoadRequest) (*LazyLoadResult, error) {
-	stopProfile, profileErr := startLoaderCPUProfile(req.Env)
-	if profileErr != nil {
-		return nil, profileErr
-	}
-	if stopProfile != nil {
-		defer stopProfile()
-	}
-	var (
-		meta map[string]*packageMeta
-		err  error
-	)
-	meta, discoveryDuration, err := loadCustomLazyMeta(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	roots, err := loadCustomPackagesFromMeta(ctx, req.WD, req.Env, req.Fset, meta, map[string]struct{}{req.Package: {}}, []string{req.Package}, req.ParseFile, discoveryDuration, "lazy")
-	if err != nil {
-		return nil, err
-	}
-	return &LazyLoadResult{
-		Packages: roots,
-		Backend:  ModeCustom,
-	}, nil
-}
-
-func loadPackagesCustom(ctx context.Context, req PackageLoadRequest) (*PackageLoadResult, error) {
-	var (
-		meta              map[string]*packageMeta
-		discoveryDuration time.Duration
-		err               error
-	)
-	if req.Discovery != nil && len(req.Discovery.meta) > 0 {
-		meta = req.Discovery.meta
+	l := newCustomTypedGraphLoader(ctx, req, meta)
+	l.stats.discovery = time.Since(start)
+	stage := "typed"
+	if declarations {
+		stage = "declarations"
+		sizes, err := targetSizes(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		l.sizes = sizes
+		if err := l.useDeclarations(req); err != nil {
+			return nil, err
+		}
 	} else {
-		meta, discoveryDuration, err = loadCustomMeta(ctx, goListRequest{
-			WD:       req.WD,
-			Env:      req.Env,
-			Tags:     req.Tags,
-			Patterns: req.Patterns,
-			NeedDeps: true,
-		})
-	}
-	if err != nil {
-		return nil, err
-	}
-	rootPaths := nonDepRootImportPaths(meta)
-	targets := make(map[string]struct{}, len(rootPaths))
-	for _, path := range rootPaths {
-		targets[path] = struct{}{}
-	}
-	roots, err := loadCustomPackagesFromMeta(ctx, req.WD, req.Env, req.Fset, meta, targets, rootPaths, req.ParseFile, discoveryDuration, "typed")
-	if err != nil {
-		return nil, err
-	}
-	return &PackageLoadResult{
-		Packages: roots,
-		Backend:  ModeCustom,
-	}, nil
-}
-
-// loadCustomPackagesFromMeta rejects native source before import errors can hide the fallback signal.
-func loadCustomPackagesFromMeta(ctx context.Context, wd string, env []string, fset *token.FileSet, meta map[string]*packageMeta, targets map[string]struct{}, rootPaths []string, parseFile ParseFileFunc, discoveryDuration time.Duration, mode string) ([]*packages.Package, error) {
-	if len(meta) == 0 {
-		return nil, unsupportedError{reason: "empty go list result"}
-	}
-	if len(rootPaths) == 0 {
-		return nil, unsupportedError{reason: "no root packages from metadata"}
-	}
-	workspace := detectModuleRoot(wd)
-	for _, pkg := range meta {
-		if pkg != nil && len(pkg.CgoFiles) != 0 && isLocalSourcePackage(workspace, pkg) {
-			return nil, unsupportedError{reason: "local cgo source requires the native Go package loader"}
+		for _, pkg := range meta {
+			if pkg.needsGeneratedGo() && (!pkg.DepOnly || isLocalSourcePackage(l.workspace, pkg)) {
+				return nil, unsupportedError{reason: "local cgo source requires the native Go package loader"}
+			}
 		}
+		start := time.Now()
+		l.prefetchArtifacts()
+		l.stats.artifactPrefetch = time.Since(start)
 	}
-	if fset == nil {
-		fset = token.NewFileSet()
-	}
-	l := newCustomTypedGraphLoader(ctx, wd, env, fset, meta, targets, parseFile, discoveryDuration)
-	roots, err := loadCustomRootPackages(l, rootPaths)
-	if err != nil {
-		return nil, err
-	}
-	logTypedLoadStats(ctx, mode, l.stats)
-	return roots, nil
-}
-
-func loadCustomMeta(ctx context.Context, req goListRequest) (map[string]*packageMeta, time.Duration, error) {
-	start := time.Now()
-	meta, err := runGoList(ctx, req)
-	duration := time.Since(start)
-	if err != nil {
-		return nil, duration, err
-	}
-	if len(meta) == 0 {
-		return nil, duration, unsupportedError{reason: "empty go list result"}
-	}
-	return meta, duration, nil
-}
-
-func loadCustomLazyMeta(ctx context.Context, req LazyLoadRequest) (map[string]*packageMeta, time.Duration, error) {
-	if req.Discovery != nil && len(req.Discovery.meta) > 0 {
-		return req.Discovery.meta, 0, nil
-	}
-	return loadCustomMeta(ctx, goListRequest{
-		WD:       req.WD,
-		Env:      req.Env,
-		Tags:     req.Tags,
-		Patterns: []string{req.Package},
-		NeedDeps: true,
-	})
-}
-
-func loadCustomRootPackages(l *customTypedGraphLoader, paths []string) ([]*packages.Package, error) {
-	prefetchStart := time.Now()
-	l.prefetchArtifacts()
-	l.stats.artifactPrefetch = time.Since(prefetchStart)
-
-	rootLoadStart := time.Now()
+	start = time.Now()
 	roots := make([]*packages.Package, 0, len(paths))
 	for _, path := range paths {
+		// Cached ordinary roots still need an output slot for wildcards.
+		if declarations && !l.source[path] {
+			roots = append(roots, packageStub(l.fset, meta[path]))
+			continue
+		}
 		root, err := l.loadPackage(path)
 		if err != nil {
 			return nil, err
 		}
 		roots = append(roots, root)
 	}
-	l.stats.rootLoad = time.Since(rootLoadStart)
-	sort.Slice(roots, func(i, j int) bool { return roots[i].PkgPath < roots[j].PkgPath })
-	return roots, nil
+	if declarations {
+		l.addRebuildHint(roots)
+	}
+	if len(l.reusable) > 0 {
+		l.saveDeclarations(req.Discovery)
+	}
+	l.stats.rootLoad = time.Since(start)
+	logTypedLoadStats(ctx, stage, l.stats)
+	if req.Discovery == nil {
+		req.Discovery = &DiscoverySnapshot{meta: meta, sourceOnly: declarations}
+	}
+	return &PackageLoadResult{
+		Packages:  roots,
+		Backend:   ModeCustom,
+		Discovery: req.Discovery,
+	}, nil
 }
 
-func (v *customValidator) validatePackage(path string) (*packages.Package, error) {
-	meta := v.meta[path]
-	if meta == nil {
-		return nil, unsupportedError{reason: "missing metadata for touched package"}
-	}
-	if v.loading[path] {
-		return nil, unsupportedError{reason: "touched package cycle"}
-	}
-	v.loading[path] = true
-	defer delete(v.loading, path)
-	pkg := packageStub(v.fset, meta)
-	if appendPackageMetaError(pkg, meta) {
-		return pkg, nil
-	}
-	files, errs := v.parseFiles(metaFiles(meta))
-	pkg.Errors = append(pkg.Errors, errs...)
-	if len(files) == 0 {
-		return pkg, nil
-	}
-
-	tpkg := types.NewPackage(meta.ImportPath, meta.Name)
-	v.packages[meta.ImportPath] = tpkg
-	info := newTypesInfo()
-	importer := importerFunc(func(importPath string) (*types.Package, error) {
-		if importPath == "unsafe" {
-			return types.Unsafe, nil
-		}
-		target := resolvedImportTarget(meta, importPath)
-		if _, ok := v.touched[target]; ok {
-			if typed := v.packages[target]; typed != nil && typed.Complete() {
-				if depMeta := v.meta[target]; depMeta != nil {
-					pkg.Imports[importPath] = touchedPackageStub(v.fset, depMeta)
-				}
-				return typed, nil
-			}
-			checked, err := v.validatePackage(target)
-			if err != nil {
-				return nil, err
-			}
-			pkg.Imports[importPath] = checked
-			if len(checked.Errors) > 0 {
-				return nil, fmt.Errorf("touched dependency %s has errors", target)
-			}
-			if typed := v.packages[target]; typed != nil {
-				return typed, nil
-			}
-			return nil, unsupportedError{reason: "missing typed touched dependency"}
-		}
-		dep, err := v.importFromExport(target)
-		if err == nil {
-			if depMeta := v.meta[target]; depMeta != nil {
-				pkg.Imports[importPath] = touchedPackageStub(v.fset, depMeta)
-			} else {
-				pkg.Imports[importPath] = &packages.Package{PkgPath: target, Name: dep.Name()}
-			}
-		}
-		return dep, err
-	})
-	var typeErrors []packages.Error
-	cfg := &types.Config{
-		Importer: importer,
-		Sizes:    types.SizesFor("gc", runtime.GOARCH),
-		Error: func(err error) {
-			typeErrors = append(typeErrors, toPackagesError(v.fset, err))
-		},
-	}
-	checker := types.NewChecker(cfg, v.fset, tpkg, info)
-	if err := checker.Files(files); err != nil && len(typeErrors) == 0 {
-		typeErrors = append(typeErrors, toPackagesError(v.fset, err))
-	}
-	pkg.Syntax = files
-	pkg.Types = tpkg
-	pkg.TypesInfo = info
-	typeErrors = append(typeErrors, v.validateDeclaredImports(meta, files)...)
-	pkg.Errors = append(pkg.Errors, typeErrors...)
-	return pkg, nil
-}
-
+// loadPackage shares one types.Package per import path across the request.
 func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, error) {
 	if path == "C" {
 		if pkg := l.packages[path]; pkg != nil {
@@ -454,7 +281,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	l.loading[path] = true
 	defer delete(l.loading, path)
 	l.stats.packages++
-	_, isTarget := l.targets[path]
+	isTarget := !meta.DepOnly
 	isLocal := l.isLocalPackage(path, meta)
 	if isLocal {
 		l.stats.localPackages++
@@ -466,7 +293,18 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		pkg = packageStub(l.fset, meta)
 		l.packages[path] = pkg
 	}
-	needFullState := isTarget || isLocal || packageImportsWire(meta)
+	if l.source != nil && !l.source[path] {
+		// All imports share one importer so aliases, generics and method sets keep their identities.
+		typed, err := l.importDeclarations(path)
+		if err != nil {
+			return nil, fmt.Errorf("import declarations for %s: %w", path, err)
+		}
+		pkg.Types = typed
+		return pkg, nil
+	}
+	// Ordinary imports rarely need expression maps. Keep them when Wire
+	// follows a provider variable back to its initializer.
+	needFullState := needsWireSource(meta) || l.requiredSource[path] || isTarget && !isLocal || l.source == nil && isLocal
 	artifact := l.artifactPolicy(meta, isTarget, isLocal)
 	if artifact.read {
 		if typed, ok := l.readArtifact(path, meta, isLocal); ok {
@@ -490,7 +328,11 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	files, parseErrs := l.parseFiles(metaFiles(meta), isLocal)
 	pkg.Errors = append(pkg.Errors, parseErrs...)
 	if len(files) == 0 {
+		if l.source != nil {
+			return nil, unsupportedError{reason: "no readable source for " + path}
+		}
 		appendPackageMetaError(pkg, meta)
+		pkg.IllTyped = len(pkg.Errors) > 0
 		return pkg, nil
 	}
 
@@ -506,8 +348,10 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	typecheck := func(target *types.Package, info *types.Info) ([]packages.Error, time.Duration) {
 		var typeErrors []packages.Error
 		cfg := &types.Config{
-			Sizes:            types.SizesFor("gc", runtime.GOARCH),
-			IgnoreFuncBodies: !isLocal,
+			Sizes:     l.sizes,
+			GoVersion: meta.Module.languageVersion(),
+			// Even an immutable module can be a target with wire.Build calls.
+			IgnoreFuncBodies: !isLocal && !isTarget,
 			Importer: importerFunc(func(importPath string) (*types.Package, error) {
 				if importPath == "unsafe" {
 					return types.Unsafe, nil
@@ -518,6 +362,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 					return nil, err
 				}
 				pkg.Imports[importPath] = dep
+				pkg.IllTyped = pkg.IllTyped || dep.IllTyped
 				if dep.Types != nil {
 					return dep.Types, nil
 				}
@@ -530,6 +375,9 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 				return nil, unsupportedError{reason: "missing typed lazy-load dependency"}
 			}),
 			Error: func(err error) {
+				if issue, ok := err.(types.Error); ok {
+					pkg.TypeErrors = append(pkg.TypeErrors, issue)
+				}
 				typeErrors = append(typeErrors, toPackagesError(l.fset, err))
 			},
 		}
@@ -550,6 +398,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 		l.typesPkgs[path] = tpkg
 		info = newTypesInfo()
 		var secondDuration time.Duration
+		pkg.TypeErrors = nil
 		typeErrors, secondDuration = typecheck(tpkg, info)
 		typecheckDuration += secondDuration
 	}
@@ -559,7 +408,7 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	} else {
 		l.stats.externalTypecheck += typecheckDuration
 	}
-	if needFullState {
+	if needFullState || len(typeErrors) != 0 {
 		pkg.Syntax = files
 	} else {
 		pkg.Syntax = nil
@@ -567,20 +416,55 @@ func (l *customTypedGraphLoader) loadPackage(path string) (*packages.Package, er
 	pkg.Types = tpkg
 	pkg.TypesInfo = info
 	pkg.Errors = append(pkg.Errors, typeErrors...)
+	// Prefer the checker's precise source location when discovery and
+	// parsing diagnose the same file. Go alone enforces import visibility.
+	if len(pkg.Errors) == 0 {
+		appendPackageMetaError(pkg, meta)
+	}
+	pkg.IllTyped = pkg.IllTyped || len(pkg.Errors) != 0
+	if pkg.IllTyped {
+		// A targeted injector can still succeed with an unfinished imported
+		// function. Its output is usable, but its dependency types are not.
+		if l.discovery != nil && (!isTarget || !checkedTypeErrors(pkg, meta)) {
+			l.discovery.incomplete.Store(true)
+		}
+		return pkg, nil
+	}
+	if l.reusable != nil && !needFullState && !isWireImportPath(path) && meta.Export == "" && l.canReuseImports(meta) {
+		l.reusable[path] = tpkg
+	}
 	if needFullState && !isLocal {
 		artifact = artifactPolicy{}
 	}
-	if artifact.write && len(pkg.Errors) == 0 {
+	if artifact.write {
 		_ = l.writeArtifact(meta, tpkg, isLocal)
 	}
 	return pkg, nil
 }
 
+// checkedTypeErrors distinguishes errors in a fully checked injector from
+// secondary failures caused by a missing or incomplete import.
+func checkedTypeErrors(pkg *packages.Package, meta *packageMeta) bool {
+	if len(pkg.Errors) != len(pkg.TypeErrors) {
+		return false
+	}
+	for _, path := range meta.Imports {
+		if path == "unsafe" {
+			continue
+		}
+		dep := pkg.Imports[path]
+		if dep == nil || dep.Types == nil || !dep.Types.Complete() || len(dep.Errors) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (l *customTypedGraphLoader) artifactPolicy(meta *packageMeta, isTarget, isLocal bool) artifactPolicy {
-	if !loaderArtifactEnabled(l.env) || isTarget {
+	if l.source != nil || meta.Error != nil || l.requiredSource[meta.ImportPath] || !loaderArtifactEnabled(l.env) || isTarget {
 		return artifactPolicy{}
 	}
-	if !isLocal && packageImportsWire(meta) {
+	if !isLocal && needsWireSource(meta) {
 		return artifactPolicy{}
 	}
 	policy := artifactPolicy{write: true}
@@ -597,6 +481,7 @@ func (l *customTypedGraphLoader) linkPackageImports(pkg *packages.Package, meta 
 			return err
 		}
 		pkg.Imports[imp] = dep
+		pkg.IllTyped = pkg.IllTyped || dep.IllTyped
 	}
 	return nil
 }
@@ -607,6 +492,9 @@ func (l *customTypedGraphLoader) checkFiles(path string, checker *types.Checker,
 			err = unsupportedError{reason: fmt.Sprintf("typecheck panic in %s: %v", path, r)}
 		}
 	}()
+	if l.source != nil {
+		l.applyReleaseTags(files)
+	}
 	return checker.Files(files)
 }
 
@@ -685,7 +573,7 @@ func (l *customTypedGraphLoader) prefetchArtifacts() {
 	}
 	candidates := make([]string, 0, len(l.meta))
 	for path, meta := range l.meta {
-		_, isTarget := l.targets[path]
+		isTarget := !meta.DepOnly
 		isLocal := l.isLocalPackage(path, meta)
 		if l.artifactPolicy(meta, isTarget, isLocal).read {
 			candidates = append(candidates, path)
@@ -783,128 +671,12 @@ func (l *customTypedGraphLoader) isLocalPackage(importPath string, meta *package
 	return local
 }
 
-func (v *customValidator) importFromExport(path string) (*types.Package, error) {
-	if typed := v.packages[path]; typed != nil && typed.Complete() {
-		return typed, nil
-	}
-	if v.importer != nil {
-		if imported, err := v.importer.Import(path); err == nil {
-			v.packages[path] = imported
-			return imported, nil
-		}
-	}
-	meta := v.meta[path]
-	if meta == nil {
-		return nil, unsupportedError{reason: "missing dependency metadata"}
-	}
-	if meta.Export == "" {
-		return v.loadDependencyFromSource(path)
-	}
-	exportPath := meta.Export
-	if !filepath.IsAbs(exportPath) {
-		exportPath = filepath.Join(meta.Dir, exportPath)
-	}
-	f, err := os.Open(exportPath)
-	if err != nil {
-		return nil, unsupportedError{reason: "open export data"}
-	}
-	defer f.Close()
-	r, err := gcexportdata.NewReader(f)
-	if err != nil {
-		return nil, unsupportedError{reason: "read export data"}
-	}
-	view := make(map[string]*types.Package, len(v.packages))
-	for pkgPath, pkg := range v.packages {
-		view[pkgPath] = pkg
-	}
-	tpkg, err := gcexportdata.Read(r, v.fset, view, path)
-	if err != nil {
-		return v.loadDependencyFromSource(path)
-	}
-	v.packages[path] = tpkg
-	return tpkg, nil
-}
-
-func (v *customValidator) loadDependencyFromSource(path string) (*types.Package, error) {
-	if typed := v.packages[path]; typed != nil && typed.Complete() {
-		return typed, nil
-	}
-	meta := v.meta[path]
-	if meta == nil {
-		return nil, unsupportedError{reason: "missing source dependency metadata"}
-	}
-	if v.loading[path] {
-		if typed := v.packages[path]; typed != nil {
-			return typed, nil
-		}
-		return nil, unsupportedError{reason: "dependency cycle"}
-	}
-	v.loading[path] = true
-	defer delete(v.loading, path)
-
-	tpkg := v.packages[path]
-	if tpkg == nil {
-		tpkg = types.NewPackage(meta.ImportPath, meta.Name)
-		v.packages[path] = tpkg
-	}
-	files, errs := v.parseFiles(metaFiles(meta))
-	if len(errs) > 0 {
-		return nil, unsupportedError{reason: "dependency parse error"}
-	}
-	info := newTypesInfo()
-	cfg := &types.Config{
-		Importer: importerFunc(func(importPath string) (*types.Package, error) {
-			if importPath == "unsafe" {
-				return types.Unsafe, nil
-			}
-			target := resolvedImportTarget(meta, importPath)
-			if _, ok := v.touched[target]; ok {
-				checked, err := v.validatePackage(target)
-				if err != nil {
-					return nil, err
-				}
-				if len(checked.Errors) > 0 {
-					return nil, unsupportedError{reason: "touched dependency has validation errors"}
-				}
-				return v.packages[target], nil
-			}
-			return v.importFromExport(target)
-		}),
-		Sizes:            types.SizesFor("gc", runtime.GOARCH),
-		IgnoreFuncBodies: true,
-	}
-	if err := types.NewChecker(cfg, v.fset, tpkg, info).Files(files); err != nil {
-		return nil, unsupportedError{reason: "dependency typecheck error"}
-	}
-	return tpkg, nil
-}
-
-func (v *customValidator) parseFiles(names []string) ([]*ast.File, []packages.Error) {
-	files := make([]*ast.File, 0, len(names))
-	var errs []packages.Error
-	for _, name := range names {
-		src, err := os.ReadFile(name)
-		if err != nil {
-			errs = append(errs, packages.Error{Pos: name + ":1", Msg: err.Error(), Kind: packages.ParseError})
-			continue
-		}
-		f, err := parseGoSourceFile(v.fset, nil, name, src)
-		if err != nil {
-			errs = appendParseErrors(errs, name, err)
-		}
-		if f != nil {
-			files = append(files, f)
-		}
-	}
-	return files, errs
-}
-
 func (l *customTypedGraphLoader) parseFiles(names []string, isLocal bool) ([]*ast.File, []packages.Error) {
 	files := make([]*ast.File, 0, len(names))
 	var errs []packages.Error
 	for _, name := range names {
 		readStart := time.Now()
-		src, err := os.ReadFile(name)
+		src, err := l.discovery.readSource(name)
 		readDuration := time.Since(readStart)
 		l.stats.read += readDuration
 		l.stats.filesRead++
@@ -980,95 +752,6 @@ type importerFunc func(path string) (*types.Package, error)
 
 func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }
 
-func (v *customValidator) validateDeclaredImports(meta *packageMeta, files []*ast.File) []packages.Error {
-	var errs []packages.Error
-	for _, file := range files {
-		used := usedImportsInFile(file)
-		for _, spec := range file.Imports {
-			if spec == nil || spec.Path == nil {
-				continue
-			}
-			path := strings.Trim(spec.Path.Value, "\"")
-			if path == "" {
-				continue
-			}
-			target := resolvedImportTarget(meta, path)
-			name := importName(spec)
-			if name != "_" && name != "." {
-				if _, ok := used[name]; !ok {
-					errs = append(errs, packages.Error{
-						Pos:  v.fset.Position(spec.Pos()).String(),
-						Msg:  fmt.Sprintf("%q imported and not used", path),
-						Kind: packages.TypeError,
-					})
-					continue
-				}
-			}
-			if _, err := v.importFromExport(target); err != nil {
-				errs = append(errs, packages.Error{
-					Pos:  v.fset.Position(spec.Pos()).String(),
-					Msg:  fmt.Sprintf("could not import %s", path),
-					Kind: packages.TypeError,
-				})
-			}
-		}
-	}
-	return errs
-}
-
-func usedImportsInFile(file *ast.File) map[string]struct{} {
-	used := make(map[string]struct{})
-	ast.Inspect(file, func(node ast.Node) bool {
-		sel, ok := node.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		ident, ok := sel.X.(*ast.Ident)
-		if !ok || ident.Name == "" {
-			return true
-		}
-		used[ident.Name] = struct{}{}
-		return true
-	})
-	return used
-}
-
-func importName(spec *ast.ImportSpec) string {
-	if spec == nil || spec.Path == nil {
-		return ""
-	}
-	if spec.Name != nil && spec.Name.Name != "" {
-		return spec.Name.Name
-	}
-	path := strings.Trim(spec.Path.Value, "\"")
-	if path == "" {
-		return ""
-	}
-	if slash := strings.LastIndex(path, "/"); slash >= 0 {
-		path = path[slash+1:]
-	}
-	return path
-}
-
-func discoverTouchedMetadata(ctx context.Context, req TouchedValidationRequest) (map[string]*packageMeta, error) {
-	metas, _, err := loadCustomMeta(ctx, goListRequest{
-		WD:       req.WD,
-		Env:      req.Env,
-		Tags:     req.Tags,
-		Patterns: req.Touched,
-		NeedDeps: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	for _, touched := range req.Touched {
-		if _, ok := metas[touched]; !ok {
-			return nil, unsupportedError{reason: "missing touched package in metadata"}
-		}
-	}
-	return metas, nil
-}
-
 func normalizeImports(imports []string, importMap map[string]string) []string {
 	if len(imports) == 0 {
 		return nil
@@ -1099,12 +782,14 @@ func metaFiles(meta *packageMeta) []string {
 	return meta.GoFiles
 }
 
-// packageImportsWire reports whether the package directly imports the Wire
-// marker package. Such packages may define ProviderSet variables, which need
-// their source AST and type information for Wire's object cache.
-func packageImportsWire(meta *packageMeta) bool {
+// needsWireSource keeps provider set initializers and Google Wire's
+// unexported Bind convention marker, both absent from Go's export data.
+func needsWireSource(meta *packageMeta) bool {
 	if meta == nil {
 		return false
+	}
+	if WireImportPath(meta.ImportPath) == "github.com/google/wire" {
+		return true
 	}
 	for _, imp := range meta.Imports {
 		if isWireImportPath(imp) {
@@ -1122,14 +807,22 @@ func packageImportsWire(meta *packageMeta) bool {
 	return false
 }
 
-// isWireImportPath matches both the Google Wire and GoForj Wire marker packages,
-// including vendored import paths.
+// isWireImportPath recognizes both supported marker packages.
 func isWireImportPath(path string) bool {
+	return WireImportPath(path) != ""
+}
+
+// WireImportPath returns the canonical marker package path, or an empty
+// string for non-Wire imports. GOPATH may qualify paths with a vendor prefix.
+func WireImportPath(path string) string {
 	const vendorPart = "vendor/"
 	if i := strings.LastIndex(path, vendorPart); i != -1 && (i == 0 || path[i-1] == '/') {
 		path = path[i+len(vendorPart):]
 	}
-	return path == "github.com/goforj/wire" || path == "github.com/google/wire"
+	if path == "github.com/goforj/wire" || path == "github.com/google/wire" {
+		return path
+	}
+	return ""
 }
 
 func packageHasProviderSetVar(pkg *types.Package) bool {
@@ -1143,13 +836,6 @@ func packageHasProviderSetVar(pkg *types.Package) bool {
 		}
 	}
 	return false
-}
-
-func discoverySnapshotForMeta(meta map[string]*packageMeta, complete bool) *DiscoverySnapshot {
-	if !complete || len(meta) == 0 {
-		return nil
-	}
-	return &DiscoverySnapshot{meta: meta}
 }
 
 func isWorkspacePackage(workspaceRoot, dir string) bool {
@@ -1166,6 +852,8 @@ func isWorkspacePackage(workspaceRoot, dir string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// isLocalSourcePackage keeps source checks and cache invalidation in sync
+// for packages that can change independently of their module version.
 func isLocalSourcePackage(workspaceRoot string, meta *packageMeta) bool {
 	if meta == nil {
 		return false
@@ -1173,30 +861,30 @@ func isLocalSourcePackage(workspaceRoot string, meta *packageMeta) bool {
 	if isWorkspacePackage(workspaceRoot, meta.Dir) {
 		return true
 	}
+	// Go leaves the module directory empty for vendored packages. A workspace
+	// can share a vendor tree above the module containing the injector.
+	if mod := meta.Module; mod != nil && mod.Version != "" && mod.Dir == "" {
+		return true
+	}
 	mod := localSourceModule(meta.Module)
 	if mod == nil {
 		return false
 	}
-	if mod.Main {
+	if meta.ImportDir != "" && isWorkspacePackage(mod.Dir, meta.ImportDir) {
 		return true
 	}
-	return canonicalLoaderPath(mod.Dir) == canonicalLoaderPath(meta.Dir) || isWorkspacePackage(canonicalLoaderPath(mod.Dir), meta.Dir)
+	return isWorkspacePackage(canonicalLoaderPath(mod.Dir), meta.Dir)
 }
 
 func localSourceModule(mod *goListModule) *goListModule {
 	if mod == nil {
 		return nil
 	}
-	if mod.Replace != nil {
-		if local := localSourceModule(mod.Replace); local != nil {
-			return local
-		}
+	if mod.Replace != nil && mod.Replace.Dir != "" && mod.Replace.Version == "" {
+		return mod.Replace
 	}
 	if mod.Main && mod.Dir != "" {
 		return mod
-	}
-	if mod.Replace != nil && mod.Replace.Dir != "" {
-		return mod.Replace
 	}
 	return nil
 }
@@ -1223,25 +911,6 @@ func canonicalLoaderPath(path string) string {
 	return path
 }
 
-func startLoaderCPUProfile(env []string) (func(), error) {
-	path := envValue(env, "WIRE_LOADER_CPU_PROFILE")
-	if strings.TrimSpace(path) == "" {
-		return nil, nil
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := pprof.StartCPUProfile(f); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return func() {
-		pprof.StopCPUProfile()
-		_ = f.Close()
-	}, nil
-}
-
 func envValue(env []string, key string) string {
 	for i := len(env) - 1; i >= 0; i-- {
 		name, value, ok := strings.Cut(env[i], "=")
@@ -1252,22 +921,27 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
-func newCustomTypedGraphLoader(ctx context.Context, wd string, env []string, fset *token.FileSet, meta map[string]*packageMeta, targets map[string]struct{}, parseFile ParseFileFunc, discoveryDuration time.Duration) *customTypedGraphLoader {
+// newCustomTypedGraphLoader scopes the type checker and its mutable maps to a single request.
+func newCustomTypedGraphLoader(ctx context.Context, req PackageLoadRequest, meta map[string]*packageMeta) *customTypedGraphLoader {
+	if req.Fset == nil {
+		req.Fset = token.NewFileSet()
+	}
 	return &customTypedGraphLoader{
-		workspace:        detectModuleRoot(wd),
+		activeGo:         projectToolchain(ctx, req),
+		sizes:            types.SizesFor("gc", runtime.GOARCH),
+		discovery:        req.Discovery,
+		workspace:        detectModuleRoot(req.WD),
+		requiredSource:   req.SourcePackages,
 		ctx:              ctx,
-		env:              append([]string(nil), env...),
-		fset:             fset,
+		env:              req.Env,
+		fset:             req.Fset,
 		meta:             meta,
-		targets:          targets,
-		parseFile:        parseFile,
+		parseFile:        req.ParseFile,
 		packages:         make(map[string]*packages.Package, len(meta)),
 		typesPkgs:        make(map[string]*types.Package, len(meta)),
-		importer:         importerpkg.ForCompiler(token.NewFileSet(), "gc", nil),
-		loading:          make(map[string]bool, len(meta)),
-		isLocalCache:     make(map[string]bool, len(meta)),
-		artifactPrefetch: make(map[string]artifactPrefetchEntry, len(meta)),
-		stats:            typedLoadStats{discovery: discoveryDuration},
+		loading:          make(map[string]bool),
+		isLocalCache:     make(map[string]bool),
+		artifactPrefetch: make(map[string]artifactPrefetchEntry),
 	}
 }
 
@@ -1280,7 +954,7 @@ func packageStub(fset *token.FileSet, meta *packageMeta) *packages.Package {
 		Name:            meta.Name,
 		PkgPath:         meta.ImportPath,
 		Fset:            fset,
-		GoFiles:         append([]string(nil), metaFiles(meta)...),
+		GoFiles:         append([]string(nil), meta.GoFiles...),
 		CompiledGoFiles: append([]string(nil), metaFiles(meta)...),
 		Imports:         make(map[string]*packages.Package),
 		ExportFile:      meta.Export,
@@ -1303,34 +977,21 @@ func packageModule(mod *goListModule) *packages.Module {
 	}
 }
 
-func packageStubGraphFromMeta(fset *token.FileSet, meta map[string]*packageMeta) map[string]*packages.Package {
-	pkgs := make(map[string]*packages.Package, len(meta))
-	for path, m := range meta {
-		pkgs[path] = packageStub(fset, m)
-		appendPackageMetaError(pkgs[path], m)
+// appendPackageMetaError keeps Go's diagnostic for a package without usable source.
+func appendPackageMetaError(pkg *packages.Package, meta *packageMeta) {
+	if meta.Error != nil && strings.TrimSpace(meta.Error.Err) != "" {
+		pkg.Errors = append(pkg.Errors, meta.Error.diagnostic())
 	}
-	for path, m := range meta {
-		pkg := pkgs[path]
-		for _, imp := range m.Imports {
-			target := resolvedImportTarget(m, imp)
-			if dep := pkgs[target]; dep != nil {
-				pkg.Imports[imp] = dep
-			}
-		}
-	}
-	return pkgs
 }
 
-func appendPackageMetaError(pkg *packages.Package, meta *packageMeta) bool {
-	if pkg == nil || meta == nil || meta.Error == nil || strings.TrimSpace(meta.Error.Err) == "" {
-		return false
+// diagnostic preserves the location reported by Go. Native tools can also
+// supply a multiline error with its own trailing newline.
+func (e *goListError) diagnostic() packages.Error {
+	pos := e.Pos
+	if pos == "" {
+		pos = "-"
 	}
-	pkg.Errors = append(pkg.Errors, packages.Error{
-		Pos:  "-",
-		Msg:  meta.Error.Err,
-		Kind: packages.ListError,
-	})
-	return true
+	return packages.Error{Pos: pos, Msg: strings.TrimRight(e.Err, "\r\n"), Kind: packages.ListError}
 }
 
 func resolvedImportTarget(meta *packageMeta, importPath string) string {
@@ -1354,11 +1015,13 @@ func newTypesInfo() *types.Info {
 	}
 }
 
+// parseGoSourceFile leaves name resolution to go/types so the parser does not
+// allocate a second, incomplete object graph for each file.
 func parseGoSourceFile(fset *token.FileSet, parseFile ParseFileFunc, name string, src []byte) (*ast.File, error) {
 	if parseFile != nil {
 		return parseFile(fset, name, src)
 	}
-	return parser.ParseFile(fset, name, src, parser.AllErrors|parser.ParseComments)
+	return parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
 }
 
 func appendParseErrors(errs []packages.Error, name string, err error) []packages.Error {
@@ -1411,34 +1074,4 @@ func logTypedLoadStats(ctx context.Context, mode string, stats typedLoadStats) {
 	logInt(ctx, prefix+".artifact_hits", stats.artifactHits)
 	logInt(ctx, prefix+".artifact_misses", stats.artifactMisses)
 	logInt(ctx, prefix+".artifact_writes", stats.artifactWrites)
-}
-
-func touchedPackageStub(fset *token.FileSet, meta *packageMeta) *packages.Package {
-	return packageStub(fset, meta)
-}
-
-func metadataMatchesFingerprint(pkgPath string, meta map[string]*packageMeta, local []LocalPackageFingerprint) bool {
-	for _, fp := range local {
-		if fp.PkgPath != pkgPath {
-			continue
-		}
-		pm := meta[pkgPath]
-		if pm == nil {
-			return false
-		}
-		want := append([]string(nil), fp.Files...)
-		got := append([]string(nil), metaFiles(pm)...)
-		sort.Strings(want)
-		sort.Strings(got)
-		if len(want) != len(got) {
-			return false
-		}
-		for i := range want {
-			if filepath.Clean(want[i]) != filepath.Clean(got[i]) {
-				return false
-			}
-		}
-		return true
-	}
-	return true
 }

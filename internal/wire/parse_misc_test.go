@@ -286,7 +286,7 @@ func TestProcessBind(t *testing.T) {
 		Fun:  &ast.SelectorExpr{X: wireIdent, Sel: &ast.Ident{Name: "Bind"}},
 		Args: []ast.Expr{},
 	}
-	if _, err := processBind(fset, info, call); err == nil {
+	if _, err := processBind(fset, info, call, wirePkg); err == nil {
 		t.Fatal("expected arg count error")
 	}
 
@@ -295,13 +295,13 @@ func TestProcessBind(t *testing.T) {
 	call.Args = []ast.Expr{ifaceIdent, provIdent}
 	info.Types[ifaceIdent] = types.TypeAndValue{Type: types.Typ[types.Int]}
 	info.Types[provIdent] = types.TypeAndValue{Type: types.Typ[types.Int]}
-	if _, err := processBind(fset, info, call); err == nil {
+	if _, err := processBind(fset, info, call, wirePkg); err == nil {
 		t.Fatal("expected iface pointer error")
 	}
 
 	ptrToInt := types.NewPointer(types.Typ[types.Int])
 	info.Types[ifaceIdent] = types.TypeAndValue{Type: ptrToInt}
-	if _, err := processBind(fset, info, call); err == nil {
+	if _, err := processBind(fset, info, call, wirePkg); err == nil {
 		t.Fatal("expected pointer to non-interface error")
 	}
 
@@ -311,12 +311,12 @@ func TestProcessBind(t *testing.T) {
 	iface.Complete()
 	info.Types[ifaceIdent] = types.TypeAndValue{Type: types.NewPointer(iface)}
 	info.Types[provIdent] = types.TypeAndValue{Type: types.Typ[types.Int]}
-	if _, err := processBind(fset, info, call); err == nil {
+	if _, err := processBind(fset, info, call, wirePkg); err == nil {
 		t.Fatal("expected pointer requirement error")
 	}
 
 	info.Types[provIdent] = types.TypeAndValue{Type: types.NewPointer(types.Typ[types.Int])}
-	if _, err := processBind(fset, info, call); err == nil {
+	if _, err := processBind(fset, info, call, wirePkg); err == nil {
 		t.Fatal("expected implements error")
 	}
 
@@ -324,7 +324,7 @@ func TestProcessBind(t *testing.T) {
 	emptyIface.Complete()
 	info.Types[ifaceIdent] = types.TypeAndValue{Type: types.NewPointer(emptyIface)}
 	info.Types[provIdent] = types.TypeAndValue{Type: types.NewPointer(types.Typ[types.Int])}
-	if _, err := processBind(fset, info, call); err != nil {
+	if _, err := processBind(fset, info, call, wirePkg); err != nil {
 		t.Fatalf("expected success, got %v", err)
 	}
 }

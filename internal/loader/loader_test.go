@@ -37,6 +37,78 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+// TestMissingImportHint keeps Go's diagnostic for dependencies outside the
+// main module and for failures that a local generator cannot resolve.
+func TestMissingImportHint(t *testing.T) {
+	dir := canonicalLoaderPath(t.TempDir())
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.org/app\n")
+	writeTestFile(t, filepath.Join(dir, "sub", "go.mod"), "module example.org/app/sub\n")
+	check := func(t *testing.T, root string) {
+		t.Helper()
+		roots := []*packages.Package{{Module: &packages.Module{Main: true, Path: "example.org/app", Dir: root}}}
+		for _, tc := range []struct {
+			path, problem string
+			want          bool
+		}{
+			{"example.org/app/api", "no required module provides package ", true},
+			{"example.org/app/api", "cannot find module providing package ", true},
+			{"example.org/app/sub/api", "no required module provides package ", false},
+			{"example.org/apple", "no required module provides package ", false},
+			{"example.org/app/api", "build constraints exclude all Go files in ", false},
+		} {
+			dep := &packages.Package{PkgPath: tc.path, Errors: []packages.Error{{Kind: packages.ListError, Msg: tc.problem + tc.path}}}
+			if hint := missingImportHint(dep, roots); (hint != "") != tc.want {
+				t.Errorf("%s%s: hint = %q", tc.problem, tc.path, hint)
+			}
+		}
+	}
+	check(t, dir)
+	t.Run("symlinked module", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "app")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		check(t, link)
+	})
+}
+
+// TestBlankImportPositions requires matching source for every importer.
+// A partial graph cannot rule out a second import that supplies a type.
+func TestBlankImportPositions(t *testing.T) {
+	fset := token.NewFileSet()
+	parse := func(src string) *ast.File {
+		t.Helper()
+		f, err := parser.ParseFile(fset, "dep.go", "package dep\n"+src, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	blank := parse(`import _ "example.org/app/assets"`)
+	other := parse(`import "fmt"`)
+	missing := &packages.Package{PkgPath: "example.org/app/assets"}
+	dep := &packages.Package{
+		Module:          &packages.Module{Path: "example.org/app", Main: true},
+		Imports:         map[string]*packages.Package{missing.PkgPath: missing},
+		CompiledGoFiles: []string{"dep.go"},
+	}
+	root := &packages.Package{Imports: map[string]*packages.Package{"example.org/app/dep": dep}}
+	for _, files := range [][]*ast.File{nil, {other}, {blank, other}} {
+		dep.Syntax = files
+		if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 0 {
+			t.Fatalf("accepted incomplete or mismatched source: %v", got)
+		}
+	}
+	dep.Syntax = []*ast.File{blank}
+	if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 1 || got[0] != blank.Imports[0].Path.Pos() {
+		t.Fatalf("blank import positions = %v", got)
+	}
+	dep.Module.Main = false
+	if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 0 {
+		t.Fatalf("accepted an import outside the main module: %v", got)
+	}
+}
+
 func TestModeFromEnvDefaultAuto(t *testing.T) {
 	if got := ModeFromEnv(nil); got != ModeAuto {
 		t.Fatalf("ModeFromEnv(nil) = %q, want %q", got, ModeAuto)
@@ -63,53 +135,40 @@ func TestModeFromEnvIgnoresInvalidValues(t *testing.T) {
 	}
 }
 
+// TestFallbackLoaderReasonFromMode keeps explicit fallback distinct from
+// a source loader that could not handle the current build.
 func TestFallbackLoaderReasonFromMode(t *testing.T) {
-	l := New()
-
-	gotAuto, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      ".",
-		Env:     []string{},
-		Touched: []string{},
-		Mode:    ModeAuto,
-	})
-	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(auto) error = %v", err)
-	}
-	if gotAuto.Backend != ModeCustom {
-		t.Fatalf("auto backend = %q, want %q", gotAuto.Backend, ModeCustom)
-	}
-	if gotAuto.FallbackReason != FallbackReasonNone {
-		t.Fatalf("auto fallback reason = %q, want none", gotAuto.FallbackReason)
-	}
-
-	gotForced, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      ".",
-		Env:     []string{},
-		Touched: []string{},
-		Mode:    ModeFallback,
-	})
-	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(fallback) error = %v", err)
-	}
-	if gotForced.FallbackReason != FallbackReasonForcedFallback {
-		t.Fatalf("forced fallback reason = %q, want %q", gotForced.FallbackReason, FallbackReasonForcedFallback)
+	for _, tc := range []struct {
+		mode   Mode
+		want   FallbackReason
+		detail string
+	}{
+		{ModeFallback, FallbackReasonForcedFallback, ""},
+		{ModeAuto, FallbackReasonCustomUnsupported, "native package"},
+		{ModeCustom, FallbackReasonCustomUnsupported, "native package"},
+	} {
+		reason, detail := fallbackReasonDetail(tc.mode, "native package")
+		if reason != tc.want || detail != tc.detail {
+			t.Errorf("mode %s: got %s %q, want %s %q", tc.mode, reason, detail, tc.want, tc.detail)
+		}
 	}
 }
 
-func TestCustomTouchedValidationSuccess(t *testing.T) {
+// TestCustomPackageValidationSuccess checks a target that imports a standard library dependency.
+func TestCustomPackageValidationSuccess(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nimport \"fmt\"\n\nfunc Use() string { return fmt.Sprint(\"ok\") }\n")
 
-	l := New()
-	got, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Mode:    ModeCustom,
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/a"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -125,20 +184,21 @@ func TestCustomTouchedValidationSuccess(t *testing.T) {
 	}
 }
 
-func TestValidateTouchedPackagesAutoUsesCustomWhenSupported(t *testing.T) {
+// TestValidateRootPackagesAutoUsesCustomWhenSupported keeps supported source on the custom loader.
+func TestValidateRootPackagesAutoUsesCustomWhenSupported(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nfunc Use() string { return \"ok\" }\n")
 
-	l := New()
-	got, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Mode:    ModeAuto,
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/a"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeAuto,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(auto) error = %v", err)
+		t.Fatalf("LoadPackages(auto) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -148,20 +208,21 @@ func TestValidateTouchedPackagesAutoUsesCustomWhenSupported(t *testing.T) {
 	}
 }
 
-func TestCustomTouchedValidationTypeError(t *testing.T) {
+// TestCustomPackageValidationTypeError preserves errors in an injector package.
+func TestCustomPackageValidationTypeError(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nfunc Broken() int { return missing }\n")
 
-	l := New()
-	got, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Mode:    ModeCustom,
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/a"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -174,102 +235,63 @@ func TestCustomTouchedValidationTypeError(t *testing.T) {
 	}
 }
 
-func TestValidateTouchedPackagesCustomMatchesFallback(t *testing.T) {
+// TestValidateRootPackagesCustomMatchesFallback compares root packages across both loaders.
+func TestValidateRootPackagesCustomMatchesFallback(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n\ntype T struct{}\nfunc New() *T { return &T{} }\n")
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nimport \"example.com/app/dep\"\n\nfunc Use() *dep.T { return dep.New() }\n")
 
-	l := New()
-	custom, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/app"},
-		Mode:    ModeCustom,
+	custom, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
-	fallback, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/app"},
-		Mode:    ModeFallback,
+	fallback, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeFallback,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(fallback) error = %v", err)
+		t.Fatalf("LoadPackages(fallback) error = %v", err)
 	}
 	compareRootPackagesOnly(t, custom.Packages, fallback.Packages, false)
 }
 
-func TestValidateTouchedPackagesCustomMatchesFallbackTypeErrors(t *testing.T) {
+// TestValidateRootPackagesCustomMatchesFallbackTypeErrors compares type errors and locations across loaders.
+func TestValidateRootPackagesCustomMatchesFallbackTypeErrors(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nfunc Broken() int { return missing }\n")
 
-	l := New()
-	custom, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Mode:    ModeCustom,
+	custom, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/a"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
-	fallback, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Mode:    ModeFallback,
+	fallback, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"example.com/app/a"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeFallback,
 	})
 	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(fallback) error = %v", err)
+		t.Fatalf("LoadPackages(fallback) error = %v", err)
 	}
 	compareRootPackagesOnly(t, custom.Packages, fallback.Packages, false)
-}
-
-func TestValidateTouchedPackagesAutoReportsFallbackDetail(t *testing.T) {
-	root := t.TempDir()
-	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
-	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nfunc Use() string { return \"ok\" }\n")
-
-	l := New()
-	got, err := l.ValidateTouchedPackages(context.Background(), TouchedValidationRequest{
-		WD:      root,
-		Env:     os.Environ(),
-		Touched: []string{"example.com/app/a"},
-		Local: []LocalPackageFingerprint{
-			{
-				PkgPath:     "example.com/app/a",
-				ContentHash: "wrong",
-				ShapeHash:   "wrong",
-				Files:       []string{filepath.Join(root, "a", "a.go")},
-			},
-		},
-		Mode: ModeAuto,
-	})
-	if err != nil {
-		t.Fatalf("ValidateTouchedPackages(auto) error = %v", err)
-	}
-	switch got.Backend {
-	case ModeCustom:
-		if got.FallbackReason != FallbackReasonNone {
-			t.Fatalf("fallback reason = %q, want empty for custom backend", got.FallbackReason)
-		}
-		if got.FallbackDetail != "" {
-			t.Fatalf("fallback detail = %q, want empty for custom backend", got.FallbackDetail)
-		}
-	case ModeFallback:
-		if got.FallbackReason != FallbackReasonCustomUnsupported {
-			t.Fatalf("fallback reason = %q, want %q", got.FallbackReason, FallbackReasonCustomUnsupported)
-		}
-		if got.FallbackDetail != "metadata fingerprint mismatch" {
-			t.Fatalf("fallback detail = %q, want %q", got.FallbackDetail, "metadata fingerprint mismatch")
-		}
-	default:
-		t.Fatalf("backend = %q, want %q or %q", got.Backend, ModeCustom, ModeFallback)
-	}
 }
 
 func TestLoadRootGraphFallback(t *testing.T) {
@@ -277,16 +299,15 @@ func TestLoadRootGraphFallback(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nimport _ \"fmt\"\n")
 
-	l := New()
-	got, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       root,
-		Env:      os.Environ(),
-		Patterns: []string{"./app"},
-		NeedDeps: true,
-		Mode:     ModeFallback,
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"./app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeFallback,
 	})
 	if err != nil {
-		t.Fatalf("LoadRootGraph error = %v", err)
+		t.Fatalf("LoadPackages error = %v", err)
 	}
 	if got.Backend != ModeFallback {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeFallback)
@@ -305,16 +326,15 @@ func TestLoadRootGraphCustom(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nimport _ \"example.com/app/dep\"\n")
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n")
 
-	l := New()
-	got, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       root,
-		Env:      os.Environ(),
-		Patterns: []string{"./app"},
-		NeedDeps: true,
-		Mode:     ModeCustom,
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"./app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
 	})
 	if err != nil {
-		t.Fatalf("LoadRootGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -336,17 +356,16 @@ func TestLoadRootGraphAutoUsesCustomWhenSupported(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nimport _ \"example.com/app/dep\"\n")
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n")
 
-	l := New()
-	got, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       root,
-		Env:      os.Environ(),
-		Patterns: []string{"./app"},
-		NeedDeps: true,
-		Mode:     ModeAuto,
-		Fset:     token.NewFileSet(),
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"./app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeAuto,
+		Fset:       token.NewFileSet(),
 	})
 	if err != nil {
-		t.Fatalf("LoadRootGraph(auto) error = %v", err)
+		t.Fatalf("LoadPackages(auto) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -476,11 +495,11 @@ func TestLoadTypedPackageGraphFallback(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\n\nfunc Value() int { return 42 }\n")
 
 	var parseCalls int
-	l := New()
-	got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeFallback,
 		Fset:       token.NewFileSet(),
@@ -490,7 +509,7 @@ func TestLoadTypedPackageGraphFallback(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph error = %v", err)
+		t.Fatalf("LoadPackages error = %v", err)
 	}
 	if got.Backend != ModeFallback {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeFallback)
@@ -513,11 +532,11 @@ func TestLoadTypedPackageGraphCustom(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nimport \"example.com/app/dep\"\n\nfunc Init() *dep.T { return dep.New() }\n")
 
 	var parseCalls int
-	l := New()
-	got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeCustom,
 		Fset:       token.NewFileSet(),
@@ -527,7 +546,7 @@ func TestLoadTypedPackageGraphCustom(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -557,11 +576,10 @@ func TestLoadTypedPackageGraphAutoUsesCustomWhenSupported(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n\ntype T struct{}\nfunc New() *T { return &T{} }\n")
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nimport \"example.com/app/dep\"\n\nfunc Init() *dep.T { return dep.New() }\n")
 
-	l := New()
-	got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeAuto,
 		Fset:       token.NewFileSet(),
@@ -570,7 +588,7 @@ func TestLoadTypedPackageGraphAutoUsesCustomWhenSupported(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(auto) error = %v", err)
+		t.Fatalf("LoadPackages(auto) error = %v", err)
 	}
 	if got.Backend != ModeCustom {
 		t.Fatalf("backend = %q, want %q", got.Backend, ModeCustom)
@@ -582,11 +600,10 @@ func TestLoadTypedPackageGraphCustomKeepsExternalPackagesLight(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nimport \"fmt\"\n\nfunc Init() string { return fmt.Sprint(\"ok\") }\n")
 
-	l := New()
-	got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeCustom,
 		Fset:       token.NewFileSet(),
@@ -595,7 +612,7 @@ func TestLoadTypedPackageGraphCustomKeepsExternalPackagesLight(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
 	rootPkg := got.Packages[0]
 	fmtPkg := rootPkg.Imports["fmt"]
@@ -766,11 +783,11 @@ func TestLoadTypedPackageGraphCustomExternalArtifactCache(t *testing.T) {
 
 	run := func() int {
 		var parseCalls int
-		l := New()
-		got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+
+		got, err := LoadPackages(context.Background(), PackageLoadRequest{
 			WD:         root,
 			Env:        env,
-			Package:    "example.com/app/app",
+			Patterns:   []string{"example.com/app/app"},
 			Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 			LoaderMode: ModeCustom,
 			Fset:       token.NewFileSet(),
@@ -780,7 +797,7 @@ func TestLoadTypedPackageGraphCustomExternalArtifactCache(t *testing.T) {
 			},
 		})
 		if err != nil {
-			t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+			t.Fatalf("LoadPackages(custom) error = %v", err)
 		}
 		rootPkg := got.Packages[0]
 		if rootPkg.Imports["fmt"] == nil {
@@ -818,11 +835,11 @@ func TestLoadTypedPackageGraphCustomExternalArtifactCacheReportsHits(t *testing.
 		ctx := WithTiming(context.Background(), func(label string, _ time.Duration) {
 			labels = append(labels, label)
 		})
-		l := New()
-		_, err := l.LoadTypedPackageGraph(ctx, LazyLoadRequest{
+
+		_, err := LoadPackages(ctx, PackageLoadRequest{
 			WD:         root,
 			Env:        env,
-			Package:    "example.com/app/app",
+			Patterns:   []string{"example.com/app/app"},
 			Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 			LoaderMode: ModeCustom,
 			Fset:       token.NewFileSet(),
@@ -831,17 +848,17 @@ func TestLoadTypedPackageGraphCustomExternalArtifactCacheReportsHits(t *testing.
 			},
 		})
 		if err != nil {
-			t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+			t.Fatalf("LoadPackages(custom) error = %v", err)
 		}
 		return labels
 	}
 
 	_ = run()
 	second := run()
-	if !hasPrefixLabel(second, "loader.custom.lazy.artifact_hits=") {
+	if !hasPrefixLabel(second, "loader.custom.typed.artifact_hits=") {
 		t.Fatalf("second run labels missing artifact hit count: %v", second)
 	}
-	if !containsPositiveIntLabel(second, "loader.custom.lazy.artifact_hits=") {
+	if !containsPositiveIntLabel(second, "loader.custom.typed.artifact_hits=") {
 		t.Fatalf("second run artifact hit count was not positive: %v", second)
 	}
 }
@@ -883,12 +900,12 @@ func TestLoadTypedPackageGraphCustomArtifactCacheReplacedModuleSourceChange(t *t
 		loaderArtifactDirEnv+"="+artifactDir,
 	)
 
-	load := func(mode Mode) (*LazyLoadResult, error) {
-		l := New()
-		return l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	load := func(mode Mode) (*PackageLoadResult, error) {
+
+		return LoadPackages(context.Background(), PackageLoadRequest{
 			WD:         appRoot,
 			Env:        env,
-			Package:    "example.com/app/app",
+			Patterns:   []string{"example.com/app/app"},
 			Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 			LoaderMode: mode,
 			Fset:       token.NewFileSet(),
@@ -900,7 +917,7 @@ func TestLoadTypedPackageGraphCustomArtifactCacheReplacedModuleSourceChange(t *t
 
 	first, err := load(ModeCustom)
 	if err != nil {
-		t.Fatalf("first LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("first LoadPackages(custom) error = %v", err)
 	}
 	if len(first.Packages) != 1 || len(first.Packages[0].Errors) != 0 {
 		t.Fatalf("first custom load returned errors: %+v", first.Packages)
@@ -933,7 +950,7 @@ func TestLoadTypedPackageGraphCustomArtifactCacheReplacedModuleSourceChange(t *t
 
 	custom, err := load(ModeCustom)
 	if err != nil {
-		t.Fatalf("second LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("second LoadPackages(custom) error = %v", err)
 	}
 	if len(custom.Packages) != 1 {
 		t.Fatalf("second custom packages len = %d, want 1", len(custom.Packages))
@@ -944,7 +961,7 @@ func TestLoadTypedPackageGraphCustomArtifactCacheReplacedModuleSourceChange(t *t
 
 	fallback, err := load(ModeFallback)
 	if err != nil {
-		t.Fatalf("second LoadTypedPackageGraph(fallback) error = %v", err)
+		t.Fatalf("second LoadPackages(fallback) error = %v", err)
 	}
 	compareRootPackagesOnly(t, custom.Packages, fallback.Packages, true)
 }
@@ -1274,12 +1291,16 @@ func TestLoadTypedPackageGraphCustomDiscoveryCacheReplacedSiblingOutsideWorkspac
 	}, "\n"))
 
 	env := append(os.Environ(), "HOME="+homeDir)
-	rootLoad := loadRootGraphForTest(t, appRoot, env, []string{"./app"}, ModeCustom)
-	if rootLoad.Discovery == nil {
+	cache, err := DiscoverGeneration[struct{}](t.Context(), PackageLoadRequest{WD: appRoot, Env: env, Patterns: []string{"./app"}}, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := cache.Discovery()
+	if discovery == nil {
 		t.Fatal("expected discovery snapshot from custom root load")
 	}
 
-	first := loadTypedPackageGraphWithDiscoveryForTest(t, appRoot, env, "example.com/app/app", ModeCustom, rootLoad.Discovery)
+	first := loadTypedPackageGraphWithDiscoveryForTest(t, appRoot, env, "example.com/app/app", ModeCustom, discovery)
 	if len(first.Packages) != 1 || len(first.Packages[0].Errors) != 0 {
 		t.Fatalf("first custom load returned errors: %+v", first.Packages)
 	}
@@ -1309,7 +1330,7 @@ func TestLoadTypedPackageGraphCustomDiscoveryCacheReplacedSiblingOutsideWorkspac
 		"",
 	}, "\n"))
 
-	custom := loadTypedPackageGraphWithDiscoveryForTest(t, appRoot, env, "example.com/app/app", ModeCustom, rootLoad.Discovery)
+	custom := loadTypedPackageGraphWithDiscoveryForTest(t, appRoot, env, "example.com/app/app", ModeCustom, discovery)
 	fallback := loadTypedPackageGraphForTest(t, appRoot, env, "example.com/app/app", ModeFallback)
 	compareRootPackagesOnly(t, custom.Packages, fallback.Packages, true)
 	comparePackageByPath(t, custom.Packages, fallback.Packages, "example.com/dep", false)
@@ -1607,7 +1628,7 @@ func TestLoadTypedPackageGraphCustomGoWorkWorkspaceParity(t *testing.T) {
 		"",
 	}, "\n"))
 
-	env := append(os.Environ(), "HOME="+homeDir)
+	env := append(os.Environ(), "HOME="+homeDir, "GOWORK="+filepath.Join(root, "go.work"))
 	first := loadTypedPackageGraphForTest(t, appRoot, env, "example.com/app/app", ModeCustom)
 	if len(first.Packages) != 1 || len(first.Packages[0].Errors) != 0 {
 		t.Fatalf("first custom load returned errors: %+v", first.Packages)
@@ -2628,7 +2649,6 @@ func TestRunGoListIncludesExportDataForReplacedModule(t *testing.T) {
 		WD:       appRoot,
 		Env:      append(os.Environ(), "GOCACHE="+goCacheDir, "GOMODCACHE="+goModCacheDir),
 		Patterns: []string{"example.com/app/app"},
-		NeedDeps: true,
 	})
 	if err != nil {
 		t.Fatalf("runGoList() error = %v", err)
@@ -2690,7 +2710,6 @@ func TestLoadTypedPackageGraphCustomReplaceTargetWithExportDataWarmParity(t *tes
 		WD:       appRoot,
 		Env:      env,
 		Patterns: []string{"example.com/app/app"},
-		NeedDeps: true,
 	})
 	if err != nil {
 		t.Fatalf("runGoList() error = %v", err)
@@ -2783,7 +2802,6 @@ func TestLoadTypedPackageGraphCustomReplaceTargetWithoutExportDataWarmParity(t *
 		WD:       appRoot,
 		Env:      env,
 		Patterns: []string{"example.com/app/app"},
-		NeedDeps: true,
 	})
 	if err != nil {
 		t.Fatalf("runGoList(first) error = %v", err)
@@ -2812,7 +2830,6 @@ func TestLoadTypedPackageGraphCustomReplaceTargetWithoutExportDataWarmParity(t *
 		WD:       appRoot,
 		Env:      env,
 		Patterns: []string{"example.com/app/app"},
-		NeedDeps: true,
 	})
 	if err != nil {
 		t.Fatalf("runGoList(second) error = %v", err)
@@ -2834,8 +2851,8 @@ func TestLoadTypedPackageGraphCustomExternalArtifactCacheRealAppParity(t *testin
 	}
 	artifactDir := t.TempDir()
 	load := func(env []string) (map[string]*packages.Package, error) {
-		l := New()
-		got, err := l.LoadPackages(context.Background(), PackageLoadRequest{
+
+		got, err := LoadPackages(context.Background(), PackageLoadRequest{
 			WD:         root,
 			Env:        env,
 			Patterns:   []string{"."},
@@ -2922,28 +2939,27 @@ func TestLoadRootGraphCustomMatchesFallback(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n")
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nimport _ \"example.com/app/dep\"\n")
 
-	l := New()
-	custom, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       root,
-		Env:      os.Environ(),
-		Patterns: []string{"./app"},
-		NeedDeps: true,
-		Mode:     ModeCustom,
-		Fset:     token.NewFileSet(),
+	custom, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"./app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeCustom,
+		Fset:       token.NewFileSet(),
 	})
 	if err != nil {
-		t.Fatalf("LoadRootGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
-	fallback, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       root,
-		Env:      os.Environ(),
-		Patterns: []string{"./app"},
-		NeedDeps: true,
-		Mode:     ModeFallback,
-		Fset:     token.NewFileSet(),
+	fallback, err := LoadPackages(context.Background(), PackageLoadRequest{
+		WD:         root,
+		Env:        os.Environ(),
+		Patterns:   []string{"./app"},
+		Mode:       packages.LoadAllSyntax,
+		LoaderMode: ModeFallback,
+		Fset:       token.NewFileSet(),
 	})
 	if err != nil {
-		t.Fatalf("LoadRootGraph(fallback) error = %v", err)
+		t.Fatalf("LoadPackages(fallback) error = %v", err)
 	}
 	comparePackageGraphs(t, custom.Packages, fallback.Packages, false)
 }
@@ -2954,11 +2970,10 @@ func TestLoadTypedPackageGraphCustomMatchesFallback(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "dep", "dep.go"), "package dep\n\ntype T struct{}\nfunc New() *T { return &T{} }\n")
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nimport \"example.com/app/dep\"\n\nfunc Init() *dep.T { return dep.New() }\n")
 
-	l := New()
-	custom, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	custom, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeCustom,
 		Fset:       token.NewFileSet(),
@@ -2967,12 +2982,12 @@ func TestLoadTypedPackageGraphCustomMatchesFallback(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
-	fallback, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	fallback, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeFallback,
 		Fset:       token.NewFileSet(),
@@ -2981,7 +2996,7 @@ func TestLoadTypedPackageGraphCustomMatchesFallback(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(fallback) error = %v", err)
+		t.Fatalf("LoadPackages(fallback) error = %v", err)
 	}
 	comparePackageGraphs(t, custom.Packages, fallback.Packages, true)
 }
@@ -2991,11 +3006,10 @@ func TestLoadTypedPackageGraphCustomMatchesFallbackTypeErrors(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.19\n")
 	writeTestFile(t, filepath.Join(root, "app", "wire.go"), "package app\n\nfunc Broken() int { return missing }\n")
 
-	l := New()
-	custom, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	custom, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeCustom,
 		Fset:       token.NewFileSet(),
@@ -3004,12 +3018,12 @@ func TestLoadTypedPackageGraphCustomMatchesFallbackTypeErrors(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(custom) error = %v", err)
+		t.Fatalf("LoadPackages(custom) error = %v", err)
 	}
-	fallback, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+	fallback, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         root,
 		Env:        os.Environ(),
-		Package:    "example.com/app/app",
+		Patterns:   []string{"example.com/app/app"},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: ModeFallback,
 		Fset:       token.NewFileSet(),
@@ -3018,7 +3032,7 @@ func TestLoadTypedPackageGraphCustomMatchesFallbackTypeErrors(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(fallback) error = %v", err)
+		t.Fatalf("LoadPackages(fallback) error = %v", err)
 	}
 	comparePackageGraphs(t, custom.Packages, fallback.Packages, true)
 }
@@ -3162,14 +3176,14 @@ func collectGraph(roots []*packages.Package) map[string]*packages.Package {
 	return out
 }
 
-func loadTypedPackageGraphForTest(t *testing.T, wd string, env []string, pkg string, mode Mode) *LazyLoadResult {
+func loadTypedPackageGraphForTest(t *testing.T, wd string, env []string, pkg string, mode Mode) *PackageLoadResult {
 	return loadTypedPackageGraphWithDiscoveryForTest(t, wd, env, pkg, mode, nil)
 }
 
 func loadPackagesForTest(t *testing.T, wd string, env []string, patterns []string, mode Mode) *PackageLoadResult {
 	t.Helper()
-	l := New()
-	got, err := l.LoadPackages(context.Background(), PackageLoadRequest{
+
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         wd,
 		Env:        env,
 		Patterns:   patterns,
@@ -3186,13 +3200,13 @@ func loadPackagesForTest(t *testing.T, wd string, env []string, patterns []strin
 	return got
 }
 
-func loadTypedPackageGraphWithDiscoveryForTest(t *testing.T, wd string, env []string, pkg string, mode Mode, discovery *DiscoverySnapshot) *LazyLoadResult {
+func loadTypedPackageGraphWithDiscoveryForTest(t *testing.T, wd string, env []string, pkg string, mode Mode, discovery *DiscoverySnapshot) *PackageLoadResult {
 	t.Helper()
-	l := New()
-	got, err := l.LoadTypedPackageGraph(context.Background(), LazyLoadRequest{
+
+	got, err := LoadPackages(context.Background(), PackageLoadRequest{
 		WD:         wd,
 		Env:        env,
-		Package:    pkg,
+		Patterns:   []string{pkg},
 		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedExportFile,
 		LoaderMode: mode,
 		Fset:       token.NewFileSet(),
@@ -3202,24 +3216,7 @@ func loadTypedPackageGraphWithDiscoveryForTest(t *testing.T, wd string, env []st
 		Discovery: discovery,
 	})
 	if err != nil {
-		t.Fatalf("LoadTypedPackageGraph(%q, %q) error = %v", wd, mode, err)
-	}
-	return got
-}
-
-func loadRootGraphForTest(t *testing.T, wd string, env []string, patterns []string, mode Mode) *RootLoadResult {
-	t.Helper()
-	l := New()
-	got, err := l.LoadRootGraph(context.Background(), RootLoadRequest{
-		WD:       wd,
-		Env:      env,
-		Patterns: patterns,
-		NeedDeps: true,
-		Mode:     mode,
-		Fset:     token.NewFileSet(),
-	})
-	if err != nil {
-		t.Fatalf("LoadRootGraph(%q, %q) error = %v", wd, mode, err)
+		t.Fatalf("LoadPackages(%q, %q) error = %v", wd, mode, err)
 	}
 	return got
 }

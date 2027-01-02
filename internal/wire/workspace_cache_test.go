@@ -97,8 +97,8 @@ func Initialize() *baseapp.Application { wire.Build(baseapp.Set); return nil }
 				for i := 0; i < 3; i++ {
 					generate()
 				}
-				_, _, _, hit := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
-				if !hit {
+				cache := prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+				if cache == nil || len(cache.Results) != 2 {
 					t.Fatal("output cache was not warm before the provider edit")
 				}
 				write("baseapp/provider.go", `package baseapp
@@ -124,8 +124,8 @@ var Set = wire.NewSet(NewApplication)
 				for i := 0; i < 3; i++ {
 					generate()
 				}
-				_, _, _, hit = prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
-				if !hit {
+				cache = prepareGenerateOutputCache(context.Background(), wd, env, patterns, &GenerateOptions{})
+				if cache == nil || len(cache.Results) != 2 {
 					t.Fatal("output cache was not warm before introducing the missing dependency")
 				}
 				write("baseapp/provider.go", `package baseapp

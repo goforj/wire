@@ -10,6 +10,7 @@ import (
 
 // MissingProviderError retains the dependency path for callers that need more than the original error text.
 type MissingProviderError struct {
+	providerPositions
 	// Expected and Available use package names for terminal output only.
 	Expected    string       `json:"-"`
 	Available   string       `json:"-"`

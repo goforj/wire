@@ -16,7 +16,35 @@ package wire
 
 import (
 	"go/token"
+	"go/types"
 )
+
+// providerPositions records which imported providers need their original
+// source columns restored before the diagnostic can be displayed.
+type providerPositions []string
+
+// requiredSources identifies packages to reload before rendering a provider diagnostic.
+func (p providerPositions) requiredSources() []string { return p }
+
+// providerSourceError identifies an initializer or source position that was
+// omitted from a package's public declarations.
+type providerSourceError struct {
+	error
+	providerPositions
+}
+
+// providerPosition records the package when Go export data supplied a line
+// without a reliable column.
+func (p *providerPositions) providerPosition(pkg *types.Package, pos token.Position) string {
+	if pos.Column <= 1 {
+		var path string
+		if pkg != nil {
+			path = pkg.Path()
+		}
+		*p = append(*p, path)
+	}
+	return pos.String()
+}
 
 // errorCollector manages a list of errors. The zero value is an empty list.
 type errorCollector struct {

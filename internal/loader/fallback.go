@@ -22,8 +22,6 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-type defaultLoader struct{}
-
 func fallbackReasonDetail(mode Mode, detail string) (FallbackReason, string) {
 	switch mode {
 	case ModeFallback:
@@ -33,16 +31,29 @@ func fallbackReasonDetail(mode Mode, detail string) (FallbackReason, string) {
 	}
 }
 
-func (defaultLoader) LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResult, error) {
+// LoadPackages keeps the package driver and the older custom loader available
+// only to callers who explicitly request them.
+func LoadPackages(ctx context.Context, req PackageLoadRequest) (*PackageLoadResult, error) {
+	if req.LoaderMode != ModeCustom && req.LoaderMode != ModeFallback {
+		return loadInjectorDeclarations(ctx, req)
+	}
 	var unsupported unsupportedError
 	if req.LoaderMode != ModeFallback {
-		result, err := loadPackagesCustom(ctx, req)
+		result, err := loadPackagesCustom(ctx, req, false)
 		if err == nil {
 			return result, nil
 		}
 		if !errors.As(err, &unsupported) {
 			return nil, err
 		}
+	}
+	// The package driver selects and reads its own files. Its results cannot
+	// be published under the earlier discovery snapshot's fingerprints.
+	if req.Discovery != nil {
+		req.Discovery.stale.Store(true)
+	}
+	if err := checkOverlay(ctx, goListRequest{WD: req.WD, Env: req.Env}); err != nil {
+		return nil, err
 	}
 	result := &PackageLoadResult{
 		Backend: ModeFallback,
@@ -52,8 +63,8 @@ func (defaultLoader) LoadPackages(ctx context.Context, req PackageLoadRequest) (
 		Context:    ctx,
 		Mode:       req.Mode,
 		Dir:        req.WD,
-		Env:        req.Env,
-		BuildFlags: []string{"-tags=wireinject"},
+		Env:        packageSelectionEnv(req.Env),
+		BuildFlags: []string{"-tags=" + wireBuildTags(req.Tags)},
 		Fset:       req.Fset,
 	}
 	if cfg.Fset == nil {
@@ -62,139 +73,11 @@ func (defaultLoader) LoadPackages(ctx context.Context, req PackageLoadRequest) (
 	if req.ParseFile != nil {
 		cfg.ParseFile = req.ParseFile
 	}
-	if req.Tags != "" {
-		cfg.BuildFlags[0] += " " + req.Tags
-	}
 	escaped := make([]string, len(req.Patterns))
 	for i := range req.Patterns {
 		escaped[i] = "pattern=" + req.Patterns[i]
 	}
 	pkgs, err := packages.Load(cfg, escaped...)
-	if err != nil {
-		return nil, err
-	}
-	result.Packages = pkgs
-	return result, nil
-}
-
-func (defaultLoader) LoadRootGraph(ctx context.Context, req RootLoadRequest) (*RootLoadResult, error) {
-	var unsupported unsupportedError
-	if req.Mode != ModeFallback {
-		result, err := loadRootGraphCustom(ctx, req)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.As(err, &unsupported) {
-			return nil, err
-		}
-	}
-	result := &RootLoadResult{
-		Backend: ModeFallback,
-	}
-	result.FallbackReason, result.FallbackDetail = fallbackReasonDetail(req.Mode, unsupported.reason)
-	cfg := &packages.Config{
-		Context:    ctx,
-		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports,
-		Dir:        req.WD,
-		Env:        req.Env,
-		BuildFlags: []string{"-tags=wireinject"},
-		Fset:       req.Fset,
-	}
-	if req.NeedDeps {
-		cfg.Mode |= packages.NeedDeps
-	}
-	if req.Fset == nil {
-		cfg.Fset = token.NewFileSet()
-	}
-	if req.Tags != "" {
-		cfg.BuildFlags[0] += " " + req.Tags
-	}
-	escaped := make([]string, len(req.Patterns))
-	for i := range req.Patterns {
-		escaped[i] = "pattern=" + req.Patterns[i]
-	}
-	pkgs, err := packages.Load(cfg, escaped...)
-	if err != nil {
-		return nil, err
-	}
-	result.Packages = pkgs
-	return result, nil
-}
-
-func (defaultLoader) LoadTypedPackageGraph(ctx context.Context, req LazyLoadRequest) (*LazyLoadResult, error) {
-	var unsupported unsupportedError
-	if req.LoaderMode != ModeFallback {
-		result, err := loadTypedPackageGraphCustom(ctx, req)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.As(err, &unsupported) {
-			return nil, err
-		}
-	}
-	result := &LazyLoadResult{
-		Backend: ModeFallback,
-	}
-	result.FallbackReason, result.FallbackDetail = fallbackReasonDetail(req.LoaderMode, unsupported.reason)
-	cfg := &packages.Config{
-		Context:    ctx,
-		Mode:       req.Mode,
-		Dir:        req.WD,
-		Env:        req.Env,
-		BuildFlags: []string{"-tags=wireinject"},
-		Fset:       req.Fset,
-	}
-	if cfg.Fset == nil {
-		cfg.Fset = token.NewFileSet()
-	}
-	if req.ParseFile != nil {
-		cfg.ParseFile = req.ParseFile
-	}
-	if req.Tags != "" {
-		cfg.BuildFlags[0] += " " + req.Tags
-	}
-	pkgs, err := packages.Load(cfg, "pattern="+req.Package)
-	if err != nil {
-		return nil, err
-	}
-	result.Packages = pkgs
-	return result, nil
-}
-
-func (defaultLoader) ValidateTouchedPackages(ctx context.Context, req TouchedValidationRequest) (*TouchedValidationResult, error) {
-	var unsupported unsupportedError
-	if req.Mode != ModeFallback {
-		result, err := validateTouchedPackagesCustom(ctx, req)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.As(err, &unsupported) {
-			return nil, err
-		}
-	}
-	return validateTouchedPackagesFallback(ctx, req, unsupported.reason)
-}
-
-func validateTouchedPackagesFallback(ctx context.Context, req TouchedValidationRequest, detail string) (*TouchedValidationResult, error) {
-	result := &TouchedValidationResult{
-		Backend: ModeFallback,
-	}
-	result.FallbackReason, result.FallbackDetail = fallbackReasonDetail(req.Mode, detail)
-	if len(req.Touched) == 0 {
-		return result, nil
-	}
-	cfg := &packages.Config{
-		Context:    ctx,
-		Mode:       packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedExportsFile | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesSizes,
-		Dir:        req.WD,
-		Env:        req.Env,
-		BuildFlags: []string{"-tags=wireinject"},
-		Fset:       token.NewFileSet(),
-	}
-	if req.Tags != "" {
-		cfg.BuildFlags[0] += " " + req.Tags
-	}
-	pkgs, err := packages.Load(cfg, req.Touched...)
 	if err != nil {
 		return nil, err
 	}

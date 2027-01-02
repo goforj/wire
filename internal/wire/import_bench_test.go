@@ -1522,3 +1522,60 @@ func importBenchRepoRoot() (string, error) {
 	}
 	return filepath.Clean(filepath.Join(wd, "..", "..")), nil
 }
+
+// BenchmarkInjectorDeclarations measures CLI generation with dependencies used only by provider bodies.
+func BenchmarkInjectorDeclarations(b *testing.B) {
+	repo, err := importBenchRepoRoot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	bin := buildWireBinary(b, repo, "wire")
+	for _, name := range []string{"local-high", "external-high"} {
+		profile, err := importBenchAppProfile(name)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(name+"/fresh", func(b *testing.B) {
+			benchmarkFreshGeneration(b, bin, repo, profile)
+		})
+		for _, variant := range []string{"unchanged", "body", "shape"} {
+			b.Run(name+"/"+variant, func(b *testing.B) {
+				benchmarkCurrentWireAppScenario(b, bin, repo, profile.localPkgs, profile.depPkgs, profile.external, variant)
+			})
+		}
+	}
+}
+
+// benchmarkFreshGeneration uses a new source directory for every first run.
+// Dependencies are already available, but Go has no exports for this checkout.
+// The repeat includes the generated file that was absent during discovery.
+func benchmarkFreshGeneration(b *testing.B, bin, repo string, profile appBenchProfile) {
+	caches := newBenchCaches(b)
+	newCheckout := func() string {
+		dir := createAppShapeBenchFixture(b, profile.localPkgs, profile.depPkgs, profile.external, currentWireModulePath, repo)
+		prepareBenchModule(b, dir, caches)
+		return dir
+	}
+	seed := newCheckout()
+	runWireBenchCommand(b, bin, seed, caches)
+	want, err := os.ReadFile(filepath.Join(seed, "wire_gen.go"))
+	if err != nil || len(want) == 0 {
+		b.Fatalf("missing reference injector: %v", err)
+	}
+	var repeat time.Duration
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		dir := newCheckout()
+		b.StartTimer()
+		runWireBenchCommand(b, bin, dir, caches)
+		b.StopTimer()
+		repeat += runWireBenchCommand(b, bin, dir, caches)
+		got, err := os.ReadFile(filepath.Join(dir, "wire_gen.go"))
+		if err != nil || !bytes.Equal(got, want) {
+			b.Fatalf("fresh checkout did not reproduce the reference injector: %v", err)
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed())/float64(b.N)/float64(time.Millisecond), "ms/first")
+	b.ReportMetric(float64(repeat)/float64(b.N)/float64(time.Millisecond), "ms/repeat")
+}
