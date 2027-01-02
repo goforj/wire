@@ -113,7 +113,7 @@ func Generate(ctx context.Context, wd string, env []string, patterns []string, o
 		return nil, []error{err}
 	}
 	cache := prepareGenerateOutputCache(ctx, wd, env, patterns, opts)
-	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns}
+	req := loader.PackageLoadRequest{WD: wd, Env: env, Tags: opts.Tags, Patterns: patterns, Generating: true}
 	if cache != nil {
 		if len(cache.Results) > 0 {
 			return cache.Results, nil

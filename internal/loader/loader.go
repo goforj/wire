@@ -20,6 +20,8 @@ import (
 	"go/ast"
 	"go/token"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -68,6 +70,8 @@ type DiscoverySnapshot struct {
 
 // PackageLoadRequest describes one set of targets and their build environment.
 type PackageLoadRequest struct {
+	// Generating lets an injector precede a dependency's generated side effects.
+	Generating bool
 	// FreshDiscovery keeps explicit cache opt-outs independent of saved package selections.
 	FreshDiscovery bool
 	// SourcePackages identifies imports needing initializers, exact columns or private names.
@@ -116,7 +120,7 @@ func (r *PackageLoadResult) Errors(ctx context.Context, req PackageLoadRequest) 
 	if len(errs) != 0 || len(broken) == 0 {
 		return errs
 	}
-	err := dependencyError(broken)
+	err := dependencyError(broken, req.Generating)
 	if err == nil {
 		return nil
 	}
@@ -156,24 +160,69 @@ func missingImportHint(dep *packages.Package, roots []*packages.Package) string 
 
 // dependencyError finds the original invalid declaration before a dependent
 // package can obscure its source location with a secondary type error.
-func dependencyError(roots []*packages.Package) error {
+func dependencyError(roots []*packages.Package, generating bool) error {
+	var deferred []token.Pos
 	for pkg := range packages.Postorder(roots) {
+		if hint := missingImportHint(pkg, roots); hint != "" {
+			if generating && len(pkg.Errors) == 1 {
+				if positions := blankImportPositions(roots, pkg); len(positions) > 0 {
+					deferred = append(deferred, positions...)
+					continue
+				}
+			}
+			issue := pkg.Errors[0]
+			issue.Msg = hint
+			return issue
+		}
 		for _, issue := range pkg.Errors {
 			// Only type errors have positions we can check against function bodies.
 			if issue.Kind != packages.TypeError {
-				if hint := missingImportHint(pkg, roots); hint != "" {
-					issue.Msg = hint
-				}
 				return issue
 			}
 		}
 		for _, issue := range pkg.TypeErrors {
+			if strings.HasPrefix(issue.Msg, "could not import ") && slices.Contains(deferred, issue.Pos) {
+				continue
+			}
 			if !inFunctionBody(pkg.Syntax, issue.Pos) {
 				return issue
 			}
 		}
 	}
 	return nil
+}
+
+// blankImportPositions identifies the exact diagnostics a generator can defer.
+// A single named import in another file can affect provider types, even when
+// Go reports the missing package only at the first blank import.
+func blankImportPositions(roots []*packages.Package, missing *packages.Package) []token.Pos {
+	var positions []token.Pos
+	for pkg := range packages.Postorder(roots) {
+		if pkg.Imports[missing.PkgPath] != missing {
+			continue
+		}
+		if pkg.Module == nil || !pkg.Module.Main || !hasModulePrefix(missing.PkgPath, pkg.Module.Path) ||
+			slices.Contains(roots, pkg) || len(pkg.Syntax) != len(pkg.CompiledGoFiles) {
+			return nil
+		}
+		before := len(positions)
+		for _, file := range pkg.Syntax {
+			for _, imp := range file.Imports {
+				path, err := strconv.Unquote(imp.Path.Value)
+				if err != nil || path != missing.PkgPath {
+					continue
+				}
+				if imp.Name == nil || imp.Name.Name != "_" {
+					return nil
+				}
+				positions = append(positions, imp.Path.Pos())
+			}
+		}
+		if len(positions) == before {
+			return nil
+		}
+	}
+	return positions
 }
 
 // inFunctionBody preserves targeted generation when an imported function's

@@ -117,6 +117,69 @@ func New() int { return api.Port }
 	}
 }
 
+// TestGenerateBeforeAssets covers projects that register generated assets
+// for their side effects after Wire has already generated the injector.
+func TestGenerateBeforeAssets(t *testing.T) {
+	for _, mode := range []string{"auto", "custom", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			root, write := declarationFixture(t)
+			env := append(declarationCacheEnv(t), "GOPROXY=off", "WIRE_LOADER_MODE="+mode)
+			write("wire.go", `//go:build wireinject
+
+package app
+import ("example.com/di/dep"; "github.com/goforj/wire")
+func Init() int { wire.Build(dep.New); return 0 }
+`)
+			write("dep/dep.go", `package dep
+import _ "example.com/di/assets"
+func New() int { return 42 }
+`)
+			generate := func() []byte {
+				t.Helper()
+				got, errs := Generate(t.Context(), root, env, []string{"."}, nil)
+				if len(errs) != 0 || len(got) != 1 || !bytes.Contains(got[0].Content, []byte("dep.New()")) {
+					t.Fatalf("generation: %v, %+v", errs, got)
+				}
+				return got[0].Content
+			}
+			first := generate()
+			const hint = "run its generator before Wire"
+			if errs := Check(t.Context(), root, env, "", []string{"."}); !strings.Contains(fmt.Sprint(errs), hint) {
+				t.Fatalf("check lost the missing package: %v", errs)
+			}
+			if _, errs := Load(t.Context(), root, env, "", []string{"."}); !strings.Contains(fmt.Sprint(errs), hint) {
+				t.Fatalf("show lost the missing package: %v", errs)
+			}
+			if _, errs := Generate(t.Context(), root, env, []string{"./..."}, nil); !strings.Contains(fmt.Sprint(errs), hint) {
+				t.Fatalf("requested package lost its diagnostic: %v", errs)
+			}
+			write("assets/assets.go", "package assets\n")
+			for range 2 {
+				if !bytes.Equal(generate(), first) {
+					t.Fatal("registering assets changed the injector")
+				}
+			}
+			write("assets/assets.go", "package assets\ntype Invalid missing\n")
+			requireLoadFailure(t, root, env, "undefined: missing")
+			if err := os.RemoveAll(filepath.Join(root, "assets")); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(generate(), first) {
+				t.Fatal("removing assets changed the injector")
+			}
+			write("dep/schema.go", "package dep\ntype Key unknown\n")
+			if _, errs := Generate(t.Context(), root, env, []string{"."}, nil); !strings.Contains(fmt.Sprint(errs), "undefined: unknown") {
+				t.Fatalf("blank import hid a declaration error: %v", errs)
+			}
+			write("dep/schema.go", `package dep
+import schema "example.com/di/assets"
+type Key [schema.Size]byte
+`)
+			requireLoadFailure(t, root, env, hint)
+		})
+	}
+}
+
 // TestGoogleBindConvention uses a downloaded marker package so reading only
 // exported declarations would lose the distinction between the two versions.
 func TestGoogleBindConvention(t *testing.T) {

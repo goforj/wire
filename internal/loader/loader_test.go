@@ -61,6 +61,43 @@ func TestMissingImportHint(t *testing.T) {
 	}
 }
 
+// TestBlankImportPositions requires matching source for every importer.
+// A partial graph cannot rule out a second import that supplies a type.
+func TestBlankImportPositions(t *testing.T) {
+	fset := token.NewFileSet()
+	parse := func(src string) *ast.File {
+		t.Helper()
+		f, err := parser.ParseFile(fset, "dep.go", "package dep\n"+src, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	blank := parse(`import _ "example.org/app/assets"`)
+	other := parse(`import "fmt"`)
+	missing := &packages.Package{PkgPath: "example.org/app/assets"}
+	dep := &packages.Package{
+		Module:          &packages.Module{Path: "example.org/app", Main: true},
+		Imports:         map[string]*packages.Package{missing.PkgPath: missing},
+		CompiledGoFiles: []string{"dep.go"},
+	}
+	root := &packages.Package{Imports: map[string]*packages.Package{"example.org/app/dep": dep}}
+	for _, files := range [][]*ast.File{nil, {other}, {blank, other}} {
+		dep.Syntax = files
+		if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 0 {
+			t.Fatalf("accepted incomplete or mismatched source: %v", got)
+		}
+	}
+	dep.Syntax = []*ast.File{blank}
+	if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 1 || got[0] != blank.Imports[0].Path.Pos() {
+		t.Fatalf("blank import positions = %v", got)
+	}
+	dep.Module.Main = false
+	if got := blankImportPositions([]*packages.Package{root}, missing); len(got) != 0 {
+		t.Fatalf("accepted an import outside the main module: %v", got)
+	}
+}
+
 func TestModeFromEnvDefaultAuto(t *testing.T) {
 	if got := ModeFromEnv(nil); got != ModeAuto {
 		t.Fatalf("ModeFromEnv(nil) = %q, want %q", got, ModeAuto)

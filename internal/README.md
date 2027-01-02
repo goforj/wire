@@ -20,7 +20,9 @@ Before caching a selection, Wire checks that the current files still match it. I
 
 When every pattern contains `...`, `wire gen` and `wire diff` skip directories containing only `_test.go` files. For example, `wire gen ./...` can generate an injector in `service` even if `integration` contains only tests. Both `wire gen ./integration` and `wire gen ./... ./integration` still report that Wire cannot determine the output directory.
 
-If your project generates an imported package, run its generator before Wire. When Go cannot find a package inside the selected main module, Wire suggests checking the import path and running the generator. This hint excludes imports from nested modules.
+Generate packages that supply types or values before running Wire. For example, Wire needs the value of `schema.Size` to match a provider that returns `[schema.Size]byte`.
+
+A dependency can register generated assets with a blank import such as `import _ "example.com/app/assets"`. You can run `wire gen ./wire` or `wire diff ./wire` first if only dependencies in the same main module import the missing package and every import uses `_`. Generate the assets before running `wire check`, `wire show` or `go build`. Wire also reports the missing package if you include the importer in the generation targets, for example with `wire gen ./...`.
 
 For a cross-build, Wire checks the target against the active toolchain's list of platforms. It runs `go tool dist list -broken` because Go recognizes the platform name even when a port has known build failures. A native build skips this query.
 
